@@ -262,7 +262,7 @@ class WebTests(unittest.TestCase):
         login = client.get('/login?error=1').text
         self.assertIn('아이디 또는 비밀번호가 맞지 않습니다.', login)
         self.assertNotIn('<!--error-->', login)
-        self.assertEqual(client.get('/login?error=%3Cscript%3E').text.count('class="alert"'), 0)   # 모르는 오류 코드는 아무것도 내지 않는다
+        self.assertEqual(client.get('/login?error=%3Cscript%3E').text, client.get('/login').text)   # 모르는 오류 코드는 아무것도 내지 않는다
         self.assertEqual(client.get('/static/app.js').headers['content-type'], 'text/javascript; charset=utf-8')
         self.assertEqual(client.get('/static/theme.js').status_code, 200)
         self.assertNotIn('<script>', client.get('/login').text)               # 인라인 스크립트 없이 파일로만 싣는다
@@ -619,7 +619,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(lee.get('/api/conversations/' + first).status_code, 404)    # 남의 대화는 여전히 볼 수 없다
 
     def desk_app(self, **options):
-        """비서를 켠 설정으로 앱을 다시 만든다(대화와 맡긴 일은 파일에서 이어받는다). 메일 보내기는 가짜로 바꾼다."""
+        """에이전트를 켠 설정으로 앱을 다시 만든다(대화와 맡긴 일은 파일에서 이어받는다). 메일 보내기는 가짜로 바꾼다."""
         import dataclasses
         from chat.settings import Briefing, Mail
         settings = dataclasses.replace(self.settings, briefing=Briefing(enabled=True, app_url='https://rnd.test', **options),
@@ -650,10 +650,10 @@ class WebTests(unittest.TestCase):
         names = lambda: [spec['function']['name'] for spec in self.local.specs()]
         self.ask(kim, '보통 대화의 질문')
         self.assertNotIn('save_task', names())                                         # 보통 대화에서는 일을 맡길 수 없다
-        # 비서 대화에서 말로 맡긴다
+        # 에이전트 대화에서 말로 맡긴다
         self.make = ('save_task', {'title': '강원 드론', 'what': '강원도 드론 지원사업 공고가 새로 뜨면 알린다', 'days': ['thu', 'mon'], 'time': '9:30', 'notify': 'new', 'mail': True})
         _, events = self.ask(kim, '강원도 드론 공고 새로 뜨면 월·목 9시 반에 메일로도 알려줘', desk)
-        self.assertEqual((events[-1]['conversation_id'], 'save_task' in names(), '여기는 사용자의 비서 대화' in self.local.system_note, '(아직 없음)' in self.local.system_note),
+        self.assertEqual((events[-1]['conversation_id'], 'save_task' in names(), '여기는 사용자의 에이전트 대화' in self.local.system_note, '(아직 없음)' in self.local.system_note),
                          (desk, True, True, True))
         task = kim.get('/api/assistant').json()['tasks'][0]
         self.assertEqual((task['title'], task['when'], task['notify'], task['mail'], task['paused'], task['last'], json.loads(self.result.text)['task_id']),
@@ -677,7 +677,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(lee.post('/api/assistant', json={'id': mine['tasks'][0]['id'], 'action': 'mail_on'}, headers=API).status_code, 400)
         self.assertEqual(lee.post('/api/assistant', json={'id': task['id'], 'action': 'delete'}, headers=API).status_code, 404)      # 남의 일
         self.assertEqual(lee.post('/api/assistant', json={'id': mine['tasks'][0]['id'], 'action': 'delete'}, headers=API).json()['tasks'], [])
-        # 정해진 요일·시각에 해서 비서 대화에 올리고 메일로도 보낸다(2026-11-19 는 목요일)
+        # 정해진 요일·시각에 해서 에이전트 대화에 올리고 메일로도 보낸다(2026-11-19 는 목요일)
         tick = lambda moment: asyncio.run(app.state.task_tick(datetime.fromisoformat(moment)))
         self.make, self.found, self.answer = None, {'total': 1, 'items': [{'title': '강원 드론 실증 지원', 'url': 'https://www.bizinfo.go.kr/a?id=1'}]}, '새 공고가 있습니다[1].'
         before = len(kim.get('/api/conversations/' + desk).json()['messages'])
@@ -685,7 +685,7 @@ class WebTests(unittest.TestCase):
         order = self.calls[-1][-1]['content']
         self.assertTrue(order.startswith('[맡긴 일 실행] 오늘은 2026-11-19(목요일)') and '마감된 것은 뺀다' in order and '처음 하는 일' in order, order)
         thread = kim.get('/api/conversations/' + desk).json()
-        self.assertEqual((len(thread['messages']), thread['messages'][-2]['auto'], thread['messages'][-1]['content'], [source['url'] for source in thread['sources']]),
+        self.assertEqual((len(thread['messages']), {key: value for key, value in thread['messages'][-2]['auto'].items() if key != 'at'}, thread['messages'][-1]['content'], [source['url'] for source in thread['sources']]),
                          (before + 2, {'task': task['id'], 'title': '강원 드론', 'day': '2026-11-19'}, '새 공고가 있습니다[1].', ['https://www.bizinfo.go.kr/a?id=1']))
         self.assertEqual([(to, subject) for to, subject, _, _ in self.sent], [('kim@example.org', '강원 드론 · 11월 19일')])
         state = kim.get('/api/assistant').json()
@@ -712,20 +712,20 @@ class WebTests(unittest.TestCase):
         act = lambda action, headers=API: kim.post('/api/assistant', json={'id': task['id'], 'action': action}, headers=headers)
         self.assertEqual((act('pause', headers=ORIGIN).status_code, act('nonsense').status_code, act('pause').json()['tasks'][0]['paused'], tick('2026-12-07T09:31')), (403, 404, True, []))
         self.assertEqual((act('resume').json()['tasks'][0]['paused'], act('mail_off').json()['tasks'][0]['mail']), (False, False))
-        # 서버를 다시 띄워도 맡긴 일과 비서 대화는 그대로다
+        # 서버를 다시 띄워도 맡긴 일과 에이전트 대화는 그대로다
         app = self.desk_app()
         kim = self.client('kim')
         state = kim.get('/api/assistant').json()
         self.assertEqual((state['conversation_id'], [entry['title'] for entry in state['tasks']], state['tasks'][0]['mail']), (desk, ['강원 드론'], False))
         self.assertEqual(kim.post('/api/assistant', json={'id': task['id'], 'action': 'delete'}, headers=API).json()['tasks'], [])
 
-    def test_the_assistant_keeps_notes_and_today_shows_cards_reactions_and_suggestions(self):
+    def test_the_assistant_keeps_notes_and_today_shows_cards_and_reactions(self):
         from datetime import datetime
         app = self.desk_app()
         kim = self.client('kim')
         desk = kim.get('/api/assistant').json()['conversation_id']
         post = lambda body, client=kim: client.post('/api/assistant', json=body, headers=API)
-        # 메모: 비서가 적고(save_note), 사용자가 보고 고치고 지운다. 일을 할 때와 비서와 이야기할 때 읽힌다
+        # 메모: 에이전트가 적고(save_note), 사용자가 보고 고치고 지운다. 일을 할 때와 에이전트와 이야기할 때 읽힌다
         self.make = ('save_note', {'text': '  경기도 화성의   제조 중소기업 '})
         self.ask(kim, '우리는 경기도 화성의 제조 중소기업이야', desk)
         notes = kim.get('/api/assistant').json()['notes']
@@ -751,8 +751,8 @@ class WebTests(unittest.TestCase):
         # 오늘: 아직 한 것이 없으면 예정만 보인다
         seen = lambda moment: app.state.today_of('kim', datetime.fromisoformat(moment))
         early = seen('2026-11-19T08:00')
-        self.assertEqual((early['cards'], early['upcoming'], early['quiet'], early['errors'], early['suggestions']),
-                         ([], [{'title': '스마트공장', 'time': '09:00'}, {'title': '양자 과제', 'time': '18:00'}], [], [], []))
+        self.assertEqual((early['cards'], early['upcoming'], early['quiet'], early['errors']),
+                         ([], [{'title': '스마트공장', 'time': '09:00'}, {'title': '양자 과제', 'time': '18:00'}], [], []))
         tick = lambda moment: asyncio.run(app.state.task_tick(datetime.fromisoformat(moment)))
         self.found = {'total': 1, 'items': [{'title': '화성 스마트공장 구축 지원', 'url': 'https://www.bizinfo.go.kr/a?id=7'}]}
         self.answer = '**스마트공장 — 새 공고 1건**\n\n- 화성 스마트공장 구축 지원이 11월 30일에 마감됩니다[1].\n\n| 공고 | 마감 |\n|---|---|\n| 화성 스마트공장 구축 지원 | 11-30 |'
@@ -779,29 +779,6 @@ class WebTests(unittest.TestCase):
         self.assertEqual((failed['errors'], failed['day'], len(failed['cards'])), ([{'task': first['id'], 'title': '스마트공장', 'note': '모델 서버가 답하지 않았습니다'}], '2026-11-19', 1))     # 오늘 것이 없으면 마지막 날 것
         self.error = None
         self.assertEqual(post({'id': first['id'], 'action': 'down', 'day': '2026-11-19'}).json()['tasks'][0]['feedback'], {})
-        # 권하는 일: 보통 대화에서 거듭 물은 주제를 하루 한 번 골라 권한다. 받아들이면 일이 되고, 물리면 다시 권하지 않는다
-        self.assertEqual(self.asked, [])                                              # 보통 대화가 없으면 모델에 묻지도 않는다
-        self.ask(kim, '강원도 드론 지원사업 알려줘')
-        self.ask(kim, '드론 실증 사업은?')
-        self.topics = [{'topic': '강원도 드론 지원사업', 'kind': '공고', 'conditions': '강원도'}, {'topic': '스마트공장', 'kind': '공고', 'conditions': ''},
-                       {'topic': '드론 실증', 'kind': '과제', 'conditions': ''}]
-        tick('2026-11-21T10:01')
-        questions, muted = self.asked[-1]
-        self.assertEqual((sorted(item['question'] for item in questions), '스마트공장' in muted, '양자 과제' in muted), (['강원도 드론 지원사업 알려줘', '드론 실증 사업은?'], True, True))
-        offered = kim.get('/api/assistant').json()['today']['suggestions']
-        self.assertEqual([(item['topic'], item['kind']) for item in offered], [('강원도 드론 지원사업', '공고'), ('드론 실증', '과제')])      # 이미 맡긴 일과 같은 것은 권하지 않는다
-        tick('2026-11-21T11:00')
-        self.assertEqual(len(self.asked), 1)                                          # 하루 한 번만
-        self.assertEqual(post({'id': 'nope', 'action': 'suggest_accept'}).status_code, 404)
-        accepted = post({'id': offered[0]['id'], 'action': 'suggest_accept'}).json()
-        self.assertEqual(([task['title'] for task in accepted['tasks']], accepted['tasks'][-1]['notify'], accepted['tasks'][-1]['what'], len(accepted['today']['suggestions'])),
-                         (['스마트공장', '양자 과제', '강원도 드론 지원사업'], 'new', '강원도 드론 지원사업: 새로 올라온 지원사업 공고를 찾아 정리한다. 조건: 강원도.', 1))
-        self.assertEqual(post({'id': offered[1]['id'], 'action': 'suggest_dismiss'}).json()['today']['suggestions'], [])
-        tick('2026-11-22T10:01')
-        self.assertEqual(len(self.asked), 1)                                          # 새 대화가 없었으면 다시 묻지 않는다
-        self.ask(kim, '드론 실증 과제 더 알려줘')
-        tick('2026-11-23T10:01')
-        self.assertEqual((len(self.asked), '드론 실증' in self.asked[-1][1], kim.get('/api/assistant').json()['today']['suggestions']), (2, True, []))     # 물린 주제는 빼 달라고 한다
 
     def test_tasks_wait_for_the_morning_refresh_and_old_brief_topics_become_a_task(self):
         from datetime import datetime
@@ -947,7 +924,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(guest.post('/login', data={'username': 'choi', 'password': 'long enough'}, headers=ORIGIN).headers['location'], '/login?error=1')
         database = storage.Database(Path(self.data) / 'chat.sqlite3')
         database.save('박연구', {'id': 'c1', 'title': '남긴 대화', 'messages': [], 'updated': 1.0})
-        self.assertEqual(decide('박연구', 'remove').json(), {'pending': [], 'active': []})
+        removed = decide('박연구', 'remove').json()
+        self.assertEqual((removed['pending'], removed['active']), ([], []))
         self.assertEqual((park.get('/api/me').status_code, database.conversations().get('박연구'), [row[1] for row in database.sessions() if row[1] == '박연구']), (401, None, []))
         self.assertEqual(self.client().post('/login', data={'username': '박연구', 'password': 'correct horse'}, headers=ORIGIN).headers['location'], '/login?error=1')
 

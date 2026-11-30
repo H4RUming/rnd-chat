@@ -100,6 +100,11 @@ class FileStore:
         """그 계정의 파일을 모두 지운다(계정을 지울 때)."""
         shutil.rmtree(self._folder(user), ignore_errors=True)
 
+    def size(self, user: str) -> int:
+        """그 계정이 차지한 바이트(올린 것, 만든 것, 미리보기 같은 딸린 파일까지)."""
+        folder = self._folder(user)
+        return sum(path.stat().st_size for path in folder.iterdir() if path.is_file()) if folder.is_dir() else 0
+
     def has(self, user: str, file_id: Any) -> bool:
         return bool(re.fullmatch(r'[A-Za-z0-9_-]{8,40}', str(file_id or ''))) and (self._folder(user) / str(file_id)).is_file()
 

@@ -10,6 +10,7 @@ from typing import Any
 REGIONS = ('서울', '부산', '대구', '인천', '광주', '대전', '울산', '세종', '경기', '강원', '충북', '충남', '전북', '전남', '경북', '경남', '제주')
 APPLICANTS = ('예비창업자', '개인사업자', '법인 중소기업', '중견기업', '대학·연구기관')
 CHOICES = {'regions': list(REGIONS), 'applicants': list(APPLICANTS)}
+FIELDS = ('AI·SW', '디지털헬스', '제조·소부장', '드론', '에너지', '바이오', '콘텐츠', '농식품')     # 에이전트 첫 만남에서 고르는 분야(데일리 보고의 주제가 된다)
 
 
 def clean(raw: Any) -> dict[str, Any]:

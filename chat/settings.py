@@ -59,7 +59,7 @@ class Mail:
 
 @dataclass(frozen=True)
 class Briefing:
-    """비서: 사용자가 맡긴 일을 정해진 요일·시각에 찾아 비서 대화에 올린다(예전의 아침 브리핑을 잇는다). time 은 시각을 말하지 않은 일의 기본 시각."""
+    """에이전트: 사용자가 맡긴 일(과 매일의 데일리 보고)을 정해진 요일·시각에 찾아 에이전트 대화에 올린다(예전의 아침 브리핑을 잇는다). time 은 시각을 말하지 않은 일의 기본 시각."""
     enabled: bool = False
     time: str = '10:00'                  # 만들기 시작하는 시각(서버 시간)
     until: str = '18:00'                 # 이 시각이 지나면 그날 것은 만들지 않는다(서버가 늦게 뜬 날)
@@ -70,7 +70,7 @@ class Briefing:
     max_interests: int = 5
     first_years: tuple[int, ...] = ()    # 첫 브리핑에서 돌아볼 연도(비우면 올해와 지난해)
     refresh_time: str = ''               # 아침 자료 갱신이 도는 시각. 주면 그보다 이르게 잡은 일도 이 시각에 맞춰 한다
-    max_tasks: int = 10                  # 계정 하나가 비서에게 맡길 수 있는 일의 수
+    max_tasks: int = 10                  # 계정 하나가 에이전트에게 맡길 수 있는 일의 수(데일리 보고는 따로)
 
 
 @dataclass(frozen=True)

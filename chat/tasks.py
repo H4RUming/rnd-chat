@@ -1,11 +1,14 @@
-"""비서에게 맡긴 일: 사용자가 비서와의 대화에서 말로 맡기면 적어 두고, 정해진 요일·시각에 찾아서 그 대화에 올린다.
+"""에이전트에게 맡긴 일: 사용자가 에이전트와의 대화에서 말로 맡기면 적어 두고, 정해진 요일·시각에 찾아서 그 대화에 올린다.
 
-- 일은 자동으로 생기지 않는다. 사용자가 맡기거나(비서가 save_task 를 부른다) 화면에서 고칠 때만 바뀐다.
+- 일은 사용자가 맡기거나(에이전트가 save_task 를 부른다) 화면에서 고칠 때, 그리고 첫 만남(start)에서 데일리 보고를 만들 때만 생긴다.
 - 일 하나: 제목(title), 무엇을 찾아 정리할지(what), 요일(days)과 시각(time), 알릴 조건(notify: 항상 | 새 것이 있을 때만),
   메일로도 보낼지(mail), 멈춰 둘지(paused). 그 밖에 실행 기록(last, last_ok)과 지난 실행에서 보여 준 자료 주소(seen)를 함께 둔다.
+- 한 번만 하는 일(date): 그날 정한 시각에 한 번 하고 목록에서 빠진다(결과는 대화에 남는다). 예: 마감 사흘 전에 알려 주기.
+- 데일리 보고(kind 'daily'): 계정마다 하나. 새 소식이 없는 날에도 매일 보고를 써서 메일로 보낸다. topics 는 챙겨 보는 분야·주제
+  (사용자가 고른 것과, 보통 대화에서 자주 물은 것을 에이전트가 스스로 더한 것).
 - "새 것이 있을 때만"은 두 가지로 가린다: 모델이 새 소식이 없다고 답했거나, 답이 가리킨 자료가 모두 지난 실행에서 이미 보여 준 것일 때 알리지 않는다.
-- 메모: 비서가 사용자의 취향·사정을 적어 두는 짧은 글들(save_note). 일을 할 때마다, 비서와 이야기할 때마다 읽는다. 사용자가 화면에서 보고 고치고 지울 수 있다.
-- 오늘: 그날 올라온 결과를 카드로 간추린 것(headline), 사용자의 반응(좋아요·별로예요, 다음 실행에 반영), 대화 기록에서 뽑아 권하는 일(suggested).
+- 메모: 에이전트가 사용자의 취향·사정을 적어 두는 짧은 글들(save_note). 일을 할 때마다, 에이전트와 이야기할 때마다 읽는다. 사용자가 화면에서 보고 고치고 지울 수 있다.
+- 오늘: 그날 올라온 결과를 카드로 간추린 것(headline)과 사용자의 반응(좋아요·별로예요, 다음 실행에 반영).
 """
 from __future__ import annotations
 
@@ -14,7 +17,7 @@ import json
 import re
 import secrets
 import time
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from .tools import ToolResult
 
@@ -25,36 +28,52 @@ _DAY_WORDS = {**{name: key for key, name in DAY_NAMES.items()}, **{f'{name}요�
 NOTIFY = ('always', 'new')
 QUIET = '새 소식 없음'
 MAX_SEEN = 3000                  # 일 하나가 기억하는 "이미 보여 준 자료" 수
-STATE = ('last', 'last_ok', 'seen', 'created', 'feedback')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
+STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
+DAILY, DAILY_TITLE = 'daily', '데일리 보고'
+MAX_TOPICS, TOPIC_CHARS = 12, 40 # 데일리 보고가 챙겨 보는 주제의 수와 길이
 
 SPECS = [
     {'type': 'function', 'function': {
         'name': 'save_task',
         'description': '''사용자가 계속 챙겨 달라고 맡긴 일을 저장하거나(새로 맡길 때는 task_id 없이), 이미 맡긴 일을 고친다(task_id 를 준다).
 저장해 두면 정해진 요일·시각마다 그 일을 해서 이 대화에 결과를 올린다. "매일 알려줘", "새로 뜨면 알려줘", "매주 월요일에 정리해줘" 같은 말에 쓴다.
-한 번만 찾아 달라는 말에는 쓰지 않고 그 자리에서 찾아 답한다.
+"마감 사흘 전에 알려줘", "12월 3일에 다시 챙겨줘"처럼 정한 날에 한 번만 해 달라는 말에는 date 를 주어 저장한다(그날 한 번 하고 목록에서 빠진다).
+지금 한 번만 찾아 달라는 말에는 쓰지 않고 그 자리에서 찾아 답한다.
 
 - title: 목록에 보일 짧은 이름(예: "강원 드론 지원사업").
 - what: 그때마다 할 일을 그것만 읽고도 할 수 있게 구체적으로 적는다. 무엇을(공고인지 과제인지), 어떤 조건으로(지역·대상·분야),
   어떻게 정리할지(빼 달라고 한 것, 꼭 넣어 달라고 한 것)를 사용자가 말한 대로 담는다. 말하지 않은 조건을 지어내지 않는다.
   사용자가 목록에서 읽는 글이므로 도구 이름이나 검색 인자(query=… 같은 것)는 적지 않고 보통 말로 적는다.
 - days: 하는 요일. ["mon","thu"] 처럼 준다. 매일이면 생략하거나 빈 목록, 평일이면 ["mon","tue","wed","thu","fri"].
+- date: 한 번만 하는 날 "YYYY-MM-DD"(오늘이거나 그 뒤). 주면 days 는 쓰지 않는다. 마감 알림이면 what 에 어느 공고의 마감인지(이름·마감일)를 적는다.
 - time: 하는 시각 "HH:MM"(24시간). 사용자가 말하지 않았으면 생략한다(기본 시각이 쓰인다).
 - notify: "always" 면 할 때마다 결과를 올리고, "new" 면 새로 올라온 것이 있을 때만 올린다. "새로 뜨면", "변동 있으면" 같은 말이면 "new".
 - mail: 결과를 메일로도 보낼지. 사용자가 메일로 받겠다고 했을 때만 true.
 - paused: 잠시 멈춰 달라고 하면 true, 다시 해 달라고 하면 false.
+- topics: 데일리 보고에서만 쓴다. 챙겨 볼 분야·주제의 전체 목록(예: ["AI·SW", "드론 실증"]). 사용자가 주제를 더하거나 빼 달라고 하면
+  지금 목록에 반영한 전체를 준다.
 고칠 때는 바꿀 값만 주면 나머지는 그대로 남는다. 사용자가 결과를 보고 "이건 빼줘", "더 자세히" 라고 하면 그 일의 what 을 고쳐 저장한다.''',
         'parameters': {'type': 'object', 'properties': {
             'task_id': {'type': 'string', 'description': '고칠 일의 id(새로 맡길 때는 생략)'},
             'title': {'type': 'string'}, 'what': {'type': 'string'},
             'days': {'type': 'array', 'items': {'type': 'string', 'enum': list(DAYS)}},
+            'date': {'type': 'string', 'description': '한 번만 하는 날 "YYYY-MM-DD"'},
             'time': {'type': 'string', 'description': '"HH:MM"'}, 'notify': {'type': 'string', 'enum': list(NOTIFY)},
-            'mail': {'type': 'boolean'}, 'paused': {'type': 'boolean'}}}}},
+            'mail': {'type': 'boolean'}, 'paused': {'type': 'boolean'},
+            'topics': {'type': 'array', 'items': {'type': 'string'}, 'description': '데일리 보고가 챙겨 볼 분야·주제(데일리 보고에서만)'}}}}},
     {'type': 'function', 'function': {
         'name': 'delete_task',
         'description': '맡긴 일을 지운다. 사용자가 그 일을 더 하지 말라고(그만, 삭제, 취소) 했을 때만 쓴다. 잠시 멈추는 것은 save_task 의 paused 로 한다.',
+        'parameters': {'type': 'object', 'properties': {'task_id': {'type': 'string'}}, 'required': ['task_id']}}},
+]
+RUN_SPECS = [
+    {'type': 'function', 'function': {
+        'name': 'run_task_now',
+        'description': '''맡아 둔 일을 정해진 때를 기다리지 않고 지금 한 번 한다. 결과는 몇 분 뒤 이 대화에 올라오고, 메일을 받을 수 있는 계정이면 메일로도 간다.
+"데일리 보고 어떻게 오는지 메일로 보내줘", "그 일 지금 한 번 돌려 봐" 같은 말에 쓴다. 이 도구는 시작만 하고 바로 돌아오므로,
+결과를 지어내지 말고 곧 이 대화와 메일로 온다고만 알린다.''',
         'parameters': {'type': 'object', 'properties': {'task_id': {'type': 'string'}}, 'required': ['task_id']}}},
 ]
 NOTE_SPECS = [
@@ -71,7 +90,7 @@ NOTE_SPECS = [
         'description': '적어 둔 메모를 지운다. 사용자가 그 내용이 더는 맞지 않다고 하거나 잊어 달라고 했을 때 쓴다.',
         'parameters': {'type': 'object', 'properties': {'note_id': {'type': 'string'}}, 'required': ['note_id']}}},
 ]
-NAMES = tuple(spec['function']['name'] for spec in SPECS + NOTE_SPECS)
+NAMES = tuple(spec['function']['name'] for spec in SPECS + RUN_SPECS + NOTE_SPECS)
 
 
 class TaskError(ValueError):
@@ -105,6 +124,32 @@ def _clock(value: Any, default: str) -> str:
     return f'{int(found[1]):02d}:{int(found[2] or 0):02d}'
 
 
+def _date(value: Any) -> str:
+    if value in (None, ''):
+        return ''
+    try:
+        return date.fromisoformat(str(value).strip()[:10]).isoformat()
+    except ValueError:
+        raise TaskError('date 는 "2026-12-03" 같은 날짜(YYYY-MM-DD)여야 합니다') from None
+
+
+def clean_topics(value: Any) -> list[str]:
+    """챙겨 볼 주제 목록을 다듬는다(겹치는 것은 하나만, 길이와 수에 상한)."""
+    if isinstance(value, str):
+        value = re.split(r'[,\n]+', value)
+    found: list[str] = []
+    for entry in value if isinstance(value, list) else []:
+        topic = ' '.join(str(entry or '').split())[:TOPIC_CHARS]
+        if topic and same_topic(topic) not in {same_topic(known) for known in found}:
+            found.append(topic)
+    return found[:MAX_TOPICS]
+
+
+def same_topic(topic: str) -> str:
+    """주제를 견줄 때 쓰는 모양(띄어쓰기·대소문자를 가리지 않는다)."""
+    return ''.join(str(topic).split()).lower()
+
+
 def clean(entry: dict[str, Any], known: dict[str, Any] | None = None, default_time: str = '10:00') -> dict[str, Any]:
     """모델이나 화면이 준 값을 일 하나로 다듬는다. known 이 있으면 고치는 것이라, 주지 않은 값은 그대로 둔다."""
     if not isinstance(entry, dict):
@@ -113,19 +158,33 @@ def clean(entry: dict[str, Any], known: dict[str, Any] | None = None, default_ti
 
     def text(key: str, limit: int) -> str:
         return ' '.join(str(entry[key]).split())[:limit] if isinstance(entry.get(key), str) and entry[key].strip() else str(base.get(key) or '')
+    kind = str(base.get('kind') or '') if known else (DAILY if entry.get('kind') == DAILY else '')      # 고칠 때는 종류가 바뀌지 않는다
+    once = _date(entry['date']) if 'date' in entry and kind != DAILY else str(base.get('date') or '')
     task = {'id': base.get('id') or secrets.token_urlsafe(6), 'title': text('title', 60), 'what': text('what', 1200),
-            'days': _days(entry['days']) if 'days' in entry else list(base.get('days') or []),
+            'days': [] if once else _days(entry['days']) if 'days' in entry else list(base.get('days') or []),
             'time': _clock(entry.get('time'), str(base.get('time') or default_time)),
             'notify': entry.get('notify') if entry.get('notify') in NOTIFY else base.get('notify') or 'always',
             'mail': entry['mail'] if isinstance(entry.get('mail'), bool) else bool(base.get('mail')),
-            'paused': entry['paused'] if isinstance(entry.get('paused'), bool) else bool(base.get('paused'))}
+            'paused': entry['paused'] if isinstance(entry.get('paused'), bool) else bool(base.get('paused')),
+            'kind': kind, 'date': once,
+            'topics': (clean_topics(entry['topics']) if 'topics' in entry else list(base.get('topics') or [])) if kind == DAILY else []}
+    if kind == DAILY or once:
+        task['notify'] = 'always'                       # 데일리 보고는 새 소식이 없는 날에도, 한 번만 하는 일은 그날 꼭 알린다
     if not task['what']:
         raise TaskError('what 에 그때마다 무엇을 찾아 정리할지 적어야 합니다')
     task['title'] = task['title'] or task['what'][:30]
     return {**{key: base[key] for key in STATE if key in base}, 'created': base.get('created') or time.time(), **task}
 
 
+def daily_what(topics: list[str], where: str = '', applicant: str = '') -> str:
+    """데일리 보고의 what(목록에서 사용자가 읽는 설명)."""
+    about = ' · '.join(part for part in (', '.join(topics), where, applicant) if part)
+    return '매일 새 공고, 이번 주 마감, 지켜보는 일과 준비할 것을 정리해 보고한다.' + (f' 관심: {about}.' if about else '')
+
+
 def when_text(task: dict[str, Any]) -> str:
+    if task.get('date'):
+        return f'{int(task["date"][5:7])}월 {int(task["date"][8:10])}일 {task["time"]} 한 번'
     days = task.get('days') or []
     if not days:
         return f'매일 {task["time"]}'
@@ -138,6 +197,8 @@ def minutes_late(task: dict[str, Any], now: datetime, earliest: str = '') -> int
     """오늘 이 일을 할 시각에서 몇 분 지났는지. 오늘 하는 날이 아니면 None, 아직 때가 안 됐으면 음수.
     earliest: 그날 자료 갱신이 도는 시각. 그보다 이르게 잡은 일은 그 시각에 맞춘다(갱신된 자료로 찾게)."""
     days = task.get('days') or []
+    if task.get('date') and task['date'] != now.strftime('%Y-%m-%d'):     # 한 번만 하는 일은 그날에만
+        return None
     if days and DAYS[now.weekday()] not in days:
         return None
     hours, minutes = (int(part) for part in max(str(task.get('time') or '10:00'), earliest or '00:00').split(':'))
@@ -194,18 +255,92 @@ def headline(answer: str, limit: int = 260) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + '…'
 
 
-def suggested(item: dict[str, Any], default_time: str) -> dict[str, Any]:
-    """대화 기록에서 뽑아 권한 주제를, 사용자가 받아들였을 때 맡긴 일로 만든다."""
-    looking = {'공고': '지원사업 공고', '과제': '국가연구개발 과제', '둘 다': '지원사업 공고와 국가연구개발 과제'}.get(str(item.get('kind')), '지원사업 공고')
-    what = f'{item["topic"]}: 새로 올라온 {looking}를 찾아 정리한다.' + (f' 조건: {item["conditions"]}.' if item.get('conditions') else '')
-    return clean({'title': str(item['topic'])[:40], 'what': what, 'notify': 'new'}, default_time=default_time)
+def gist(answer: str, limit: int = 40) -> str:
+    """결과의 맨 첫 줄(데일리 보고의 요점 한 줄). 메일 제목에 붙인다. 표나 빈 답이면 빈 글."""
+    for line in (answer or '').strip().split('\n'):
+        line = line.strip()
+        if not line or re.fullmatch(r'-{3,}', line):
+            continue
+        if line.startswith('|'):
+            return ''
+        line = re.sub(r'\[\d{1,3}(?:\s*,\s*\d{1,3})*\]', '', re.sub(r'^#{1,6}\s*|\*\*|`', '', line))
+        line = re.sub(r'^[-*•]\s+', '', line).strip().rstrip('.:：')
+        line = re.sub(r'^(오늘의?\s*)?(데일리\s*보고|요점|요약)\s*[:：—-]\s*', '', line).strip()
+        return line if len(line) <= limit else line[:limit].rstrip() + '…'
+    return ''
 
 
-def instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dict[str, Any]] | None = None) -> str:
-    """맡긴 일을 하게 하는 글(모델에 사용자 차례로 준다). since: 지난번에 한 날(없으면 처음). notes: 사용자에 대해 적어 둔 메모."""
+def subject(task: dict[str, Any], day: str, answer: str) -> str:
+    """결과 메일의 제목. 데일리 보고는 요점을 붙인다(예: "데일리 보고 · 12월 1일 — 이번 주 마감 2건")."""
+    label = f'{task["title"]} · {int(day[5:7])}월 {int(day[8:10])}일'
+    point = gist(answer) if task.get('kind') == DAILY else ''
+    return f'{label} — {point}' if point else label
+
+
+def expired(task: dict[str, Any], day: str) -> bool:
+    """한 번만 하는 일인데 그날이 지났는가(하지 못하고 지나간 것은 목록에서 뺀다)."""
+    return bool(task.get('date')) and task['date'] < day
+
+
+def _about(task: dict[str, Any], notes: list[dict[str, Any]] | None) -> str:
+    about = ('\n사용자에 대해 적어 둔 것(결과에 반영합니다):\n' + notes_text(notes) + '\n') if notes else ''
+    reaction = (task.get('feedback') or [{}])[-1]
+    if reaction.get('value') == 'down':
+        about += f'\n지난 결과({reaction["day"]})를 사용자가 별로라고 했습니다. 같은 구성을 되풀이하지 말고, 맡긴 내용에 꼭 맞는 것만 더 간추려 싣습니다.\n'
+    elif reaction.get('value') == 'up':
+        about += f'\n지난 결과({reaction["day"]})를 사용자가 좋다고 했습니다. 그 구성을 유지합니다.\n'
+    return about
+
+
+def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dict[str, Any]] | None = None, conditions: str = '',
+                      others: list[dict[str, Any]] | None = None, checklists: list[dict[str, Any]] | None = None) -> str:
+    """데일리 보고를 쓰게 하는 글. 새 소식이 없는 날에도 쓸모 있는 보고가 나오게, 챙겨 볼 것을 차례대로 시킨다.
+    conditions: 사용자가 고른 검색 조건 한 줄. others: 그 밖에 맡아 둔 일. checklists: 준비 중인 것({title, due, done, total})."""
+    today = date.fromisoformat(day)
+    soon = (today + timedelta(days=6)).isoformat()
+    topics = ', '.join(task.get('topics') or []) or '(정하지 않음 — 검색 조건과 메모에 맞는 공고 전반)'
+    fresh = (f'{since} 이후 새로 등록된 공고(posted_from 에 {since})' if since else '최근 2주 사이에 새로 등록된 공고')
+    tracking = '\n'.join(f'- {entry["title"]} · {when_text(entry)}: {entry["what"][:160]}' for entry in others or []) or '- (없음)'
+    preparing = '\n'.join(f'- {entry.get("title")}' + (f' · 마감 {entry["due"]}' if entry.get('due') else '')
+                          + (f' · {entry.get("done", 0)}/{entry.get("total", 0)} 준비함' if entry.get('total') else '') for entry in checklists or []) or '- (없음)'
+    return f'''[맡긴 일 실행] 오늘은 {day}({DAY_NAMES[DAYS[today.weekday()]]}요일)입니다. 사용자에게 매일 보내는 데일리 보고를 쓸 차례입니다.
+이 보고는 새 소식이 없는 날에도 메일로 갑니다. "{QUIET}"으로 끝내지 말고, 오늘 사용자가 챙겨 볼 것을 정리합니다.
+
+챙겨 보는 분야·주제: {topics}
+검색 조건: {conditions or '전국 · 접수 중'}
+{_about(task, notes)}
+지금 맡아 둔 다른 일:
+{tracking}
+
+준비 중인 것:
+{preparing}
+
+담을 것(차례대로, 모두 위 분야·주제와 검색 조건에 맞는 것만):
+1. 새 공고: {fresh}.
+2. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
+3. 지금 신청할 수 있는 공고: 접수 중인 것 가운데 1·2에 싣지 않은 것을 마감이 가까운 순으로 10건까지.
+4. 챙길 일: 위 "맡아 둔 다른 일"과 "준비 중인 것" 가운데 오늘 짚을 것(마감이 다가오는 것, 아직 준비하지 못한 것). 둘 다 없으면 이 부분은 뺍니다.
+
+쓰는 법:
+- 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 이 줄은 메일 제목에도 쓰이므로 머리말, 제목 기호, 출처 번호를 붙이지 않습니다.
+- 그 아래에 부분마다 굵은 제목을 달고 표로 정리합니다(공고는 이름·지역·소관·신청 마감). 부분마다 10건까지 싣습니다.
+- 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
+- 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
+- 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
+
+
+def instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dict[str, Any]] | None = None, **daily: Any) -> str:
+    """맡긴 일을 하게 하는 글(모델에 사용자 차례로 준다). since: 지난번에 한 날(없으면 처음). notes: 사용자에 대해 적어 둔 메모.
+    daily: 데일리 보고에만 쓰는 것(conditions, others, checklists — daily_instruction 참고)."""
+    if task.get('kind') == DAILY:
+        return daily_instruction(task, day, since, notes, **daily)
     today = date.fromisoformat(day)
     soon = (today + timedelta(days=7)).isoformat()
-    if since:
+    if task.get('date'):
+        scope = f'''사용자가 오늘 한 번 해 달라고 맡긴 일입니다(예: 마감 알림). 맡긴 내용을 사용자에게 알리고, 도구로 지금 상태(마감일, 공고가
+바뀌었는지)를 확인해 덧붙입니다. 알릴 것이 없다고 끝내지 않습니다.'''
+        quiet = ''
+    elif since:
         scope = f'''지난번({since})에 한 번 정리했습니다. 이번에는 그 뒤의 변화를 다룹니다.
 - 공고: {since} 이후 새로 등록된 것(posted_from 에 {since}), 그리고 오늘부터 {soon} 사이에 마감되는 것.
 - 과제: 올해 등록된 것 가운데 맞는 것을 최근 것부터.
@@ -213,19 +348,14 @@ def instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dic
     else:
         scope = f'''처음 하는 일입니다. 맡긴 내용에 기간이 없으면 지금 신청할 수 있는 것과 최근 1년 사이의 것을 정리합니다.
 오늘부터 {soon} 사이에 마감되는 것은 따로 짚습니다.'''
-    about = ('\n사용자에 대해 적어 둔 것(결과에 반영합니다):\n' + notes_text(notes) + '\n') if notes else ''
-    reaction = (task.get('feedback') or [{}])[-1]
-    if reaction.get('value') == 'down':
-        about += f'\n지난 결과({reaction["day"]})를 사용자가 별로라고 했습니다. 같은 구성을 되풀이하지 말고, 맡긴 내용에 꼭 맞는 것만 더 간추려 싣습니다.\n'
-    elif reaction.get('value') == 'up':
-        about += f'\n지난 결과({reaction["day"]})를 사용자가 좋다고 했습니다. 그 구성을 유지합니다.\n'
-    quiet = (f'\n- 새로 올라온 것도 마감이 가까운 것도 없으면, 다른 말 없이 "{QUIET}" 한 줄만 씁니다.' if task.get('notify') == 'new' and since else
-             f'\n- 알릴 것이 없으면 "{QUIET}" 한 줄만 씁니다.')
-    return f'''[맡긴 일 실행] 오늘은 {day}({DAY_NAMES[DAYS[today.weekday()]]}요일)입니다. 사용자가 비서에게 맡겨 둔 일을 할 차례입니다.
+    if not task.get('date'):
+        quiet = (f'\n- 새로 올라온 것도 마감이 가까운 것도 없으면, 다른 말 없이 "{QUIET}" 한 줄만 씁니다.' if task.get('notify') == 'new' and since else
+                 f'\n- 알릴 것이 없으면 "{QUIET}" 한 줄만 씁니다.')
+    return f'''[맡긴 일 실행] 오늘은 {day}({DAY_NAMES[DAYS[today.weekday()]]}요일)입니다. 사용자가 에이전트에게 맡겨 둔 일을 할 차례입니다.
 
 맡긴 일: {task["title"]}
 내용: {task["what"]}
-{about}
+{_about(task, notes)}
 {scope}
 
 쓰는 법:
@@ -234,6 +364,8 @@ def instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dic
   (공고는 이름·지역·소관·신청 마감, 과제는 이름·수행기관·부처·기간·연구비). 표에는 15건까지 싣습니다.
 - 맡긴 내용에 맞는 자료가 없으면 관계없는 자료로 채우지 않습니다.{quiet}
 - 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
+
+
 
 
 _NO_NEWS = re.compile(r'새\s*소식[은이]?\s*(없음|없습니다)|새로\s*(뜬|올라온|등록된|나온)[^.\n|]{0,24}(없음|없습니다)')
@@ -273,25 +405,36 @@ def from_interests(interests: list[dict[str, Any]], at: str, mail: bool, paused:
 def shown(task: dict[str, Any], running: bool = False) -> dict[str, Any]:
     """화면에 보내는 일 하나(기억해 둔 주소 목록 같은 것은 빼고)."""
     last = task.get('last') or {}
+    now = task.get('last_now') or {}
     return {**{key: task.get(key) for key in ('id', 'title', 'what', 'days', 'time', 'notify', 'mail', 'paused')}, 'when': when_text(task),
+            'now': {key: now.get(key) for key in ('day', 'status', 'at', 'note')} if now else None,      # 지금 하라고 한 것의 기록(정해진 실행과 따로)
+            'kind': task.get('kind') or '', 'date': task.get('date') or '', 'topics': list(task.get('topics') or []),
             'running': running, 'last': {key: last.get(key) for key in ('day', 'status', 'at', 'note')} if last else None,
             'feedback': {entry['day']: entry['value'] for entry in task.get('feedback') or []}}
 
 
 def note(tasks: list[dict[str, Any]], limit: int, mail_ok: bool, default_time: str, now: datetime | None = None,
          notes: list[dict[str, Any]] | None = None) -> str:
-    """비서 대화에서 모델에 덧붙이는 안내: 여기가 어떤 대화인지, 지금 맡은 일이 무엇인지."""
+    """에이전트 대화에서 모델에 덧붙이는 안내: 여기가 어떤 대화인지, 지금 맡은 일이 무엇인지."""
     now = now or datetime.now()
-    listing = '\n'.join(
-        f'- task_id {task["id"]}: "{task["title"]}" · {when_text(task)} · {"새 것이 있을 때만 알림" if task["notify"] == "new" else "할 때마다 알림"}'
-        f'{" · 메일로도 보냄" if task.get("mail") else ""}{" · 멈춰 둠" if task.get("paused") else ""}\n  내용: {task["what"]}' for task in tasks) or '- (아직 없음)'
+
+    def line(task: dict[str, Any]) -> str:
+        kind = ' · 데일리 보고(매일 보내는 보고, 새 소식이 없어도 보냄)' if task.get('kind') == DAILY else ''
+        notify = '' if kind else (' · 새 것이 있을 때만 알림' if task['notify'] == 'new' else ' · 할 때마다 알림')
+        topics = f'\n  챙겨 보는 주제(topics): {", ".join(task.get("topics") or []) or "(없음)"}' if task.get('kind') == DAILY else ''
+        return (f'- task_id {task["id"]}: "{task["title"]}" · {when_text(task)}{kind}{notify}'
+                f'{" · 메일로도 보냄" if task.get("mail") else ""}{" · 멈춰 둠" if task.get("paused") else ""}\n  내용: {task["what"]}{topics}')
+    listing = '\n'.join(line(task) for task in tasks) or '- (아직 없음)'
     return f'''
 
-여기는 사용자의 비서 대화입니다. 지금은 {now.strftime("%Y-%m-%d")}({DAY_NAMES[DAYS[now.weekday()]]}요일) {now.strftime("%H:%M")}입니다.
+여기는 사용자의 에이전트 대화입니다. 지금은 {now.strftime("%Y-%m-%d")}({DAY_NAMES[DAYS[now.weekday()]]}요일) {now.strftime("%H:%M")}입니다.
 - 사용자가 계속 챙겨 달라고 하는 일은 save_task 로 맡아 두고, 무엇을 언제 알려 줄지 한두 문장으로 확인해 줍니다. 시각을 말하지 않았으면 {default_time} 입니다.
+- 정한 날에 한 번만 알려 달라는 말(예: "마감 사흘 전에 알려줘")은 save_task 에 date 를 주어 맡습니다. 공고의 마감일에서 날을 셈해 정합니다.
 - 맡아 둔 일의 결과는 이 대화에 "[맡긴 일 실행]"으로 시작하는 차례 뒤에 올라옵니다. 사용자가 그 결과를 보고 바꿔 달라고 하면 그 일의 what 을 고쳐 저장합니다.
+- 데일리 보고에 분야·주제를 더하거나 빼 달라고 하면 그 일의 topics 를 고쳐 저장합니다.
+- 맡아 둔 일을 지금 한 번 해 보라거나 어떻게 오는지 받아 보고 싶다고 하면 run_task_now 를 부릅니다.
 - 한 번만 찾아 달라는 말이나 보통 질문에는 평소처럼 도구로 찾아 답합니다. 일을 저장하지 않습니다.
-- 맡을 수 있는 일은 {limit}개까지입니다.{"" if mail_ok else " 이 계정에는 메일 주소가 없어 결과를 메일로는 보낼 수 없습니다."}
+- 맡을 수 있는 일은 데일리 보고 말고 {limit}개까지입니다.{"" if mail_ok else " 이 계정은 메일을 받을 수 없어(주소가 없거나 메일 받기를 꺼 둠) 결과를 메일로는 보낼 수 없습니다."}
 - task_id 는 답에 쓰지 않고 일의 이름으로 말합니다.
 - 아래 목록이 지금 실제로 맡아 둔 일의 전부입니다. 앞선 대화에서 저장했다고 한 일이라도 목록에 없으면 사용자가 지운 것이니, 다시 맡기면 새로 저장합니다.
   저장했다거나 고쳤다고 말하려면 이번 차례에 save_task 를 불러 성공해야 합니다.
@@ -307,17 +450,20 @@ def note(tasks: list[dict[str, Any]], limit: int, mail_ok: bool, default_time: s
 
 
 class Desk:
-    """비서 대화에서만 모델에 주는 도구(맡긴 일 저장·지우기). load/save/remove 는 그 계정의 일을 읽고 쓰는 함수다."""
+    """에이전트 대화에서만 모델에 주는 도구(맡긴 일 저장·지우기·지금 하기, 메모). load/save/remove 는 그 계정의 일을 읽고 쓰는 함수다.
+    run_now: 일 하나를 지금 하기 시작하는 함수(task_id → 모델에 돌려줄 한 줄). 없으면 run_task_now 를 주지 않는다."""
 
     def __init__(self, load: Callable[[], list[dict[str, Any]]], save: Callable[[dict[str, Any]], None], remove: Callable[[str], None],
                  limit: int = 10, mail_ok: bool = False, default_time: str = '10:00',
-                 notes: Callable[[], list[dict[str, Any]]] | None = None, keep_notes: Callable[[list[dict[str, Any]]], None] | None = None, earliest: str = ''):
+                 notes: Callable[[], list[dict[str, Any]]] | None = None, keep_notes: Callable[[list[dict[str, Any]]], None] | None = None, earliest: str = '',
+                 run_now: Callable[[str], Awaitable[str]] | None = None):
         self.load, self.save, self.remove, self.limit, self.mail_ok, self.default_time = load, save, remove, limit, mail_ok, default_time
         self.earliest = earliest                             # 그날 자료 갱신이 도는 시각(minutes_late 참고)
         self.notes, self.keep_notes = notes, keep_notes      # 메모를 읽고 쓰는 함수(없으면 메모 도구를 주지 않는다)
+        self.run_now = run_now
 
     def specs(self) -> list[dict[str, Any]]:
-        return SPECS + (NOTE_SPECS if self.notes and self.keep_notes else [])
+        return SPECS + (RUN_SPECS if self.run_now else []) + (NOTE_SPECS if self.notes and self.keep_notes else [])
 
     def _note(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         notes, wanted = self.notes(), str(arguments.get('note_id') or '').strip()
@@ -340,6 +486,8 @@ class Desk:
             return None
         if name in ('save_note', 'delete_note'):
             return self._note(name, arguments) if self.notes and self.keep_notes else None
+        if name == 'run_task_now' and not self.run_now:
+            return None
         known = self.load()
         wanted = str(arguments.get('task_id') or '').strip()
         found = next((task for task in known if task['id'] == wanted), None)
@@ -351,19 +499,31 @@ class Desk:
                 return ToolResult(f'지울 일의 task_id 를 주세요. 지금 맡아 둔 일: {listing}', is_error=True)
             self.remove(found['id'])
             return ToolResult(json.dumps({'deleted': found['title']}, ensure_ascii=False), summary={'task': found['title'], 'deleted': True})
-        if found is None and len(known) >= self.limit:
+        if name == 'run_task_now':
+            if found is None:
+                return ToolResult(f'지금 할 일의 task_id 를 주세요. 지금 맡아 둔 일: {listing}', is_error=True)
+            told = await self.run_now(found['id'])
+            return ToolResult(json.dumps({'started': found['title'], 'note': told}, ensure_ascii=False), summary={'task': found['title'], 'started': True})
+        if found is None and sum(task.get('kind') != DAILY for task in known) >= self.limit:
             return ToolResult(f'맡을 수 있는 일은 {self.limit}개까지입니다. 지금 맡아 둔 일: {listing}. 하나를 지우거나 고치겠느냐고 사용자에게 물으세요.', is_error=True)
+        arguments = {key: value for key, value in arguments.items() if key != 'kind'}      # 데일리 보고는 화면의 첫 만남에서만 만든다
+        today = datetime.now().strftime('%Y-%m-%d')
         try:
             task = clean(arguments, found, self.default_time)
+            if task.get('date') and task['date'] < today and arguments.get('date'):
+                raise TaskError(f'date 는 오늘({today})이거나 그 뒤여야 합니다')
         except TaskError as exc:
             return ToolResult(f'{exc}. 고쳐서 다시 호출하세요.', is_error=True)
         remark = ''
         if task['mail'] and not self.mail_ok:
-            task['mail'], remark = False, ' 이 계정에는 메일 주소가 없어 메일로는 보내지 못합니다(대화에만 올립니다). 사용자에게 그렇게 알리세요.'
+            task['mail'], remark = False, ' 이 계정에는 메일 주소가 없어(또는 메일 받기를 꺼 두어) 메일로는 보내지 못합니다(대화에만 올립니다). 사용자에게 그렇게 알리세요.'
+        if arguments.get('topics') is not None and task.get('kind') != DAILY:
+            remark += ' topics 는 데일리 보고에만 씁니다(이 일에는 적용하지 않았습니다).'
         self.save(task)
         late = minutes_late(task, datetime.now(), self.earliest)
-        if not task['paused'] and late is not None and late >= 0 and (task.get('last') or {}).get('day') != datetime.now().strftime('%Y-%m-%d'):
+        if not task['paused'] and late is not None and late >= 0 and (task.get('last') or {}).get('day') != today:
             remark += ' 오늘 할 시각이 이미 지나서, 잠시 뒤 첫 결과가 이 대화에 올라옵니다. 사용자에게 그렇게 알리세요.'
         result = {'saved': task['title'], 'task_id': task['id'], 'schedule': when_text(task), 'notify': task['notify'], 'mail': task['mail'],
-                  'paused': task['paused'], 'note': '저장했습니다. 무엇을 언제 알려 줄지 한두 문장으로 확인해 주세요.' + remark}
+                  'paused': task['paused'], **({'topics': task['topics']} if task.get('kind') == DAILY else {}),
+                  'note': '저장했습니다. 무엇을 언제 알려 줄지 한두 문장으로 확인해 주세요.' + remark}
         return ToolResult(json.dumps(result, ensure_ascii=False), summary={'task': task['title'], 'when': when_text(task)})

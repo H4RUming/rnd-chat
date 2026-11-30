@@ -10,3 +10,4 @@ __pycache__/
 config.toml
 certs/
 data/
+config.toml.*

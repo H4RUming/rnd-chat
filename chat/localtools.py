@@ -121,10 +121,17 @@ class LocalTools:
         self.store, self.user = store, user
         self.previews = previews or Previews(store)
         self.sources = sources or Sources()
-        self.extra = extra                               # 이 대화에서만 더 주는 도구(비서 대화의 맡긴 일 도구). specs() 와 call() 이 있다
+        # 이 요청에서만 더 주는 도구 묶음(에이전트 대화의 맡긴 일 도구, 메일 도구 등). 하나 또는 목록이고, 저마다 specs() 와 call() 이 있다.
+        # call() 은 제 도구가 아니면 None 을 돌려준다(그러면 다음 묶음에 묻는다)
+        self.extras = [entry for entry in (extra if isinstance(extra, (list, tuple)) else [extra]) if entry is not None]
+
+    @property
+    def extra(self) -> Any:
+        """예전 이름(묶음이 하나뿐일 때 그것)."""
+        return self.extras[0] if self.extras else None
 
     def specs(self) -> list[dict[str, Any]]:
-        return SPECS + (self.extra.specs() if self.extra else [])
+        return SPECS + [spec for entry in self.extras for spec in entry.specs()]
 
     def observe(self, name: str, arguments: dict[str, Any], text: str, is_error: bool) -> tuple[str, dict[str, Any]]:
         """자료 서버의 결과에서 출처를 등록한다. (번호를 넣은 결과 글, 화면용 요약)"""
@@ -133,7 +140,11 @@ class LocalTools:
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult | None:
         """우리 도구가 아니면 None(그러면 MCP 쪽에서 찾는다)."""
         if name not in NAMES:
-            return await self.extra.call(name, arguments) if self.extra else None
+            for entry in self.extras:
+                result = await entry.call(name, arguments)
+                if result is not None:
+                    return result
+            return None
         arguments = dict(arguments)
         for key in ('blocks', 'edits', 'sheets', 'pages'):   # 모델이 목록을 JSON 글로 감싸 보내는 일이 있다: 풀어서 받는다
             if isinstance(arguments.get(key), str):

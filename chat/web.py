@@ -16,6 +16,7 @@ import asyncio
 from collections import OrderedDict
 import contextlib
 from datetime import datetime, timedelta
+import hashlib
 import hmac
 import html
 import json
@@ -39,7 +40,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import agent, brief, conditions, docs, editing, files as filestore, hwp, mailer, storage, sweep, tasks
+from . import agent, brief, conditions, configfile, docs, editing, files as filestore, geo, hwp, mailer, storage, sweep, tasks
+from . import cards
 from .auth import Session, Sessions, Throttle, Users, hash_password
 from .llm import Client, LlmError
 from .localtools import NAMES as LOCAL_TOOLS, LocalTools
@@ -52,11 +54,12 @@ COOKIE = 'rnd_session'
 API_HEADER, API_HEADER_VALUE = 'x-requested-with', 'rnd-chat'
 STATIC = Path(__file__).resolve().parent / 'static'
 _JS, _CSS, _FONT = 'text/javascript; charset=utf-8', 'text/css; charset=utf-8', 'font/woff2'
-STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS,
+STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'reset.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS,
                 'd2coding-400.woff2': _FONT, 'd2coding-700.woff2': _FONT, 'd2coding-400-all.woff2': _FONT, 'd2coding-700-all.woff2': _FONT}
 MAX_CONVERSATIONS, MAX_MESSAGES, CONTEXT_MESSAGES = 50, 200, 20
 MAX_ATTACHMENTS, EARLIER_PDF_TEXT, EARLIER_OUTLINE = 3, 8000, 5000
-MAX_SUGGESTIONS = 3              # 대화 기록에서 뽑아 권하는 일을 한 번에 몇 개까지 보여 줄지
+AGENT_TITLE = '에이전트'          # 에이전트 대화의 제목(대화 목록에 보인다)
+MAX_ADDED_TOPICS = 2             # 보통 대화에서 자주 물은 주제를 데일리 보고에 하루에 몇 개까지 더할지
 UNOPENED_SECONDS = 20            # 응답을 받아 가기 시작하지 않은 질문을 이만큼 기다렸다가 거둔다
 PAGE_WIDTHS = {'thumb': 420, 'full': 1500}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; "
@@ -66,9 +69,24 @@ LOGIN_ERRORS = {'1': '아이디 또는 비밀번호가 맞지 않습니다.', 'l
 LOGIN_ERROR_MARK = '<!--error-->'
 SIGNUP_MARK = '<!--signup-->'
 SIGNUP_LINK = '<a class="alt" href="/signup">회원가입</a>'
+FORGOT_MARK = '<!--forgot-->'
+FORGOT_LINK = '<a class="alt" href="/reset">비밀번호 찾기</a>'
 SIGNUP_NAME = re.compile(r'[A-Za-z0-9가-힣][A-Za-z0-9가-힣._-]{1,31}')
 SIGNUP_EMAIL = re.compile(r'[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+')
 MIN_PASSWORD = 8
+KEEP_VISIT_DAYS = 90             # 접속 기록(IP·위치)을 두는 날 수
+VISIT_EVERY = 600.0              # 같은 계정·같은 IP 의 접속을 기록에 고쳐 적는 간격(초)
+CODE_SECONDS, RESET_SECONDS, PASSKEY_SECONDS = 600, 1800, 300      # 메일 확인 코드, 비밀번호 재설정 링크, 패스키 확인의 유효 시간
+
+
+def _agent(text: str) -> str:
+    """브라우저 정보를 "Mac · Chrome" 처럼 줄인다(관리 화면에 보이는 정도만)."""
+    low = text.lower()
+    system = next((name for key, name in (('iphone', 'iPhone'), ('ipad', 'iPad'), ('android', 'Android'), ('windows', 'Windows'),
+                                          ('mac os', 'Mac'), ('cros', 'ChromeOS'), ('linux', 'Linux')) if key in low), '')
+    browser = next((name for key, name in (('whale', 'Whale'), ('edg/', 'Edge'), ('samsungbrowser', 'Samsung'), ('firefox', 'Firefox'),
+                                           ('chrome', 'Chrome'), ('safari', 'Safari')) if key in low), '')
+    return ' · '.join(part for part in (system, browser) if part) or text[:40]
 
 Runner = Callable[[list[dict[str, Any]], agent.Listener, Any], Awaitable[agent.Outcome]]
 
@@ -145,14 +163,47 @@ class Conversations:
         return found
 
     def assistant(self, user: str) -> dict[str, Any]:
-        """그 계정의 비서 대화(하나뿐이다). 없으면 만든다."""
+        """그 계정의 에이전트 대화(하나뿐이다). 없으면 만든다."""
         mine = self._data.setdefault(user, OrderedDict())
         found = next((item for item in mine.values() if item.get('kind') == 'assistant'), None)
         if found is None:
-            found = {'id': secrets.token_urlsafe(9), 'title': '비서', 'messages': [], 'updated': time.time(), 'sources': [], 'kind': 'assistant'}
+            found = {'id': secrets.token_urlsafe(9), 'title': AGENT_TITLE, 'messages': [], 'updated': time.time(), 'sources': [], 'kind': 'assistant'}
             mine[found['id']] = found
             self._keep(user, found)
+        elif found.get('title') == '\ube44\uc11c':       # 예전 이름(비·서)으로 만들어 둔 대화
+            found['title'] = AGENT_TITLE
+            self._keep(user, found)
         return found
+
+    def post(self, user: str, conversation_id: str, answer: str, **extra: Any) -> dict[str, Any] | None:
+        """질문 없이 조수의 글 하나만 잇는다(에이전트가 스스로 알리는 것, 예: 데일리 보고에 주제를 더했다)."""
+        item = self.get(user, conversation_id)
+        if item is None:
+            return None
+        item['messages'].append(_message('assistant', answer, None, **extra))
+        del item['messages'][:-MAX_MESSAGES]
+        item['updated'] = time.time()
+        self._data[user].move_to_end(conversation_id)
+        self._keep(user, item)
+        return item
+
+    def remove_message(self, user: str, conversation_id: str, index: Any) -> bool:
+        """메시지 하나를 지운다. 남은 답이 가리키지 않게 된 출처도 덜어 낸다."""
+        item = self.get(user, conversation_id)
+        if item is None or not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(item['messages']):
+            return False
+        del item['messages'][index]
+        self.tidy(user, conversation_id)
+        return True
+
+    def clear(self, user: str, conversation_id: str) -> None:
+        """대화의 메시지와 출처를 모두 지운다(대화 자체와 id 는 남는다)."""
+        self.mark(user, conversation_id, messages=[], sources=[], updated=time.time())
+
+    def drop_plain(self, user: str) -> None:
+        """에이전트 대화 말고 모든 대화를 지운다."""
+        for conversation_id in [key for key, item in self._data.get(user, {}).items() if item.get('kind') != 'assistant']:
+            self.delete(user, conversation_id)
 
     def tidy(self, user: str, conversation_id: str) -> None:
         """오래 이어지는 대화에서, 남아 있는 답이 가리키지 않는 출처를 덜어 낸다."""
@@ -236,7 +287,7 @@ class Conversations:
                     'sources': sources if sources is not None else []}
             mine[item['id']] = item
             while len(mine) > MAX_CONVERSATIONS:
-                dropped = next(key for key, kept in mine.items() if kept.get('kind') != 'assistant')      # 비서 대화는 밀려나지 않는다
+                dropped = next(key for key, kept in mine.items() if kept.get('kind') != 'assistant')      # 에이전트 대화는 밀려나지 않는다
                 del mine[dropped]
                 if self._database:
                     self._database.delete(user, dropped)
@@ -297,6 +348,21 @@ def _message(role: str, content: str, files: list | None, **extra: Any) -> dict[
     return message
 
 
+def _for_model(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """모델에 넘길 앞선 차례들. 에이전트가 혼자 올린 알림(added_topic)은 빼고, 메시지를 지워 같은 쪽 차례가 이어지면
+    앞의 것을 빼 사용자·조수가 번갈아 오게 한다(번갈지 않으면 받지 않는 모델이 있다)."""
+    kept: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get('added_topic'):
+            continue
+        if kept and kept[-1]['role'] == message['role']:
+            kept.pop()
+        kept.append(message)
+    if kept and kept[-1]['role'] == 'user':          # 뒤이어 이번 질문이 붙는다
+        kept.pop()
+    return kept
+
+
 def _brief_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     """도구 인자를 화면의 작업 기록에 남길 만큼만 줄인다(문서 내용처럼 긴 값은 건수만)."""
     brief: dict[str, Any] = {}
@@ -331,6 +397,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     sessions = sessions or Sessions(idle=web.session_hours * 3600.0, store=database,
                                     valid=lambda user, stamp: bool(stamp) and hmac.compare_digest(stamp, users.stamp(user)))
     conversations = Conversations(database)
+    checklists = cards.Checklists(database._connection if database is not None else None)      # 준비할 것 체크리스트(같은 파일의 checklists 표)
     store = filestore.FileStore(Path(settings.data_dir or tempfile.mkdtemp(prefix='rndchat-')) / 'files', clean=database is None)
     previews = filestore.Previews(store)
     hwp.configure(settings.rhwp)
@@ -356,7 +423,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         return outcome
     run = runner or default_runner
 
-    # ── 비서: 맡긴 일을 정해진 때에 해서 비서 대화에 올린다 ─────────────────────────
+    # ── 에이전트: 맡긴 일을 정해진 때에 해서 에이전트 대화에 올린다 ─────────────────────
     briefing = settings.briefing
     desk_on = briefing.enabled and database is not None          # 맡긴 일을 남길 곳이 있어야 한다
     emails = {str(entry.get('name')): str(entry.get('email') or '').strip() for entry in settings.users if str(entry.get('email') or '').strip()}
@@ -365,10 +432,19 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     running: set[tuple[str, str]] = set()                        # 지금 하고 있는 일 (계정, 일 id)
 
     def mail_ok(user: str) -> bool:
-        return bool(emails.get(user) and settings.mail.username)
+        """그 계정에 메일을 보낼 수 있는지(주소가 있고, 메일 설정이 있고, 사용자가 메일 받기를 끄지 않았다)."""
+        return bool(emails.get(user) and settings.mail.username and not (database is not None and profile_of(user).get('mail_off')))
+
+    def count_usage(user: str, outcome: Any = None, **amounts: int) -> None:
+        if database is None:
+            return
+        usage = getattr(outcome, 'usage', None) or {}
+        database.count(user, datetime.now().strftime('%Y-%m-%d'), prompt_tokens=usage.get('prompt_tokens', 0),
+                       completion_tokens=usage.get('completion_tokens', 0), **amounts)
 
     def profile_of(user: str) -> dict[str, Any]:
-        """계정에 딸린 것: notes(비서의 메모), suggestions(권하는 일), muted(권하지 말라고 한 주제), suggested(마지막으로 권할 것을 찾은 날)."""
+        """계정에 딸린 것: notes(에이전트의 메모), conditions(검색 조건), muted(데일리 보고에서 뺀 주제, 다시 더하지 않는다),
+        topics_day·topics_at(자주 물은 주제를 마지막으로 살핀 날·때), start_note(첫 만남에서 적은 메모의 id), mail_off(메일 받기를 끔)."""
         data = database.profile(user) if database is not None else {}
         data.pop('updated', None)
         return data
@@ -389,7 +465,40 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
 
     def desk_for(user: str) -> tasks.Desk:
         return tasks.Desk(lambda: database.tasks(user), lambda task: database.save_task(user, task), lambda task_id: database.delete_task(user, task_id),
-                          briefing.max_tasks, mail_ok(user), briefing.time, notes=lambda: notes_of(user), keep_notes=lambda notes: keep_profile(user, notes=notes), earliest=briefing.refresh_time)
+                          briefing.max_tasks, mail_ok(user), briefing.time, notes=lambda: notes_of(user), keep_notes=lambda notes: keep_profile(user, notes=notes),
+                          earliest=briefing.refresh_time, run_now=lambda task_id: run_now(user, task_id))
+
+    def start_job(work: Awaitable[Any]) -> asyncio.Task:
+        """응답과 상관없이 뒤에서 돌리는 일(맡긴 일을 지금 하기). 서버가 내려갈 때 거둔다."""
+        job = asyncio.ensure_future(work)
+        background.add(job)
+        job.add_done_callback(background.discard)
+        return job
+
+    async def run_now(user: str, task_id: str) -> str:
+        """run_task_now 도구: 일을 지금 하기 시작한다(결과는 에이전트 대화에, 메일을 받을 수 있으면 메일로도). 대화의 차례가 끝나기를
+        기다리지 않으므로, 모델 호출 수의 상한(gate)을 그 차례와 나눠 쓰다가 막히는 일이 없다."""
+        if (user, task_id) in running:
+            return '이미 하고 있습니다. 끝나면 이 대화에 결과가 올라옵니다.'
+        start_job(run_task(user, task_id, datetime.now().strftime('%Y-%m-%d'), force=True, mail=True))
+        return ('시작했습니다. 몇 분 뒤 이 대화에 결과가 올라오고 메일로도 갑니다.' if mail_ok(user) else
+                '시작했습니다. 몇 분 뒤 이 대화에 결과가 올라옵니다. 이 계정은 메일을 받을 수 없어(주소가 없거나 메일 받기를 꺼 둠) 메일로는 가지 않습니다.')
+
+    def mails_today(user: str) -> int:
+        day = datetime.now().strftime('%Y-%m-%d')
+        return sum(int(row['asked_mails']) for row in database.usage(day, user) if row['day'] == day) if database is not None else 0
+
+    def mailbox_for(user: str, sources: Sources) -> mailer.Mailbox | None:
+        """send_mail 도구(모든 대화). 받는 주소는 그 계정의 주소로 정해져 있고, 본문의 [번호] 는 이 대화의 출처로 메일 끝에 붙는다."""
+        if database is None or not settings.mail.username:
+            return None
+
+        async def deliver(subject: str, body: str) -> None:
+            page, plain = mailer.render(body, sources.items, subject, briefing.app_url)
+            await asyncio.to_thread(mailer.send, settings.mail, emails[user], subject, page, plain)
+            count_usage(user, mails=1, asked_mails=1)
+            log.info('model mail sent user=%s subject=%r', user, subject)
+        return mailer.Mailbox(deliver, lambda: mail_ok(user), lambda: mailer.MAX_PER_DAY - mails_today(user))
 
     if database is not None:                                     # 예전 아침 브리핑의 주제를 맡긴 일 하나로 옮긴다(한 번만)
         for owner, profile in database.profiles().items():
@@ -402,22 +511,27 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 log.info('brief topics moved to a task user=%s', owner)
             database.save_profile(owner, {**profile, 'moved': True}, time.time())
 
-    async def run_task(user: str, task_id: str, day: str, force: bool = False) -> dict[str, Any] | None:
-        """맡긴 일 하나를 한다: 찾아서 쓰기 → (알릴 것이 있으면) 비서 대화에 올리기 → 메일. force: 화면에서 지금 하라고 한 것(새 것이 없어도 올린다)."""
+    async def run_task(user: str, task_id: str, day: str, force: bool = False, mail: bool = False) -> dict[str, Any] | None:
+        """맡긴 일 하나를 한다: 찾아서 쓰기 → (알릴 것이 있으면) 에이전트 대화에 올리기 → 메일. force: 화면에서 지금 하라고 한 것(새 것이 없어도 올린다).
+        mail: 그 일의 메일 설정과 상관없이 메일로도 보낸다(run_task_now: "어떻게 오는지 메일로 보내줘"). 한 번만 하는 일은 하고 나면 지운다.
+        지금 하라고 한 것(force)은 정해진 실행과 따로 센다: 그날의 정해진 실행을 대신하지 않고, "새 것만" 가리는 기억(seen)도 건드리지 않는다
+        (기록은 last 가 아니라 last_now 에 둔다)."""
         def stored() -> dict[str, Any] | None:
             return next((task for task in database.tasks(user) if task['id'] == task_id), None)
         task = stored()
         if task is None or (user, task_id) in running:
             return None
         running.add((user, task_id))
-        earlier = task.get('last') or {}
+        record = 'last_now' if force else 'last'
+        earlier = task.get(record) or {}
         attempts = int(earlier.get('attempts') or 0) + 1 if earlier.get('day') == day else 1
-        database.save_task(user, {**task, 'last': {'day': day, 'status': 'running', 'at': time.time(), 'note': '', 'attempts': attempts}})
+        database.save_task(user, {**task, record: {'day': day, 'status': 'running', 'at': time.time(), 'note': '', 'attempts': attempts}})
 
         def finish(status: str, note: str = '', **more: Any) -> None:
             fresh = stored()                                     # 하는 동안 사용자가 고치거나 지웠을 수 있다
             if fresh is not None:
-                database.save_task(user, {**fresh, **more, 'last': {'day': day, 'status': status, 'at': time.time(), 'note': note[:300], 'attempts': attempts}})
+                database.save_task(user, {**fresh, **({} if force else more),
+                                          record: {'day': day, 'status': status, 'at': time.time(), 'note': note[:300], 'attempts': attempts}})
         created: list[dict[str, Any]] = []
         try:
             item = conversations.assistant(user)
@@ -432,37 +546,55 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                     steps[-1].update(is_error=event['is_error'], summary=event.get('summary') or {})
             sources = Sources(item['sources'])
             local = LocalTools(store, user, previews, sources)
-            order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user))
+            daily = task.get('kind') == tasks.DAILY
+            if daily:                                            # 데일리 보고: 검색 조건, 다른 맡긴 일, 준비 중인 체크리스트까지 보고 쓴다
+                chosen = conditions_of(user)
+                order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user), conditions=conditions.label(chosen),
+                                          others=[entry for entry in database.tasks(user) if entry['id'] != task_id and not entry.get('paused')],
+                                          checklists=[entry for entry in checklists.summaries(user) if entry['done'] < entry['total']])
+                local.system_note = conditions.note(chosen) + checklists.note(user)      # 체크리스트의 남은 항목·일정까지
+            else:
+                order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user))
             async with gate:
                 started = time.monotonic()
                 outcome = await asyncio.wait_for(run([{'role': 'user', 'content': order}], listen, local), timeout=1800)
+            count_usage(user, outcome, runs=1)
             answer = outcome.answer.strip()
             if not answer:
                 raise RuntimeError('결과 글이 비어 있습니다')
             known = {source['n']: source['url'] for source in sources.items}
             cited = [known[number] for number in sorted(cited_numbers(answer)) if number in known]
             kept = {'last_ok': day, 'seen': tasks.remember(task, cited)}
-            if not force and tasks.nothing_new(task, answer, cited):
+            gone = stored() is None or conversations.get(user, item['id']) is not item      # 하는 동안 지웠다(일을 지우거나 처음부터 다시)
+            if gone or (not force and tasks.nothing_new(task, answer, cited)):
                 for meta in created:                             # 올리지 않는 결과가 만든 파일은 남기지 않는다
                     store.delete(user, meta['id'])
+                if gone:
+                    log.info('task dropped while running user=%s task=%r', user, task['title'])
+                    return None
                 conversations.tidy(user, item['id'])
                 finish('quiet', **kept)
                 log.info('task quiet user=%s task=%r', user, task['title'])
                 return stored()
-            conversations.append(user, item['id'], order, answer, None, _latest_files(created), auto={'task': task_id, 'title': task['title'], 'day': day},
-                                 steps=steps, seconds=round(time.monotonic() - started, 1))
+            posted = conversations.append(user, item['id'], order, answer, None, _latest_files(created), auto={'task': task_id, 'title': task['title'], 'day': day, 'at': time.time()},
+                                          steps=steps, seconds=round(time.monotonic() - started, 1))['messages'][-1]
             conversations.tidy(user, item['id'])
             note = ''
-            if task.get('mail') and mail_ok(user):
+            if (task.get('mail') or mail) and mail_ok(user):
                 try:
-                    label = f'{task["title"]} · {int(day[5:7])}월 {int(day[8:10])}일'
+                    label = tasks.subject(task, day, answer)
                     page, plain = mailer.render(answer, sources.items, label, briefing.app_url)
                     await asyncio.to_thread(mailer.send, settings.mail, emails[user], label, page, plain)
                     note = 'mailed'
+                    count_usage(user, mails=1)
+                    posted['mailed'] = True                      # 화면에 "메일로 보냄"을 붙인다
+                    conversations.mark(user, item['id'])
                 except Exception as exc:                         # 메일이 안 가도 결과는 대화에 남는다
                     note = f'메일을 보내지 못했습니다: {type(exc).__name__}'
                     log.warning('task mail failed user=%s error=%s', user, type(exc).__name__)
             finish('done', note, **kept)
+            if task.get('date') and not force:                   # 한 번만 하는 일: 정한 날에 했으니 목록에서 뺀다(결과는 대화에 남는다)
+                database.delete_task(user, task_id)
             log.info('task done user=%s task=%r steps=%d mailed=%s', user, task['title'], len(steps), note == 'mailed')
         except Exception as exc:
             log.exception('task failed user=%s task=%s', user, task_id)
@@ -494,6 +626,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             if not users.taken(user):                            # 없어진 계정의 일은 하지 않는다
                 continue
             for task in mine:
+                if tasks.expired(task, day) and (user, task['id']) not in running:      # 한 번만 하는 일인데 하지 못하고 그날이 지났다
+                    database.delete_task(user, task['id'])
+                    log.info('one-off task expired user=%s task=%r', user, task['title'])
+                    continue
                 late = tasks.minutes_late(task, now, briefing.refresh_time)
                 if task.get('paused') or late is None or late < 0 or (user, task['id']) in running or (waiting and late < briefing.wait_minutes):
                     continue
@@ -507,38 +643,51 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             for user in conversations.users():
                 if users.taken(user):
                     try:
-                        await suggest_for(user, day)
+                        await pick_topics(user, day)
                     except Exception:
-                        log.exception('suggest failed user=%s', user)
+                        log.exception('topic pick failed user=%s', user)
         return made
 
-    async def suggest_for(user: str, day: str) -> list[dict[str, Any]]:
-        """보통 대화에서 거듭 물은 주제 가운데 아직 맡기지 않은 것을 골라 "이것도 챙겨 드릴까요" 하고 권할 거리로 둔다(일을 만들지는 않는다).
-        하루 한 번, 지난번에 찾은 뒤로 새 대화가 있었던 계정만 모델에 묻는다."""
+    def daily_of(user: str) -> dict[str, Any] | None:
+        return next((task for task in database.tasks(user) if task.get('kind') == tasks.DAILY), None)
+
+    async def pick_topics(user: str, day: str) -> list[str]:
+        """보통 대화에서 거듭 물은 주제 가운데 데일리 보고가 아직 챙기지 않는 것을 데일리 보고의 topics 에 스스로 더하고,
+        에이전트 대화에 한 줄로 알린다(added_topic: 화면에 "빼기"가 붙는다). 사용자가 뺀 주제(muted)는 다시 더하지 않는다.
+        하루 한 번, 데일리 보고가 있고 지난번에 살핀 뒤로 새 대화가 있었던 계정만 모델에 묻는다. 돌려주는 것: 더한 주제들."""
+        daily = daily_of(user)
         profile = profile_of(user)
-        pending = [entry for entry in profile.get('suggestions') or [] if isinstance(entry, dict) and entry.get('topic')]
-        if profile.get('suggested') == day:
-            return pending
+        if daily is None or profile.get('topics_day') == day:
+            return []
         talks = [item for item in conversations.items(user) if item.get('kind') != 'assistant']
         newest = max((float(item.get('updated') or 0) for item in talks), default=0.0)
-        changes: dict[str, Any] = {'suggested': day}
-        if len(pending) < MAX_SUGGESTIONS and newest > float(profile.get('suggested_at') or 0):
+        changes: dict[str, Any] = {'topics_day': day}
+        fresh: list[dict[str, str]] = []
+        if newest > float(profile.get('topics_at') or 0) and len(daily.get('topics') or []) < tasks.MAX_TOPICS:
             questions = brief.asked(talks, time.time(), briefing.history_days)
             if len(questions) >= 2:
                 if state['llm'] is None:
                     state['llm'] = Client(settings.llm)
-                taken = [*(profile.get('muted') or []), *(task['title'] for task in database.tasks(user)), *(entry['topic'] for entry in pending)]
-                found = await brief.interests(state['llm'], questions, [], MAX_SUGGESTIONS, taken)
-                known = {''.join(str(topic).split()).lower() for topic in taken}
-                fresh = [topic for topic in found if ''.join(topic['topic'].split()).lower() not in known][:MAX_SUGGESTIONS - len(pending)]
-                pending = [*pending, *({'id': secrets.token_urlsafe(5), 'day': day, **topic} for topic in fresh)]
-                changes.update(suggestions=pending, suggested_at=time.time())
-                log.info('suggested user=%s new=%d', user, len(fresh))
+                taken = [*(profile.get('muted') or []), *(daily.get('topics') or []), *(task['title'] for task in database.tasks(user) if task['id'] != daily['id'])]
+                found = await brief.interests(state['llm'], questions, [], MAX_ADDED_TOPICS + 2, taken)
+                known = {tasks.same_topic(topic) for topic in taken}
+                fresh = [entry for entry in found if tasks.same_topic(entry['topic']) not in known and len(entry['topic']) <= tasks.TOPIC_CHARS][:MAX_ADDED_TOPICS]
+                changes['topics_at'] = time.time()
         keep_profile(user, **changes)
-        return pending
+        daily = daily_of(user)                                   # 모델에 묻는 동안 사용자가 고쳤을 수 있다
+        if not fresh or daily is None:
+            return []
+        added = [entry for entry in fresh if entry['topic'] in tasks.clean_topics([*(daily.get('topics') or []), *(item['topic'] for item in fresh)])]
+        database.save_task(user, {**daily, 'topics': tasks.clean_topics([*(daily.get('topics') or []), *(entry['topic'] for entry in added)])})
+        thread = conversations.assistant(user)
+        for entry in added:
+            looking = {'과제': '과제', '둘 다': '공고·과제'}.get(entry.get('kind', ''), '공고')
+            conversations.post(user, thread['id'], f'요즘 자주 물어보신 **{entry["topic"]}** {looking}도 데일리 보고에 넣어 두었습니다.', added_topic=entry['topic'])
+        log.info('topics added user=%s new=%d', user, len(added))
+        return [entry['topic'] for entry in added]
 
     def today_of(user: str, now: datetime | None = None) -> dict[str, Any]:
-        """오늘 화면에 보일 것: 올라온 결과의 카드(오늘 것이 없으면 최근 7일 안의 마지막 날 것), 하는 중·소식 없음·실패·예정, 권하는 일."""
+        """오늘 화면에 보일 것: 올라온 결과의 카드(오늘 것이 없으면 최근 7일 안의 마지막 날 것), 하는 중·소식 없음·실패·예정."""
         now = now or datetime.now()
         day, mine, item = now.strftime('%Y-%m-%d'), database.tasks(user), conversations.assistant(user)
         feedback = {task['id']: {entry['day']: entry['value'] for entry in task.get('feedback') or []} for task in mine}
@@ -561,8 +710,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 'quiet': [task['title'] for task in mine if last[task['id']].get('day') == day and last[task['id']].get('status') == 'quiet'],
                 'errors': [{'task': task['id'], 'title': task['title'], 'note': last[task['id']].get('note') or ''} for task in mine
                            if last[task['id']].get('day') == day and last[task['id']].get('status') == 'error' and (user, task['id']) not in running],
-                'upcoming': upcoming,
-                'suggestions': [{key: entry.get(key, '') for key in ('id', 'topic', 'kind', 'conditions')} for entry in profile_of(user).get('suggestions') or []]}
+                'upcoming': upcoming}
 
     async def attachment_text(user: str, meta: dict[str, Any], current: bool) -> tuple[str, list[str]]:
         """첨부 하나를 모델에 설명하는 글과 쪽 그림(지금 질문일 때만). 고칠 수 있는 문서는 좌표가 적힌 개요를 준다."""
@@ -594,6 +742,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     async def model_message(user: str, message: dict[str, Any], current: bool) -> dict[str, Any]:
         """대화에 둔 메시지를 모델에 보낼 모양으로. 첨부는 지금 질문이면 쪽 그림까지, 지난 질문이면 글만 붙인다."""
         attached = message.get('files')
+        if isinstance(message.get('ask'), dict):         # 질문 카드를 띄운 답: 무엇을 물었는지도 알려 준다(사용자가 카드 대신 글로 답할 수 있다)
+            asked = '; '.join(question['question'] for question in message['ask'].get('questions') or [])
+            message = {**message, 'content': f'{message["content"]}\n\n[띄운 질문 카드{"" if message["ask"].get("answered") else "(아직 답 없음)"}: {asked}]'}
         if not attached:
             return {'role': message['role'], 'content': message['content']}
         if message['role'] != 'user':                    # 앞선 답에서 만든 파일: 이어서 고칠 수 있게 file_id 를 알려 준다
@@ -619,7 +770,34 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         return bool(origin) and urlsplit(origin).netloc.lower() == (request.headers.get('host') or '').lower()
 
     def current(request: Request) -> Session | None:
-        return sessions.get(request.cookies.get(COOKIE))
+        session = sessions.get(request.cookies.get(COOKIE))
+        if session is not None:
+            record_visit(session.user, request)
+        return session
+
+    # ── 접속 기록과 사용량(관리 화면에서 본다) ──
+    places = geo.Places(Path(settings.data_dir) / geo.FILE if settings.data_dir else None)
+    recorded: dict[tuple[str, str], float] = {}
+    pruned = {'day': ''}
+
+    def record_visit(user: str, request: Request, force: bool = False) -> None:
+        if database is None:
+            return
+        ip, now = client_ip(request), time.time()
+        if not force and now - recorded.get((user, ip), 0.0) < VISIT_EVERY:
+            return
+        if len(recorded) > 20000:
+            recorded.clear()
+        recorded[(user, ip)] = now
+        day = datetime.now().strftime('%Y-%m-%d')
+        try:
+            place = places(ip)
+        except Exception:                            # 위치 DB 가 깨져도 접속은 막지 않는다
+            place = ''
+        database.visit(user, day, ip, place, _agent(request.headers.get('user-agent', '')), now)
+        if pruned['day'] != day:
+            pruned['day'] = day
+            database.forget_visits((datetime.now() - timedelta(days=KEEP_VISIT_DAYS)).strftime('%Y-%m-%d'))
 
     def api_guard(request: Request, write: bool) -> Session | Response:
         session = current(request)
@@ -654,13 +832,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return RedirectResponse('/', status_code=303)
         message = LOGIN_ERRORS.get(request.query_params.get('error', ''), '')
         error = f'<p class="alert" role="alert">{html.escape(message)}</p>' if message else ''
-        page = (STATIC / 'login.html').read_text(encoding='utf-8').replace(LOGIN_ERROR_MARK, error).replace(SIGNUP_MARK, SIGNUP_LINK if signup_open else '')
+        page = ((STATIC / 'login.html').read_text(encoding='utf-8').replace(LOGIN_ERROR_MARK, error).replace(SIGNUP_MARK, SIGNUP_LINK if signup_open else '')
+                .replace(FORGOT_MARK, FORGOT_LINK if resettable() else ''))
         return Response(page, media_type='text/html; charset=utf-8')
 
     # ── 회원가입 신청: 받아만 두고, 관리자가 검토해 등록한다 ─────────────────────
     asked_at: list[float] = []                               # 최근 한 시간에 받은 신청의 시각(전체)
     asked_by: dict[str, list[float]] = {}                    # 접속 주소별
-    notify_to = signup.notify or next((str(entry.get('email') or '').strip() for entry in settings.users if entry.get('name') == signup.admin), '')
 
     def account_commands(name: str) -> list[str]:
         """이 서버에서 그 신청을 터미널로 승인·거절하는 명령(관리자에게 보내는 메일에 싣는다). 아이디는 가입할 때 글자를 가려 받아 그대로 써도 된다."""
@@ -746,15 +924,20 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                    ('알아 둘 것', ['승인하면 그 아이디로 바로 로그인할 수 있고, 신청한 사람에게 승인 메일이 갑니다.',
                                  '거절하면 신청이 지워지고, 신청한 사람에게는 알리지 않습니다.',
                                  '이미 등록한 계정을 지우는 일은 화면의 "계정" 메뉴에서만 됩니다(그 계정의 대화와 문서도 함께 지워집니다).'], [])])
-        return JSONResponse({'ok': True}, background=notice_task(notify_to, f'가입 신청: {name}', page, plain))
+        return JSONResponse({'ok': True}, background=notice_task(signup.notify or emails.get(signup.admin, ''), f'가입 신청: {name}', page, plain))
 
     async def accounts_api(request: Request) -> Response:
-        """관리자가 가입 신청을 검토한다: 목록, 승인(approve), 거절(reject), 등록된 계정 지우기(remove)."""
+        """관리자 화면: 가입 신청 검토(approve·reject), 등록된 계정의 정지(suspend)·해제(resume)·지우기(remove)·재설정 메일(reset),
+        계정마다의 최근 접속·사용량. ?name= 을 주면 그 계정의 접속 기록과 날별 사용량."""
         session = api_guard(request, write=request.method != 'GET')
         if isinstance(session, Response):
             return session
         if not signup_open or session.user != signup.admin:
             return JSONResponse({'error': '없는 주소입니다.'}, status_code=404)
+        if request.method == 'GET' and request.query_params.get('name'):
+            name = request.query_params['name']
+            since = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')
+            return JSONResponse({'name': name, 'visits': database.visits(name, 100), 'usage': database.usage(since, name)})
         told = None
         if request.method == 'POST':
             try:
@@ -762,29 +945,378 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 name, action = str(body.get('name') or ''), str(body.get('action') or '')
             except (ValueError, AttributeError):
                 name = action = ''
-            account = next((entry for entry in database.accounts() if entry['name'] == name), None)
-            if account is None or (action, account['status']) not in (('approve', 'pending'), ('reject', 'pending'), ('remove', 'active')):
-                return JSONResponse({'error': '그 신청이나 계정을 찾지 못했습니다.'}, status_code=404)
-            if action == 'approve':
-                if not users.add(name, account['password_hash']):
-                    return JSONResponse({'error': '이미 쓰이고 있는 아이디라 등록할 수 없습니다. 거절한 뒤 다른 아이디로 신청받으세요.'}, status_code=409)
-                database.activate_account(name, time.time())
-                emails.setdefault(name, account['email'])
-                page, plain = mailer.notice('가입이 승인되었습니다', [('아이디', name)], briefing.app_url, '로그인하러 가기')
-                told = notice_task(account['email'], '가입이 승인되었습니다', page, plain)
+            if action == 'reset':
+                if not users.known(name) or not resettable(name):
+                    return JSONResponse({'error': '메일 주소가 없거나 패스키로만 들어오는 계정이라 보낼 수 없습니다.'}, status_code=400)
+                told = reset_link(name, request)
             else:
-                database.delete_account(name)
-                if action == 'remove':                       # 로그인도, 남긴 것도 모두 없앤다(같은 아이디로 다시 가입한 사람이 물려받지 않게)
+                account = registered(name)
+                allowed = {('approve', 'pending'), ('reject', 'pending'), ('remove', 'active'), ('remove', 'suspended'), ('suspend', 'active'), ('resume', 'suspended')}
+                if account is None or (action, account['status']) not in allowed:
+                    return JSONResponse({'error': '그 신청이나 계정을 찾지 못했습니다.'}, status_code=404)
+                if action == 'approve':
+                    if not users.add(name, account['password_hash']):
+                        return JSONResponse({'error': '이미 쓰이고 있는 아이디라 등록할 수 없습니다. 거절한 뒤 다른 아이디로 신청받으세요.'}, status_code=409)
+                    database.activate_account(name, time.time())
+                    emails.setdefault(name, account['email'])
+                    page, plain = mailer.notice('가입이 승인되었습니다', [('아이디', name)], briefing.app_url, '로그인하러 가기')
+                    told = notice_task(account['email'], '가입이 승인되었습니다', page, plain)
+                elif action == 'suspend':                        # 남긴 것은 두고 로그인만 막는다
+                    database.set_account(name, status='suspended')
                     users.remove(name)
-                    emails.pop(name, None)
                     sessions.drop_user(name)
-                    conversations.purge(name)
-                    store.purge(name)
-                    database.forget(name)
+                elif action == 'resume':
+                    if not users.add(name, account['password_hash']):
+                        return JSONResponse({'error': '이미 쓰이고 있는 아이디라 되살릴 수 없습니다.'}, status_code=409)
+                    database.set_account(name, status='active')
+                    emails.setdefault(name, account['email'])        # 정지된 채 서버가 떴으면 주소를 모른다
+                elif action == 'reject':
+                    database.delete_account(name)
+                else:
+                    remove_account(name)
             log.info('account %s name=%r by=%s', action, name, session.user)
-        listed = [{key: account[key] for key in ('name', 'email', 'status', 'created', 'decided')} for account in database.accounts()]
-        return JSONResponse({'pending': [entry for entry in listed if entry['status'] == 'pending'],
-                             'active': [entry for entry in listed if entry['status'] == 'active']}, background=told)
+        return JSONResponse(admin_listing(), background=told)
+
+    def admin_listing() -> dict[str, Any]:
+        accounts = database.accounts()
+        listed = [{key: account[key] for key in ('name', 'email', 'status', 'created', 'decided')} for account in accounts]
+        now = datetime.now()
+        today, month = now.strftime('%Y-%m-%d'), now.strftime('%Y-%m-01')
+        totals: dict[str, dict[str, dict[str, int]]] = {}
+        for row in database.usage(month):
+            for span in ('month', 'today') if row['day'] == today else ('month',):
+                kept = totals.setdefault(row['user'], {}).setdefault(span, dict.fromkeys(database.USAGE, 0))
+                for key in database.USAGE:
+                    kept[key] += row[key]
+        last = database.last_visits()
+        names = [str(entry.get('name')) for entry in settings.users] + [account['name'] for account in accounts if account['status'] in ('active', 'suspended')]
+        people = []
+        for name in dict.fromkeys(names):
+            entry = next((account for account in accounts if account['name'] == name), None)
+            empty = dict.fromkeys(database.USAGE, 0)
+            people.append({'name': name, 'email': emails.get(name) or (entry or {}).get('email', ''), 'kind': 'config' if name in users.configured else 'signup',
+                           'status': entry['status'] if entry else 'active', 'created': entry['created'] if entry else 0,
+                           'verified': name in users.configured or bool(entry and entry['verified']), 'passkeys': len(database.passkeys(name)),
+                           'passkey_only': name in users.passkey_only, 'last': last.get(name),
+                           'today': totals.get(name, {}).get('today', empty), 'month': totals.get(name, {}).get('month', empty), 'files': store.size(name)})
+        return {'pending': [entry for entry in listed if entry['status'] == 'pending'], 'active': [entry for entry in listed if entry['status'] == 'active'],
+                'people': people, 'credit': geo.CREDIT, 'credit_url': geo.CREDIT_URL, 'located': places.path is not None and places.path.is_file()}
+
+    # ── 계정 설정: 비밀번호·메일 주소·메일 받기·패스키·계정 지우기 ─────────────────
+    # 설정 파일에 적힌 계정(관리자)은 설정 파일을 고쳐 쓰고, 가입으로 생긴 계정은 저장소를 고친다.
+    codes: dict[str, dict[str, Any]] = {}                    # 계정 → 메일 주소 확인 코드
+    resets: dict[str, dict[str, Any]] = {}                   # 재설정 링크 토큰의 해시 → 계정
+    reset_asked: dict[str, list[float]] = {}                 # 접속 주소별 재설정 요청 시각
+    passkey_logins: dict[str, tuple[bytes, float]] = {}      # 패스키 로그인 확인 → (challenge, 만료 시각)
+
+    def resettable(user: str = '') -> bool:
+        """비밀번호를 메일로 재설정할 수 있는지. 패스키로만 들어오는 계정은 메일만으로 비밀번호를 되살릴 수 없게 막는다."""
+        if user and user in users.configured and not settings.config:      # 고쳐 쓸 설정 파일이 없다
+            return False
+        return bool(settings.mail.username and (database is not None or not user)) and (not user or (bool(emails.get(user)) and user not in users.passkey_only))
+
+    def registered(user: str) -> dict[str, Any] | None:
+        return next((entry for entry in database.accounts() if entry['name'] == user), None) if database is not None else None
+
+    def write_config(user: str, values: dict[str, Any]) -> None:
+        if not settings.config:
+            raise configfile.ConfigError('설정 파일 없이 띄운 서버라 바꿀 수 없습니다')
+        configfile.set_user(settings.config, user, values)
+        for entry in settings.users:                         # 서버가 들고 있는 설정 값도 맞춘다(다시 띄우지 않아도 되게)
+            if isinstance(entry, dict) and entry.get('name') == user:
+                for key, value in values.items():
+                    if value is None:
+                        entry.pop(key, None)
+                    else:
+                        entry[key] = value
+
+    def save_password(user: str, hashed: str) -> None:
+        if user in users.configured:
+            write_config(user, {'password_hash': hashed, 'password': None})
+        else:
+            database.set_account(user, password_hash=hashed)
+        users.set_hash(user, hashed)
+        sessions.drop_user(user)                             # 다른 곳의 로그인은 모두 끊는다(바꾼 사람에게는 새 로그인을 준다)
+        for key in [key for key, entry in resets.items() if entry['user'] == user]:
+            resets.pop(key, None)
+
+    def save_email(user: str, address: str) -> None:
+        if user in users.configured:
+            write_config(user, {'email': address})
+        else:
+            database.set_account(user, email=address, verified=time.time())
+        emails[user] = address
+
+    def password_problem(user: str, password: str) -> str:
+        if not MIN_PASSWORD <= len(password) <= 256 or password.casefold() == user.casefold():
+            return f'비밀번호는 {MIN_PASSWORD}자 이상이고 아이디와 달라야 합니다.'
+        return ''
+
+    def account_info(user: str) -> dict[str, Any]:
+        entry = registered(user)
+        keys = database.passkeys(user) if database is not None else []
+        return {'name': user, 'email': emails.get(user, ''), 'verified': user in users.configured or bool(entry and entry.get('verified')),
+                'configured': user in users.configured, 'mail': not (database is not None and profile_of(user).get('mail_off')),
+                'mail_ready': bool(settings.mail.username), 'passkey_only': user in users.passkey_only,
+                'passkeys': [{'id': key['id'], 'name': key['name'], 'created': key['created'], 'used': key['used']} for key in keys],
+                'deletable': user not in users.configured and entry is not None, 'pending_email': (codes.get(user) or {}).get('email', '')}
+
+    async def account_api(request: Request) -> Response:
+        session = api_guard(request, write=request.method != 'GET')
+        if isinstance(session, Response):
+            return session
+        user = session.user
+        if request.method == 'GET':
+            return JSONResponse(account_info(user))
+        try:
+            body = json.loads(await request.body())
+            action = str(body.get('action') or '')
+        except (ValueError, AttributeError):
+            return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
+        now = time.time()
+
+        def confirm(password: str) -> Response | None:
+            """비밀번호를 다시 묻는 일. 틀리는 수를 로그인과 같은 한도로 센다."""
+            key = f'confirm:{user}'
+            if throttle.locked_for(key):
+                return JSONResponse({'error': '여러 번 틀려 잠시 잠겼습니다. 잠시 뒤 다시 해 보세요.'}, status_code=429)
+            if not users.matches(user, password):
+                throttle.failure(key)
+                return JSONResponse({'error': '지금 비밀번호가 맞지 않습니다.', 'field': 'current'}, status_code=400)
+            throttle.success(key)
+            return None
+        try:
+            if action == 'password':
+                current_password, password = str(body.get('current') or ''), str(body.get('password') or '')
+                refused = confirm(current_password)
+                if refused:
+                    return refused
+                problem = password_problem(user, password) or ('지금 비밀번호와 달라야 합니다.' if password == current_password else '')
+                if problem:
+                    return JSONResponse({'error': problem, 'field': 'password'}, status_code=400)
+                save_password(user, await asyncio.to_thread(hash_password, password))
+                log.info('password changed user=%s', user)
+                return signed_in(JSONResponse(account_info(user)), user, request)
+            if action == 'email_code':
+                address = str(body.get('email') or '').strip()
+                if len(address) > 120 or not SIGNUP_EMAIL.fullmatch(address):
+                    return JSONResponse({'error': '메일 주소를 확인해 주세요.', 'field': 'email'}, status_code=400)
+                if address.casefold() == emails.get(user, '').casefold():
+                    return JSONResponse({'error': '지금 쓰는 주소와 같습니다.', 'field': 'email'}, status_code=400)
+                if not settings.mail.username:
+                    return JSONResponse({'error': '메일을 보낼 설정이 없어 주소를 확인할 수 없습니다.'}, status_code=400)
+                sent = [moment for moment in (codes.get(user) or {}).get('sent', []) if now - moment < 3600]
+                if sent and now - sent[-1] < 60 or len(sent) >= 5:
+                    return JSONResponse({'error': '확인 코드를 방금 보냈습니다. 잠시 뒤 다시 보내 주세요.'}, status_code=429)
+                code = f'{secrets.randbelow(10 ** 6):06d}'
+                codes[user] = {'email': address, 'digest': hashlib.sha256(code.encode()).hexdigest(), 'until': now + CODE_SECONDS, 'tries': 0, 'sent': sent + [now]}
+                page, plain = mailer.notice('메일 주소 확인', [('확인 코드', code), ('아이디', user)], '', '')
+                return JSONResponse(account_info(user), background=notice_task(address, f'확인 코드 {code}', page, plain))
+            if action == 'email_confirm':
+                entry, code = codes.get(user) or {}, str(body.get('code') or '').strip()
+                if not entry.get('digest') or now > entry['until'] or entry['tries'] >= 5:
+                    if entry:                                    # 코드는 버리되 보낸 기록은 남긴다(다시 보내는 한도가 풀리지 않게)
+                        codes[user] = {'sent': entry.get('sent', [])}
+                    return JSONResponse({'error': '확인 코드가 만료되었습니다. 다시 보내 주세요.', 'field': 'code'}, status_code=400)
+                if not hmac.compare_digest(hashlib.sha256(code.encode()).hexdigest(), entry['digest']):
+                    entry['tries'] += 1
+                    return JSONResponse({'error': '확인 코드가 맞지 않습니다.', 'field': 'code'}, status_code=400)
+                codes[user] = {'sent': entry.get('sent', [])}
+                save_email(user, entry['email'])
+                log.info('email changed user=%s', user)
+                return JSONResponse(account_info(user))
+            if action == 'mail' and database is not None:
+                keep_profile(user, mail_off=body.get('on') is False)
+                return JSONResponse(account_info(user))
+            if action == 'passkey_remove' and database is not None:
+                if not database.delete_passkey(user, str(body.get('id') or '')):
+                    return JSONResponse({'error': '그 패스키를 찾지 못했습니다.'}, status_code=404)
+                if user in users.passkey_only and not database.passkeys(user):      # 마지막 패스키를 지우면 비밀번호 로그인을 되살린다(들어올 길이 없어지지 않게)
+                    write_config(user, {'passkey_only': None})
+                    users.passkey_only.discard(user)
+                return JSONResponse(account_info(user))
+            if action == 'passkey_only' and user in users.configured and database is not None:
+                on = body.get('on') is True
+                if on and not database.passkeys(user):
+                    return JSONResponse({'error': '먼저 패스키를 등록해 주세요.'}, status_code=400)
+                write_config(user, {'passkey_only': True if on else None})
+                (users.passkey_only.add if on else users.passkey_only.discard)(user)
+                log.info('passkey_only=%s user=%s', on, user)
+                return JSONResponse(account_info(user))
+            if action == 'delete' and user not in users.configured and registered(user) is not None:
+                refused = confirm(str(body.get('password') or ''))
+                if refused:
+                    return refused
+                remove_account(user)
+                log.info('account deleted by owner user=%s', user)
+                response = JSONResponse({'ok': True})
+                response.delete_cookie(COOKIE, path='/')
+                return response
+        except configfile.ConfigError as exc:
+            log.error('config write failed user=%s: %s', user, exc)
+            return JSONResponse({'error': f'설정 파일을 고치지 못했습니다: {exc}'}, status_code=500)
+        return JSONResponse({'error': '할 수 없는 요청입니다.'}, status_code=400)
+
+    def remove_account(name: str) -> None:
+        """가입으로 생긴 계정을 지운다: 로그인도, 남긴 것도 모두(같은 아이디로 다시 가입한 사람이 물려받지 않게)."""
+        database.delete_account(name)
+        users.remove(name)
+        emails.pop(name, None)
+        sessions.drop_user(name)
+        conversations.purge(name)
+        store.purge(name)
+        database.forget(name)
+        checklists.forget(name)
+        codes.pop(name, None)                                # 보내 둔 확인 코드·재설정 링크도(같은 아이디로 다시 가입한 사람이 쓰지 못하게)
+        for key in [key for key, entry in resets.items() if entry['user'] == name]:
+            resets.pop(key, None)
+
+    # ── 패스키: 기기(맥 키체인, 휴대폰)에 둔 열쇠로 비밀번호 없이 들어온다 ──
+    def relying_party(request: Request) -> tuple[str, str]:
+        """(rp_id, origin). 브라우저가 지금 열고 있는 주소 그대로다(공개 도메인에서 등록한 패스키는 그 도메인에서만 쓰인다)."""
+        host = (request.headers.get('host') or 'localhost').lower()
+        return host.rsplit(':', 1)[0] if not host.startswith('[') else host, f'{"https" if is_https(request) else "http"}://{host}'
+
+    def guest_api(request: Request, limit: int = 8192) -> Response | None:
+        if not (same_origin(request) and request.headers.get(API_HEADER) == API_HEADER_VALUE):
+            return JSONResponse({'error': '요청을 확인하지 못했습니다.'}, status_code=403)
+        declared = request.headers.get('content-length') or ''
+        if not declared.isdigit() or int(declared) > limit:
+            return JSONResponse({'error': '요청이 너무 큽니다.'}, status_code=413)
+        return None
+
+    async def passkey_api(request: Request) -> Response:
+        """등록(로그인한 사람): step=options → step=finish. 로그인(아무나): step=login_options → step=login."""
+        import webauthn
+        from webauthn.helpers import bytes_to_base64url
+        from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, ResidentKeyRequirement,
+                                              UserVerificationRequirement)
+        if database is None:
+            return JSONResponse({'error': '패스키를 둘 곳이 없습니다.'}, status_code=404)
+        refused = guest_api(request, limit=16384)
+        if refused:
+            return refused
+        try:
+            body = json.loads(await request.body())
+            step = str(body.get('step') or '')
+        except (ValueError, AttributeError):
+            return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
+        rp_id, origin = relying_party(request)
+        now, ip = time.time(), client_ip(request)
+        if step in ('login_options', 'login'):
+            if ip_throttle.locked_for(ip):
+                return JSONResponse({'error': '로그인 시도가 많아 잠시 잠겼습니다.'}, status_code=429)
+            if step == 'login_options':
+                for key in [key for key, (_, until) in passkey_logins.items() if until < now] + (list(passkey_logins)[:500] if len(passkey_logins) > 2000 else []):
+                    passkey_logins.pop(key, None)
+                options = webauthn.generate_authentication_options(rp_id=rp_id, user_verification=UserVerificationRequirement.REQUIRED)
+                token = secrets.token_urlsafe(18)
+                passkey_logins[token] = (options.challenge, now + PASSKEY_SECONDS)
+                return JSONResponse({'token': token, 'options': json.loads(webauthn.options_to_json(options))})
+            challenge, until = passkey_logins.pop(str(body.get('token') or ''), (b'', 0.0))
+            credential = body.get('credential') if isinstance(body.get('credential'), dict) else {}
+            stored = database.passkey(str(credential.get('id') or ''))
+            try:
+                if not challenge or until < now or stored is None or not users.known(stored['user']):
+                    raise ValueError('unknown')
+                checked = webauthn.verify_authentication_response(credential=credential, expected_challenge=challenge, expected_rp_id=rp_id,
+                                                                  expected_origin=origin, credential_public_key=stored['public_key'],
+                                                                  credential_current_sign_count=stored['sign_count'], require_user_verification=True)
+            except Exception as exc:
+                ip_throttle.failure(ip)
+                log.warning('passkey login failed ip=%s: %s', ip, type(exc).__name__)
+                return JSONResponse({'error': '패스키를 확인하지 못했습니다.'}, status_code=400)
+            database.used_passkey(stored['id'], checked.new_sign_count, now)
+            log.info('login ok (passkey) user=%s ip=%s', stored['user'], ip)
+            record_visit(stored['user'], request, force=True)
+            return signed_in(JSONResponse({'ok': True}), stored['user'], request)
+        session = current(request)
+        if session is None:
+            return JSONResponse({'error': '로그인이 필요합니다.'}, status_code=401)
+        user = session.user
+        if step == 'options':
+            if len(database.passkeys(user)) >= 10:
+                return JSONResponse({'error': '패스키는 10개까지 둘 수 있습니다.'}, status_code=400)
+            options = webauthn.generate_registration_options(
+                rp_id=rp_id, rp_name='R&D 검색', user_name=user, user_id=hashlib.sha256(f'rnd-chat user {user}'.encode()).digest()[:16],
+                authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.REQUIRED,
+                                                                       user_verification=UserVerificationRequirement.REQUIRED),
+                exclude_credentials=[PublicKeyCredentialDescriptor(id=webauthn.base64url_to_bytes(key['id'])) for key in database.passkeys(user)])
+            session.data['passkey'] = (options.challenge, now + PASSKEY_SECONDS)
+            return JSONResponse({'options': json.loads(webauthn.options_to_json(options))})
+        if step == 'finish':
+            challenge, until = session.data.pop('passkey', (b'', 0.0))
+            try:
+                if not challenge or until < now:
+                    raise ValueError('expired')
+                checked = webauthn.verify_registration_response(credential=body.get('credential'), expected_challenge=challenge, expected_rp_id=rp_id,
+                                                                expected_origin=origin, require_user_verification=True)
+            except Exception as exc:
+                log.warning('passkey register failed user=%s: %s', user, type(exc).__name__)
+                return JSONResponse({'error': '패스키를 등록하지 못했습니다. 다시 해 보세요.'}, status_code=400)
+            if database.passkey(bytes_to_base64url(checked.credential_id)) is not None:        # 이미 있는 패스키(남의 것을 덮어쓰지 못하게)
+                return JSONResponse({'error': '이미 등록된 패스키입니다.'}, status_code=409)
+            label = str(body.get('name') or '').strip()[:40] or _agent(request.headers.get('user-agent', ''))
+            database.add_passkey(bytes_to_base64url(checked.credential_id), user, checked.credential_public_key, checked.sign_count, label, now)
+            log.info('passkey added user=%s name=%r', user, label)
+            return JSONResponse(account_info(user))
+        return JSONResponse({'error': '할 수 없는 요청입니다.'}, status_code=400)
+
+    # ── 비밀번호 찾기: 등록된 메일로 재설정 링크를 보낸다 ──
+    async def reset_page(request: Request) -> Response:
+        if not resettable():
+            return Response('not found', status_code=404)
+        return Response((STATIC / 'reset.html').read_bytes(), media_type='text/html; charset=utf-8')
+
+    def reset_link(user: str, request: Request) -> BackgroundTask | None:
+        token = secrets.token_urlsafe(32)
+        for key in [key for key, entry in resets.items() if entry['until'] < time.time()]:
+            resets.pop(key, None)
+        resets[hashlib.sha256(token.encode()).hexdigest()] = {'user': user, 'until': time.time() + RESET_SECONDS}
+        base = briefing.app_url or relying_party(request)[1]
+        page, plain = mailer.notice('비밀번호 재설정', [('아이디', user), ('유효 시간', f'{RESET_SECONDS // 60}분')], f'{base}/reset?token={token}', '새 비밀번호 정하기')
+        return notice_task(emails[user], '비밀번호 재설정', page, plain)
+
+    async def reset_api(request: Request) -> Response:
+        if not resettable():
+            return JSONResponse({'error': '없는 주소입니다.'}, status_code=404)
+        refused = guest_api(request, limit=2048)
+        if refused:
+            return refused
+        try:
+            body = json.loads(await request.body())
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
+        now, ip = time.time(), client_ip(request)
+        if body.get('token'):                                # 링크를 받아 새 비밀번호를 정한다
+            entry = resets.get(hashlib.sha256(str(body['token']).encode()).hexdigest())
+            if not entry or entry['until'] < now or not users.known(entry['user']) or not resettable(entry['user']):
+                return JSONResponse({'error': '링크가 만료되었습니다. 비밀번호 찾기를 다시 해 주세요.'}, status_code=400)
+            password = str(body.get('password') or '')
+            problem = password_problem(entry['user'], password)
+            if problem:
+                return JSONResponse({'error': problem, 'field': 'password'}, status_code=400)
+            try:
+                save_password(entry['user'], await asyncio.to_thread(hash_password, password))
+            except configfile.ConfigError as exc:
+                return JSONResponse({'error': f'설정 파일을 고치지 못했습니다: {exc}'}, status_code=500)
+            log.info('password reset user=%s ip=%s', entry['user'], ip)
+            return JSONResponse({'ok': True})
+        asked = [moment for moment in reset_asked.get(ip, []) if now - moment < 3600]
+        if len(reset_asked) > 5000:
+            reset_asked.clear()
+        if len(asked) >= 5:
+            return JSONResponse({'error': '요청이 많습니다. 잠시 뒤 다시 해 주세요.'}, status_code=429)
+        reset_asked[ip] = asked + [now]
+        wanted = str(body.get('name') or '').strip()[:120]
+        user = next((name for name in users.names if wanted and (name == wanted or emails.get(name, '').casefold() == wanted.casefold())), None)
+        told = None
+        if user is not None and resettable(user):
+            told = reset_link(user, request)
+            log.info('password reset asked user=%s ip=%s', user, ip)
+        return JSONResponse({'ok': True}, background=told)     # 계정이 있든 없든 같은 답(있는 아이디를 캐내지 못하게)
 
     async def login(request: Request) -> Response:
         if not same_origin(request):
@@ -804,7 +1336,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return RedirectResponse('/login?error=1' + ('&next=accounts' if onward else ''), status_code=303)
         throttle.success(name)
         log.info('login ok user=%s ip=%s', name, ip)
-        response = RedirectResponse('/?view=accounts' if onward else '/', status_code=303)
+        record_visit(name, request, force=True)
+        return signed_in(RedirectResponse('/?view=accounts' if onward else '/', status_code=303), name, request)
+
+    def signed_in(response: Response, name: str, request: Request) -> Response:
         response.set_cookie(COOKIE, sessions.create(name, users.stamp(name)), max_age=int(sessions.lifetime), httponly=True, samesite='strict',
                             secure=is_https(request), path='/')
         return response
@@ -843,8 +1378,14 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         return JSONResponse({'conditions': chosen})
 
     async def conversation_list(request: Request) -> Response:
-        session = api_guard(request, write=False)
-        return session if isinstance(session, Response) else JSONResponse({'conversations': conversations.list(session.user)})
+        """GET: 대화 목록. DELETE: 에이전트 대화 말고 모든 대화를 지운다(올린·만든 파일은 문서 목록에 남는다)."""
+        session = api_guard(request, write=request.method != 'GET')
+        if isinstance(session, Response):
+            return session
+        if request.method == 'DELETE':
+            conversations.drop_plain(session.user)
+            log.info('plain conversations deleted user=%s', session.user)
+        return JSONResponse({'conversations': conversations.list(session.user)})
 
     async def conversation(request: Request) -> Response:
         session = api_guard(request, write=request.method != 'GET')
@@ -876,19 +1417,34 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             conversation_id = body.get('conversation_id')
             regenerate = body.get('regenerate') is True
             wanted = body.get('attachments') or []
+            ask_id, answers = body.get('ask_id'), body.get('answers')          # 질문 카드에 대한 답(cards.read_answers)
         except (ValueError, AttributeError):
             return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
         previous = conversations.get(session.user, conversation_id) if isinstance(conversation_id, str) else None
         if conversation_id and previous is None:
             return JSONResponse({'error': '없는 대화입니다.'}, status_code=404)
         earlier = previous['messages'] if previous else []
+        answered, pairs = None, []                   # 질문 카드에 답한 것이면: 그 카드가 실린 답 메시지, 대화에 둘 [{question, answer}]
         if regenerate:                               # 마지막 질문을 다시 묻고, 그 답을 새 답으로 바꾼다
-            if len(earlier) < 2 or (previous.get('kind') == 'brief' and len(earlier) == 2) or earlier[-2].get('auto'):       # 브리핑·맡긴 일의 결과는 질문에서 나온 답이 아니다
+            if (len(earlier) < 2 or (previous.get('kind') == 'brief' and len(earlier) == 2) or earlier[-2].get('auto')       # 브리핑·맡긴 일의 결과는 질문에서 나온 답이 아니다
+                    or earlier[-2].get('role') != 'user' or earlier[-1].get('role') != 'assistant'):      # 에이전트가 혼자 올린 글, 지워서 짝이 깨진 차례
                 return JSONResponse({'error': '다시 만들 답이 없습니다.'}, status_code=400)
             asked, earlier = earlier[-2], earlier[:-2]
             question, attached = asked['content'], asked.get('files') or []
         else:
-            if not question or len(question) > web.max_question_chars:
+            if ask_id is not None:                       # 카드의 답으로 모델에 보낼 글을 만든다(message 는 비어도 되고, 있으면 덧붙인다)
+                answered = cards.find_ask(earlier, ask_id)
+                if answered is None:
+                    return JSONResponse({'error': '없는 질문 카드입니다.'}, status_code=404)
+                if answered['ask'].get('answered'):
+                    return JSONResponse({'error': '이미 답한 질문 카드입니다.'}, status_code=409)
+                if len(question) > web.max_question_chars:
+                    return JSONResponse({'error': f'질문은 1~{web.max_question_chars}자여야 합니다.'}, status_code=400)
+                try:
+                    question, pairs = cards.read_answers(answered['ask'], answers, question)
+                except cards.CardError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=400)
+            elif not question or len(question) > web.max_question_chars:
                 return JSONResponse({'error': f'질문은 1~{web.max_question_chars}자여야 합니다.'}, status_code=400)
             if not isinstance(wanted, list) or len(wanted) > MAX_ATTACHMENTS or not all(isinstance(item, str) for item in wanted):
                 return JSONResponse({'error': f'첨부는 {MAX_ATTACHMENTS}개까지입니다.'}, status_code=400)
@@ -901,8 +1457,11 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 attached.append(found[0])
         if session.busy:
             return JSONResponse({'error': '앞선 질문에 답하는 중입니다.'}, status_code=409)
+        if answered is not None:
+            answered['ask']['answered'] = True       # 다른 창에서 같은 카드에 또 답하지 못하게 바로 막는다(답을 못 만들면 되돌린다)
         queue: asyncio.Queue = asyncio.Queue()
         created: list[dict[str, Any]] = []
+        card: dict[str, Any] = {'ask': None, 'checklist': None}      # 이번 답이 띄운 질문 카드, 만들거나 고친 체크리스트의 id
 
         steps: list[dict[str, Any]] = []                 # 도구 사용 내역(대화를 다시 열어도 볼 수 있게 답과 함께 둔다)
 
@@ -913,28 +1472,37 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 steps.append({'name': event['name'], 'args': _brief_arguments(event['arguments'])})
             elif event['type'] == 'tool_result' and steps:
                 steps[-1].update(is_error=event['is_error'], summary=event.get('summary') or {})
+            elif event['type'] == 'ask':
+                card['ask'] = event['ask']
+            elif event['type'] == 'checklist':
+                card['checklist'] = event['checklist']['id']
             await queue.put(event)
 
         async def work() -> None:
+            kept = False
             try:
-                history = [await model_message(session.user, message, False) for message in earlier[-CONTEXT_MESSAGES:]]
+                history = [await model_message(session.user, message, False) for message in _for_model(earlier[-CONTEXT_MESSAGES:])]
                 history.append(await model_message(session.user, _message('user', question, attached), True))
                 if gate.locked():
                     await queue.put({'type': 'queued'})
-                desk = desk_on and previous is not None and previous.get('kind') == 'assistant'      # 비서 대화에서만 일을 맡길 수 있다
+                desk = desk_on and previous is not None and previous.get('kind') == 'assistant'      # 에이전트 대화에서만 일을 맡길 수 있다
                 sources = Sources(previous['sources'] if previous else [])
-                local = LocalTools(store, session.user, previews, sources, extra=desk_for(session.user) if desk else None)
+                # 질문 카드·체크리스트·메일 도구는 모든 대화에 준다. 맡긴 일·메모 도구는 에이전트 대화에만
+                extra = cards.Tools(session.user, checklists, store.has, desk_for(session.user) if desk else None, previous['id'] if previous else '')
+                local = LocalTools(store, session.user, previews, sources, extra=[extra, mailbox_for(session.user, sources)])
                 # 앞선 답에서 쓰인 출처 번호를 알려 줘, 이어지는 질문에서도 같은 번호로 가리키게 한다
                 local.system_note = sources.note(set().union(*(cited_numbers(message['content']) for message in earlier if message['role'] == 'assistant')))
                 # 앞선 차례에 무엇을 찾았고 그중 얼마나 봤는지도 알려 준다(앞선 답의 목록에서만 골라 답하지 않게)
                 local.system_note += agent.earlier_searches([message.get('steps') or [] for message in earlier[-CONTEXT_MESSAGES:] if message['role'] == 'assistant'])
                 local.system_note += conditions.note(conditions_of(session.user))
+                local.system_note += checklists.note(session.user)
                 if desk:
                     local.system_note += tasks.note(database.tasks(session.user), briefing.max_tasks, mail_ok(session.user), briefing.time, notes=notes_of(session.user))
                 async with gate:
                     started = time.monotonic()
                     outcome = await run(history, listen, local)
-                final, record = _latest_files(created), {'steps': steps, 'seconds': round(time.monotonic() - started, 1)}
+                count_usage(session.user, outcome, questions=1)
+                final, record = _latest_files(created), {'steps': steps, 'seconds': round(time.monotonic() - started, 1), **card}
                 if regenerate:
                     for meta in previous['messages'][-1].get('files') or []:      # 바뀌어 사라지는 답의 파일은 더 열 길이 없다
                         store.delete(session.user, meta['id'])
@@ -942,6 +1510,12 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 else:
                     item = conversations.append(session.user, previous['id'] if previous else None, question, outcome.answer, attached, final,
                                                 sources.items, **record)
+                if answered is not None:                 # 카드에 대한 답: 사용자 메시지에 [{question, answer}] 를 붙이고 카드를 답한 것으로 남긴다
+                    item['messages'][-2]['answers'] = pairs
+                    conversations.mark(session.user, item['id'])
+                kept = True
+                if card['checklist']:
+                    checklists.attach(session.user, card['checklist'], item['id'])
                 if desk or len(item['sources']) > TIDY_OVER:        # 보통 대화도 검색이 거듭되면 번호가 찬다(실측: 세 번째 질문에서 400개)
                     conversations.tidy(session.user, item['id'])
                 await queue.put({'type': 'done', 'conversation_id': item['id'], 'title': item['title'], 'index': len(item['messages']) - 1})
@@ -953,6 +1527,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 log.exception('chat failed user=%s', session.user)
                 await queue.put({'type': 'error', 'message': '답을 만드는 중 오류가 났습니다.'})
             finally:
+                if answered is not None and not kept:    # 답을 만들지 못했다: 카드에 다시 답할 수 있게 둔다
+                    answered['ask']['answered'] = False
                 await queue.put(None)
 
         # 답을 만드는 일은 여기서 바로 시작하고 세션에 걸어 둔다. 응답을 흘려보내기 시작해야만 시작하게 두면,
@@ -1149,28 +1725,95 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         mine = database.tasks(user) if desk_on else []
         item = conversations.assistant(user) if desk_on else None
         return {'available': desk_on, 'conversation_id': item['id'] if item else '', 'updated': item['updated'] if item else 0,
+                'started': bool(mine or (item and item['messages'])), 'fields': list(conditions.FIELDS),      # started 가 거짓이면 화면이 첫 만남을 띄운다
                 'tasks': [tasks.shown(task, (user, task['id']) in running) for task in mine], 'max_tasks': briefing.max_tasks,
                 'notes': [{key: entry.get(key, '') for key in ('id', 'text', 'by', 'at')} for entry in notes_of(user)] if desk_on else [], 'max_notes': tasks.MAX_NOTES,
-                'today': today_of(user) if desk_on else None,
+                'today': today_of(user) if desk_on else None, 'checklists': checklists.summaries(user),
                 'mail': mail_ok(user), 'to': _masked(emails[user]) if mail_ok(user) else '', 'running': any(owner == user for owner, _ in running),
-                'delivered': max((float((task.get('last') or {}).get('at') or 0) for task in mine if (task.get('last') or {}).get('status') == 'done'), default=0)}
+                'delivered': max((float((task.get(key) or {}).get('at') or 0) for task in mine for key in ('last', 'last_now')
+                                  if (task.get(key) or {}).get('status') == 'done'), default=0)}
+
+    async def start_agent(user: str, body: dict[str, Any]) -> None:
+        """첫 만남: 검색 조건을 저장하고, 고른 것을 메모 한 줄로 적고, 데일리 보고를 만들어(다시 부르면 고쳐) 첫 보고를 바로 시작한다."""
+        region = body.get('region') if body.get('region') in conditions.REGIONS else ''
+        chosen = conditions.clean({**conditions_of(user), 'region': region, 'nationwide': body.get('nationwide') is not False,
+                                   'applicant': body.get('applicant')})
+        fields = [field for field in body.get('fields') or [] if field in conditions.FIELDS] if isinstance(body.get('fields'), list) else []
+        topics = tasks.clean_topics([*fields, *tasks.clean_topics(str(body.get('extra') or '')[:300])])
+        profile, notes = profile_of(user), notes_of(user)
+        line = ' · '.join(part for part in ((f'관심 분야: {", ".join(topics)}' if topics else ''), chosen['region'], chosen['applicant']) if part)
+        earlier = profile.get('start_note') if any(entry['id'] == profile.get('start_note') for entry in notes) else ''
+        noted = earlier
+        if line:
+            notes, entry = tasks.put_note(notes, line, earlier, by='user')
+            noted = entry['id']
+        elif earlier:                                            # 이번에는 고른 것이 없다: 지난번에 적은 줄을 지운다
+            notes, noted = [entry for entry in notes if entry['id'] != earlier], ''
+        keep_profile(user, conditions=chosen, notes=notes, start_note=noted)
+        daily = daily_of(user)
+        task = tasks.clean({'title': tasks.DAILY_TITLE, 'what': tasks.daily_what(topics, chosen['region'], chosen['applicant']), 'topics': topics,
+                            'kind': tasks.DAILY, 'mail': mail_ok(user), 'paused': False, **({} if daily else {'time': briefing.time})}, daily, briefing.time)
+        database.save_task(user, task)
+        log.info('agent started user=%s topics=%d again=%s', user, len(topics), daily is not None)
+        if (user, task['id']) not in running:
+            start_job(run_task(user, task['id'], datetime.now().strftime('%Y-%m-%d'), force=True))
+            await asyncio.sleep(0)                               # 하기 시작한 것이 돌려주는 목록에 보이게
+
+    def reset_account(user: str) -> None:
+        """처음부터 다시: 그 계정의 대화(에이전트·보통)·파일·맡긴 일·메모·검색 조건·체크리스트를 모두 지운다.
+        계정, 로그인, 패스키, 메일 받기 설정(mail_off)은 남는다. 에이전트 대화는 다음에 열 때 빈 것으로 새로 생긴다."""
+        mail_off = bool(profile_of(user).get('mail_off'))
+        conversations.purge(user)
+        store.purge(user)
+        checklists.forget(user)
+        database.reset(user, {'moved': True, **({'mail_off': True} if mail_off else {})})
+        log.info('agent reset user=%s', user)
 
     async def assistant_api(request: Request) -> Response:
-        """GET: 비서 대화의 id, 맡긴 일, 메모, 오늘 화면에 보일 것. POST {id, action, …}: 화면에서 하나를 다룬다 —
+        """GET: 에이전트 대화의 id, 맡긴 일, 메모, 오늘 화면에 보일 것. POST {id, action, …}: 화면에서 하나를 다룬다 —
         일: run | pause | resume | delete | mail_on | mail_off | up | down(day 와 함께, 그날 결과에 대한 반응)
-        메모: note_save(text, id 가 있으면 고치기) | note_delete        권한 일: suggest_accept | suggest_dismiss"""
+        메모: note_save(text, id 가 있으면 고치기) | note_delete
+        첫 만남: start(region, nationwide, fields, extra, applicant)      데일리 보고의 주제: topic_remove(topic)
+        지우기: message_delete(index) | clear(에이전트 대화의 글 모두) | reset(처음부터 다시)"""
         session = api_guard(request, write=request.method != 'GET')
         if isinstance(session, Response):
             return session
         user = session.user
         if request.method == 'POST':
             if not desk_on:
-                return JSONResponse({'error': '비서를 쓸 수 없게 설정되어 있습니다.'}, status_code=403)
+                return JSONResponse({'error': '에이전트를 쓸 수 없게 설정되어 있습니다.'}, status_code=403)
             try:
                 body = json.loads(await request.body() or b'{}')
                 task_id, action = str(body.get('id') or ''), str(body.get('action') or '')
             except (ValueError, AttributeError):
                 body, task_id, action = {}, '', ''
+            if action == 'start':
+                try:
+                    await start_agent(user, body)
+                except tasks.TaskError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=400)
+                return JSONResponse(desk_state(user))
+            if action == 'message_delete':
+                if not conversations.remove_message(user, conversations.assistant(user)['id'], body.get('index')):
+                    return JSONResponse({'error': '그 메시지를 찾지 못했습니다.'}, status_code=404)
+                return JSONResponse(desk_state(user))
+            if action == 'clear':                                # 에이전트 대화의 글만 지운다(맡긴 일·메모·체크리스트는 남는다)
+                conversations.clear(user, conversations.assistant(user)['id'])
+                return JSONResponse(desk_state(user))
+            if action == 'reset':
+                if session.busy:
+                    return JSONResponse({'error': '답하는 중에는 지울 수 없습니다. 답이 끝난 뒤 다시 해 주세요.'}, status_code=409)
+                reset_account(user)
+                return JSONResponse(desk_state(user))
+            if action == 'topic_remove':                         # 데일리 보고에서 주제를 뺀다(에이전트가 다시 더하지 않는다)
+                daily, topic = daily_of(user), ' '.join(str(body.get('topic') or '').split())
+                kept = [entry for entry in (daily or {}).get('topics') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
+                if daily is None or not topic or len(kept) == len(daily.get('topics') or []):
+                    return JSONResponse({'error': '그 주제를 찾지 못했습니다.'}, status_code=404)
+                database.save_task(user, {**daily, 'topics': kept})
+                muted = [entry for entry in profile_of(user).get('muted') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
+                keep_profile(user, muted=[*muted, topic][-30:])
+                return JSONResponse(desk_state(user))
             if action in ('note_save', 'note_delete'):           # 메모를 화면에서 고친다
                 notes = notes_of(user)
                 try:
@@ -1184,30 +1827,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                     return JSONResponse({'error': str(exc).replace('note_id 의 ', '')}, status_code=400)
                 keep_profile(user, notes=notes)
                 return JSONResponse(desk_state(user))
-            if action in ('suggest_accept', 'suggest_dismiss'):  # 권한 일을 받아들이거나 물린다
-                profile = profile_of(user)
-                pending = profile.get('suggestions') or []
-                picked = next((entry for entry in pending if entry.get('id') == task_id), None)
-                if picked is None:
-                    return JSONResponse({'error': '그 제안을 찾지 못했습니다.'}, status_code=404)
-                changes: dict[str, Any] = {'suggestions': [entry for entry in pending if entry is not picked]}
-                if action == 'suggest_accept':
-                    if len(database.tasks(user)) >= briefing.max_tasks:
-                        return JSONResponse({'error': f'맡을 수 있는 일은 {briefing.max_tasks}개까지입니다.'}, status_code=400)
-                    database.save_task(user, tasks.suggested(picked, briefing.time))
-                else:
-                    changes['muted'] = [*(profile.get('muted') or []), picked['topic']][-30:]      # 다시 권하지 않는다
-                keep_profile(user, **changes)
-                return JSONResponse(desk_state(user))
             task = next((entry for entry in database.tasks(user) if entry['id'] == task_id), None)
             if task is None or action not in ('run', 'pause', 'resume', 'delete', 'mail_on', 'mail_off', 'up', 'down'):
                 return JSONResponse({'error': '그 일을 찾지 못했습니다.'}, status_code=404)
             if action == 'run':
                 if (user, task_id) in running:
                     return JSONResponse({'error': '지금 하고 있습니다.'}, status_code=409)
-                job = asyncio.create_task(run_task(user, task_id, datetime.now().strftime('%Y-%m-%d'), force=True))
-                background.add(job)
-                job.add_done_callback(background.discard)
+                start_job(run_task(user, task_id, datetime.now().strftime('%Y-%m-%d'), force=True))
                 await asyncio.sleep(0)                           # 하기 시작한 것이 아래 목록에 보이게
             elif action == 'delete':
                 database.delete_task(user, task_id)
@@ -1216,11 +1842,38 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                     return JSONResponse({'error': '어느 날의 결과인지 알 수 없습니다.'}, status_code=400)
                 database.save_task(user, tasks.react(task, body['day'], action))
             elif action == 'mail_on' and not mail_ok(user):
-                return JSONResponse({'error': '이 계정에는 메일 주소가 없습니다.'}, status_code=400)
+                return JSONResponse({'error': '이 계정은 메일을 받을 수 없습니다(메일 주소가 없거나 메일 받기를 꺼 둠).'}, status_code=400)
             else:
                 change = {'pause': {'paused': True}, 'resume': {'paused': False}, 'mail_on': {'mail': True}, 'mail_off': {'mail': False}}[action]
                 database.save_task(user, {**task, **change})
         return JSONResponse(desk_state(user))
+
+    async def checklists_api(request: Request) -> Response:
+        """GET /api/checklists: 그 계정의 체크리스트 전부. GET /api/checklists/{id}: 하나.
+        POST /api/checklists/{id} {action: 'toggle', item, done} → 고친 체크리스트 | {action: 'delete'} → {ok: true}"""
+        session = api_guard(request, write=request.method != 'GET')
+        if isinstance(session, Response):
+            return session
+        checklist_id = request.path_params.get('checklist_id')
+        if checklist_id is None:
+            return JSONResponse({'checklists': checklists.list(session.user)})
+        found = checklists.get(session.user, checklist_id)          # 남의 체크리스트는 id 를 알아도 찾아지지 않는다
+        if found is None:
+            return JSONResponse({'error': '없는 체크리스트입니다.'}, status_code=404)
+        if request.method == 'GET':
+            return JSONResponse(found)
+        try:
+            body = json.loads(await request.body() or b'{}')
+            action = body.get('action')
+        except (ValueError, AttributeError):
+            return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
+        if action == 'delete':
+            checklists.delete(session.user, checklist_id)
+            return JSONResponse({'ok': True})
+        if action == 'toggle' and isinstance(body.get('done'), bool):
+            changed = checklists.toggle(session.user, checklist_id, body.get('item'), body['done'])
+            return JSONResponse(changed) if changed else JSONResponse({'error': '없는 항목입니다.'}, status_code=404)
+        return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
 
     async def search_api(request: Request) -> Response:
         session = api_guard(request, write=False)
@@ -1253,13 +1906,17 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
 
     background: set[asyncio.Task] = set()
     routes = [Route('/signup', signup_page), Route('/api/signup', signup_api, methods=['POST']), Route('/api/accounts', accounts_api, methods=['GET', 'POST']),
+              Route('/api/account', account_api, methods=['GET', 'POST']), Route('/api/passkey', passkey_api, methods=['POST']),
+              Route('/reset', reset_page), Route('/api/reset', reset_api, methods=['POST']),
               Route('/api/assistant', assistant_api, methods=['GET', 'POST']), Route('/api/search', search_api), Route('/api/status', status_api), Route('/api/files', upload, methods=['POST']), Route('/api/files', file_list),
               Route('/api/files/{file_id}', file, methods=['GET', 'DELETE']),
               Route('/api/files/{file_id}/info', file_info), Route('/api/files/{file_id}/pages/{page}', file_page),
               Route('/api/conversations/{conversation_id}/export', export), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
-              Route('/logout', logout, methods=['POST']), Route('/api/me', me), Route('/api/conditions', conditions_api, methods=['POST']), Route('/api/conversations', conversation_list),
+              Route('/logout', logout, methods=['POST']), Route('/api/me', me), Route('/api/conditions', conditions_api, methods=['POST']),
+              Route('/api/conversations', conversation_list, methods=['GET', 'DELETE']),
               Route('/api/conversations/{conversation_id}', conversation, methods=['GET', 'DELETE', 'PATCH']),
-              Route('/api/chat', chat, methods=['POST'])]
+              Route('/api/chat', chat, methods=['POST']),
+              Route('/api/checklists', checklists_api), Route('/api/checklists/{checklist_id}', checklists_api, methods=['GET', 'POST'])]
     @contextlib.asynccontextmanager
     async def lifespan(app):
         async def warm() -> None:                    # 첫 질문 전에 자료 서버 상태를 알아 둔다(실패해도 서버는 뜬다)
@@ -1287,7 +1944,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
 
     app = Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(SecurityHeaders),
                                                                   Middleware(TrustedHostMiddleware, allowed_hosts=list(web.allowed_hosts))])
-    app.state.task_tick, app.state.run_task, app.state.suggest_for, app.state.today_of = task_tick, run_task, suggest_for, today_of      # 시험과 수동 실행에서 직접 부를 수 있게
+    app.state.task_tick, app.state.run_task, app.state.pick_topics, app.state.today_of = task_tick, run_task, pick_topics, today_of      # 시험과 수동 실행에서 직접 부를 수 있게
     return app
 
 

@@ -7,7 +7,9 @@ const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
 const state = {conversation: null, conversations: [], busy: false, controller: null, limit: 4000, name: '', attachments: [], uploading: 0,
                sources: new Map(),           // sources: 이 대화에서 도구가 찾은 자료(번호 → 자료). 답의 [번호] 가 가리킨다.
-               view: null, title: '', kind: '', desk: null};     // view: 메뉴에서 연 화면(search | tasks | docs | tools …). 없으면 대화를 보고 있다. desk: 비서의 상태
+               view: null, title: '', kind: '', desk: null,      // view: 메뉴에서 연 화면(search | docs | tools …). 없으면 대화를 보고 있다. desk: 에이전트의 상태
+               drawer: null, plan: null, planId: '',         // drawer: 오른쪽에 연 것(desk = 챙기는 것 | plan = 준비할 것), plan: 열어 둔 준비할 것
+               added: new Set(), agentEmpty: false, account: null};   // added: 에이전트가 스스로 데일리 보고에 넣은 주제
 const KIND = {pdf: 'PDF', docx: '워드 문서', xlsx: '엑셀', hwp: '한글 문서', hwpx: '한글 문서'};
 const hasTable = (text) => /\|[^\n]*\n\s*\|?\s*:?-{2,}/.test(text || '');
 const TOOLS = {
@@ -18,7 +20,9 @@ const TOOLS = {
   search_results: 'NTIS 성과 검색', count_results: 'NTIS 성과 집계', search_reports: 'NTIS 연구보고서 검색', lookup_term: 'NTIS 용어사전 조회',
   save_task: '맡긴 일 저장', delete_task: '맡긴 일 지우기', save_note: '메모 적기', delete_note: '메모 지우기', lookup_class_code: 'NTIS 분류코드 조회', ntis_status: 'NTIS 연결 확인', create_document: '워드 문서 만들기', create_spreadsheet: '엑셀 파일 만들기',
   edit_document: '문서 고치기', inspect_document: '문서 들여다보기', review_all: '전체 결과 확인', related_terms: 'NTIS 가까운 검색어',
+  send_mail: '메일 보내기', run_task_now: '지금 해 보기', ask_user: '물어보기', save_checklist: '준비할 것 정리', search_web: '웹 검색',
 };
+const FIELDS = ['AI·SW', '디지털헬스', '제조·소부장', '드론', '에너지', '바이오', '콘텐츠', '농식품'];
 const SERVERS = {bizinfo: '진행 중 공고', history: '공고 이력', ntis: 'NTIS 과제·성과', linkreader: '링크·첨부 읽기'};
 const ARGS = {
   query: '검색어', query_text: '검색어', limit: '개수', offset: '건너뛰기', year_from: '시작 연도', year_to: '끝 연도', ministry: '부처', organization: '기관',
@@ -26,6 +30,7 @@ const ARGS = {
   filename: '파일 이름', edits: '고칠 곳', sheets: '시트', blocks: '내용', markdown: '내용', status: '상태', sort: '정렬', search_in: '찾는 범위', table: '표',
   pages: '쪽', title: '제목', what: '할 일', days: '요일', time: '시각', notify: '알림', mail: '메일', paused: '멈춤', task_id: '일', note_id: '메모', text: '내용', from_paragraph: '시작 문단', attachment_id: '첨부', publisher: '발행처', program: '사업', id: '번호', agency: '소관',
   and_text: '함께 있는 말', criteria: '조건', tool: '검색 도구', arguments: '검색 조건', words: '낱말',
+  subject: '제목', body: '내용', questions: '질문', items: '항목', due: '마감', date: '날짜', topics: '주제',
 };
 
 function el(tag, props, ...children) {
@@ -354,9 +359,26 @@ function renderList() {
   list.replaceChildren();
   let group = null;
   for (const item of state.conversations) {
-    if (item.kind === 'assistant') continue;                 // 비서 대화는 메뉴의 비서로 연다
+    if (item.kind === 'assistant') continue;                 // 에이전트 대화는 메뉴의 에이전트로 연다
     const name = groupOf(item.updated);
-    if (name !== group) { list.append(el('p', {class: 'group', text: name})); group = name; }
+    if (name !== group) {
+      const head = el('p', {class: 'group'}, el('span', {text: name}));
+      if (group === null) {                                  // 첫 묶음 머리에: 보통 대화를 모두 지우기
+        const wipe = el('button', {type: 'button', class: 'group-clear', text: '모두 지우기'});
+        wipe.addEventListener('click', async () => {
+          if (!await confirmPop(wipe, {title: '대화를 모두 지울까요?', text: '에이전트 대화는 남습니다.', ok: '모두 지우기'})) return;
+          const response = await api('/api/conversations', {method: 'DELETE', headers: API_HEADERS});
+          if (!response.ok) return alert('지우지 못했습니다.');
+          const reply = await response.json().catch(() => ({}));
+          const plain = state.conversation && state.kind !== 'assistant';
+          if (reply.conversations) { state.conversations = reply.conversations; forgetDrafts(new Set(reply.conversations.map((entry) => entry.id))); renderList(); } else loadList();
+          if (plain && !state.busy) openDesk().catch(() => {});
+        });
+        head.append(wipe);
+      }
+      list.append(head);
+      group = name;
+    }
     list.append(conversationRow(item));
   }
   for (const button of document.querySelectorAll('.side-nav [data-view]')) {
@@ -491,37 +513,96 @@ function addFile(view, file) {                               // 같은 문서를
   if (earlier) earlier.replaceWith(fileCard(file)); else view.files.append(fileCard(file));
 }
 
-function addUser(text, files) {
+function addUser(text, files, index) {
   document.body.classList.remove('empty');
   const node = el('article', {class: 'msg user'});
   if (files && files.length) node.append(el('div', {class: 'files'}, ...files.map(fileCard)));
   node.append(el('div', {class: 'bubble', text}));
   $('thread').append(node);
+  if (index !== undefined) userActions(node, index);
   return node;
 }
 
-function addAuto(auto, index) {                                    // 맡긴 일을 한 차례: 말풍선 대신 일의 이름과 날짜를 이름표로 보인다
+function userActions(node, index) {                                // 에이전트 대화에서는 내가 쓴 말도 하나씩 지울 수 있다
+  if (state.kind !== 'assistant' || index === null || index === undefined || node.querySelector('.user-actions')) return;
+  const remove = iconButton('trash', '지우기', () => deleteMessage(remove, index));
+  node.append(el('div', {class: 'actions user-actions'}, remove));
+}
+
+function addAnswers(answers, index) {                              // 질문 카드에 한 답: 말풍선 대신 왼쪽 선이 있는 짧은 묶음
   document.body.classList.remove('empty');
-  const day = /^\d{4}-(\d{2})-(\d{2})/.exec(auto.day || '');
-  $('thread').append(el('div', {class: 'auto', 'data-at': String(index)}, icon('clock'), el('strong', {text: auto.title || '맡긴 일'}), el('span', {text: day ? `${Number(day[1])}월 ${Number(day[2])}일` : ''})));
+  const node = el('div', {class: 'answered'}, ...(answers || []).map((entry) => el('div', null, el('span', {text: entry.question || ''}), ' ',
+                                                                                  el('b', {text: answerText(entry.answer) || '건너뜀'}))));
+  if (index !== undefined && index !== null) node.dataset.at = String(index);
+  $('thread').append(node);
+  return node;
+}
+
+function dayLabel(day) {                                            // "오늘" · "어제" · "12월 1일"
+  const found = /^(\d{4})-(\d{2})-(\d{2})/.exec(day || '');
+  if (!found) return '';
+  const date = new Date(Number(found[1]), Number(found[2]) - 1, Number(found[3])), today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const gap = Math.round((today - date) / 86400000);
+  return gap === 0 ? '오늘' : gap === 1 ? '어제' : `${date.getMonth() + 1}월 ${date.getDate()}일`;
+}
+
+function addAuto(auto, index, answer) {                            // 맡긴 일을 한 차례: 말풍선 대신 "오늘 10:00 · 데일리 보고 · 메일 보냄" 한 줄
+  document.body.classList.remove('empty');
+  const clock = auto.at ? new Date(auto.at * 1000) : null;
+  const at = [dayLabel(auto.day), clock ? `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}` : ''].filter(Boolean).join(' ');
+  const line = el('div', {class: 'auto', 'data-at': String(index)}, el('span', {text: [at, auto.title || '맡긴 일'].filter(Boolean).join(' · ')}));
+  if (answer && answer.mailed) line.append(el('span', {class: 'sent'}, '· ', icon('mail'), el('span', {text: '메일 보냄'})));
+  $('thread').append(line);
   return null;
 }
 
-function addAssistant(message, index) {
+function addAssistant(message, index, auto) {
   document.body.classList.remove('empty');
   message = message || {};
   const body = el('div', {class: 'body'}), meta = el('span', {class: 'meta-info'}), actions = el('div', {class: 'actions'}), made = el('div', {class: 'files'});
+  const next = el('div', {class: 'next'});
   const node = el('article', {class: 'msg assistant'}, seal(),
-                  el('div', {class: 'content'}, el('div', {class: 'meta'}, el('strong', {text: 'R&D 검색'}), meta), body, made, actions));
-  const view = {node, body, meta, actions, files: made, text: message.content || '', steps: null, stepList: null, sourceBox: null,
-                index: index === undefined ? null : index};
+                  el('div', {class: 'content'}, el('div', {class: 'meta'}, el('strong', {text: 'R&D 검색'}), meta), body, made, next, actions));
+  const view = {node, body, meta, actions, files: made, next, text: message.content || '', steps: null, stepList: null, sourceBox: null,
+                index: index === undefined ? null : index, auto: Boolean(auto), ask: message.ask || null, checklist: message.checklist || '',
+                topic: message.added_topic || ''};
   $('thread').append(node);
   for (const step of message.steps || []) { addStep(view, step); finishStep(view, step); }
   if (message.steps && message.steps.length) finishSteps(view, false);
   for (const file of message.files || []) made.append(fileCard(file));
   if (message.seconds) meta.textContent = metaText(message.seconds, (message.steps || []).length);
   if (view.text) { body.append(markdown(view.text)); renderSources(view); addActions(view); }
+  paintNext(view);
   return view;
+}
+
+// 답 아래의 알약: 맡긴 일의 결과에는 다음에 할 일, 에이전트가 스스로 넣은 주제에는 빼기, 준비할 것을 만든 답에는 열기
+function nextChip(name, label, handler, kind) {
+  const button = el('button', {type: 'button', class: kind || ''}, icon(name), el('span', {text: label}));
+  button.addEventListener('click', () => handler(button));
+  return button;
+}
+
+function paintNext(view) {
+  const chips = [];
+  if (view.checklist) chips.push(nextChip('list', '준비할 것 열기', () => openPlan(view.checklist), 'open-plan'));
+  if (view.topic) {
+    const daily = dailyTask(), kept = !daily || (daily.topics || []).includes(view.topic);
+    if (kept) {
+      chips.push(nextChip('x', '빼기', async (button) => {
+        button.disabled = true;
+        if (await deskAction({action: 'topic_remove', topic: view.topic})) { state.added.delete(view.topic); paintNext(view); } else button.disabled = false;
+      }));
+    }
+    chips.push(nextChip('edit', '조건 고치기', () => propose(`데일리 보고의 "${view.topic}" 조건을 이렇게 바꿔줘: `)));
+  }
+  if (view.auto && view.text) {
+    chips.push(nextChip('bell', '마감 알림 받기', () => propose('마감 3일 전에 알려줘: ')),
+               nextChip('check', '나한테 맞는지 보기', () => propose('나한테 맞는지 봐줘: ')),
+               nextChip('clip', '신청서 양식 채우기', () => propose('신청서 양식 채워줘: ')));
+  }
+  view.next.replaceChildren(...chips);
 }
 
 const metaText = (seconds, steps) => `${Number(seconds).toFixed(1)}초` + (steps ? ` · 작업 ${steps}단계` : '');
@@ -544,9 +625,14 @@ function addActions(view) {
     view.actions.append(exportLink(view, 'docx', 'file', '답을 워드 문서로 내보내기'));
     if (hasTable(view.text)) view.actions.append(exportLink(view, 'xlsx', 'sheet', '답의 표를 엑셀로 내보내기'));
   }
+  if (state.kind === 'assistant' && view.index !== null) {
+    const remove = iconButton('trash', '지우기', () => deleteMessage(remove, view.index));
+    remove.classList.add('remove');
+    view.actions.append(remove);
+  }
   for (const old of $('thread').querySelectorAll('.regenerate')) old.remove();     // 다시 생성은 마지막 답에만
   const made = (state.kind === 'brief' && view.index === 1) || view.auto;      // 브리핑 글 자체는 다시 생성하지 않는다(브리핑 화면의 지금 받기로 새로 만든다)
-  if (state.conversation && view.node === $('thread').lastElementChild && !made) {
+  if (state.conversation && view.node === $('thread').lastElementChild && !made && !(view.ask && !view.ask.answered)) {
     const again = iconButton('refresh', '다시 생성', () => regenerate(view));
     again.classList.add('regenerate');
     view.actions.append(again);
@@ -629,36 +715,63 @@ function finishSteps(view, stopped) {
   view.steps.removeAttribute('open');
 }
 
+let opening = 0;
 async function openConversation(id) {
   if (state.busy) { if (id === state.conversation) setView(null); return; }
+  const ticket = ++opening;                                  // 연달아 열면 마지막 것만 그린다
   const response = await api('/api/conversations/' + encodeURIComponent(id));
+  if (ticket !== opening) return;
   if (!response.ok) return loadList();
   const item = await response.json();
+  if (ticket !== opening || state.busy) return;
+  const same = state.conversation === item.id && !state.view, keep = same ? $('scroll').scrollTop : null, stick = !same || nearBottom();
+  if (!same) closeDrawer();
   state.conversation = item.id;
   loadDraft();
   state.kind = item.kind || '';
   state.view = null;
   document.body.classList.remove('paged');
   state.sources = new Map((item.sources || []).map((source) => [source.n, source]));
-  setTitle(item.title);
+  setTitle(item.kind === 'assistant' ? '에이전트' : item.title);
   clearThread();
-  let last = null, auto = false;
+  let last = null, auto = null, pending = null;
+  if (item.kind === 'assistant') state.added = new Set();
   item.messages.forEach((message, index) => {
     if (item.kind === 'brief' && index === 0) return;          // 브리핑의 머리 글은 사용자가 쓴 것이 아니다
-    if (message.role === 'user') { auto = Boolean(message.auto); last = auto ? addAuto(message.auto, index) : addUser(message.content, message.files); return; }
-    last = addAssistant(message, index);
-    last.auto = auto;
+    if (message.role === 'user') {
+      auto = message.auto || null;
+      if (auto) last = addAuto(auto, index, item.messages[index + 1]);
+      else if (message.answers) last = addAnswers(message.answers, index);
+      else last = addUser(message.content, message.files, index);
+      return;
+    }
+    last = addAssistant(message, index, auto);
+    if (message.added_topic) state.added.add(message.added_topic);
+    pending = message.ask && !message.ask.answered ? message.ask : null;     // 마지막 답이 물어본 채로 끝났으면 질문 카드를 띄운다
   });
   if (last && last.node) addActions(last);
+  if (item.kind === 'assistant') {
+    state.agentEmpty = !item.messages.length;
+    if (state.desk) {                                                    // 어디까지 그렸고 어디까지 봤는지
+      state.deskShown = state.desk.delivered;
+      deskSeen(state.desk.delivered);
+      $('deskmark').hidden = !state.desk.running;
+    }
+    if (firstMeeting()) { $('thread').append(firstCard()); document.body.classList.remove('empty'); }
+  }
+  if (pending) showQuestion(pending); else hideQuestion();
   deskChrome();
-  if (item.kind === 'assistant' && state.desk) { state.deskShown = state.desk.delivered; deskSeen(state.desk.delivered); }      // 어디까지 그렸고 어디까지 봤는지
+  paintWorking();
   closeSidebarOnMobile();
   renderList();
-  scrollDown(true);
+  if (keep !== null && !stick) $('scroll').scrollTop = keep; else scrollDown(true);
+  if (state.drawer === 'desk') paintDrawer();
 }
 
 function newConversation() {
   if (state.busy) return;
+  closeDrawer();
+  hideQuestion();
   state.conversation = null;
   loadDraft();
   state.kind = '';
@@ -761,13 +874,17 @@ async function ask(question) {
   const attached = state.attachments;
   state.attachments = [];
   renderAttachments();
-  addUser(question, attached);
-  await run({message: question, conversation_id: state.conversation, attachments: attached.map((file) => file.id)});
+  const first = $('thread').querySelector('.first');          // 첫 만남 카드 대신 말로 시작했다
+  if (first) first.remove();
+  const sent = addUser(question, attached);
+  await run({message: question, conversation_id: state.conversation, attachments: attached.map((file) => file.id)}, sent);
 }
 
-async function run(payload) {
+async function run(payload, sent) {                          // sent: 이 질문의 말풍선(번호가 붙으면 지우기 단추를 단다)
   setBusy(true);
   if (state.saving) await state.saving;                     // 방금 바꾼 조건이 저장된 뒤에 보낸다
+  const working = $('working');
+  if (working) working.remove();
   const view = addAssistant();
   view.node.classList.add('pending');
   const started = performance.now(), clock = el('span', {class: 'clock'});
@@ -838,6 +955,15 @@ async function run(payload) {
           if (running) running.textContent = `${event.checked.toLocaleString()} / ${event.total.toLocaleString()}건`;
         } else if (event.type === 'tool_result') {
           finishStep(view, event);
+        } else if (event.type === 'ask') {                   // 모델이 물어본다: 답이 끝나면 입력창 자리에 질문 카드를 띄운다
+          view.ask = event.ask || null;
+        } else if (event.type === 'checklist') {             // 준비할 것을 만들거나 고쳤다
+          const summary = event.checklist || {};
+          if (summary.id) {
+            view.checklist = summary.id;
+            paintNext(view);
+            noteChecklist(summary);
+          }
         } else if (event.type === 'answer') {
           finished = true;
           const stick = nearBottom();
@@ -858,8 +984,12 @@ async function run(payload) {
             saveDraft();
           }
           view.index = event.index;
-          setTitle(event.title);
+          setTitle(state.kind === 'assistant' ? '에이전트' : event.title);
           addActions(view);
+          paintNext(view);
+          if (sent && typeof event.index === 'number') userActions(sent, event.index - 1);
+          if (state.kind === 'assistant') state.agentEmpty = false;
+          if (view.ask && !view.ask.answered) showQuestion(view.ask);
         } else if (event.type === 'error') fail(event.message);
       }
     }
@@ -876,7 +1006,8 @@ async function run(payload) {
     state.controller = null;
     setBusy(false);
     loadList().catch(() => {});
-    $('input').focus();
+    if (state.kind === 'assistant' || view.checklist) watchDesk().catch(() => {});     // 일·메모·준비할 것이 바뀌었을 수 있다
+    if (document.body.classList.contains('asking')) focusQuestion(); else $('input').focus();
   }
 }
 
@@ -1161,18 +1292,27 @@ $('expand').addEventListener('click', () => setSidebar(true));
 $('backdrop').addEventListener('click', closeSidebarOnMobile);
 $('tobottom').addEventListener('click', () => scrollDown(true));
 $('scroll').addEventListener('scroll', () => { $('tobottom').hidden = nearBottom(); });
-for (const button of document.querySelectorAll('.suggestions button')) {
+for (const button of document.querySelectorAll('.suggestions button, .can button')) {
   button.addEventListener('click', () => { if (button.dataset.action === 'attach') $('file').click(); else propose(button.dataset.q); });
   if (button.dataset.action === 'attach') {              // 양식 알약에 올리면 입력창의 첨부 단추가 움직여, 같은 일을 하는 곳을 알려 준다
     for (const [name, on] of [['pointerenter', true], ['focus', true], ['pointerleave', false], ['blur', false]]) button.addEventListener(name, () => $('attach').classList.toggle('nudge', on));
   }
 }
 bindMenu($('user'), $('usermenu'));
+$('settings').addEventListener('click', () => {
+  $('usermenu').hidden = true;
+  $('user').setAttribute('aria-expanded', 'false');
+  setView('settings');
+});
 document.querySelector('form[action="/logout"]').addEventListener('submit', () => forgetDrafts());      // 함께 쓰는 컴퓨터에 쓰던 글을 남기지 않는다
 $('status').addEventListener('click', () => setView(state.view === 'tools' ? null : 'tools'));
 $('nav-desk').addEventListener('click', () => openDesk().catch(() => {}));
-$('tab-talk').addEventListener('click', () => { setView(null); watchDesk().catch(() => {}); });
-for (const view of ['today', 'tasks', 'notes']) $('tab-' + view).addEventListener('click', () => setView(view));      // (DESK_VIEWS 는 아래에서 정해진다)
+document.querySelector('.brand').addEventListener('click', (event) => {      // 이름을 누르면 에이전트로 돌아간다
+  if (!state.desk || !state.desk.available || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  openDesk().catch(() => {});
+});
+$('deskpill').addEventListener('click', () => { if (state.drawer) closeDrawer(); else openDrawer(); });
 for (const button of document.querySelectorAll('.side-nav [data-view]')) button.addEventListener('click', () => setView(state.view === button.dataset.view ? null : button.dataset.view));
 bindCitations();
 bindViewer();
@@ -1185,8 +1325,10 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     closeSidebarOnMobile(); hideCard(true);
     for (const menu of document.querySelectorAll('.menu')) menu.hidden = true;
-    if (state.view && !$('viewer').open && !document.querySelector('.topic-form')) setView(null);
+    if (state.drawer && !$('viewer').open && !(document.activeElement && document.activeElement.closest('#drawer .note-form'))) { closeDrawer(); return; }
+    if (state.view && !$('viewer').open && !document.querySelector('.topic-form, .pref-form')) setView(null);      // 쓰던 칸(비밀번호 등)이 열려 있으면 닫지 않는다
   }
+  if (document.body.classList.contains('asking') && !$('viewer').open && questionKey(event)) return;
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'k') { event.preventDefault(); setView('search'); }
   if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'o') { event.preventDefault(); newConversation(); }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.activeElement.isContentEditable;
@@ -1214,10 +1356,11 @@ async function loadStatus() {
 
 // ── 메뉴에서 여는 화면 ──────────────────────────────────────────────────
 // 대화 자리에 겹쳐 보인다. 같은 메뉴를 다시 누르거나 Esc 를 누르면 보던 대화로 돌아간다(답을 받는 중이어도 끊기지 않는다).
-const VIEWS = {search: {title: '검색', open: openSearch}, today: {title: '비서', open: openDeskView}, tasks: {title: '비서', open: openDeskView}, notes: {title: '비서', open: openDeskView}, docs: {title: '문서', open: openDocs},
-               tools: {title: '도구 상태', open: openTools}, accounts: {title: '계정', open: openAccounts}};
+const VIEWS = {search: {title: '검색', open: openSearch}, docs: {title: '문서', open: openDocs},
+               tools: {title: '도구 상태', open: openTools}, accounts: {title: '계정', open: openAccounts}, settings: {title: '계정 설정', open: openSettings}};
 
 function setView(name) {
+  if (name) closeDrawer();
   state.view = name || null;
   document.body.classList.toggle('paged', Boolean(name));
   $('page').replaceChildren();
@@ -1281,171 +1424,328 @@ function openSearch(page) {
   input.focus();
 }
 
-// ── 비서: 말로 일을 맡기는 대화 하나와 그 둘레의 화면들 ──
-// 오늘: 그날 올라온 결과의 카드와 권하는 일 · 대화: 일을 맡기고 결과를 받는 곳 · 맡긴 일: 목록 · 메모: 비서가 적어 둔 것
+// ── 에이전트: 메인 화면. 말로 일을 맡기고 결과를 받는 대화 하나와, 오른쪽 서랍(챙기는 것 · 준비할 것 · 메모 · 메일 · 기록) ──
 let deskTimer = 0;
-const DESK_VIEWS = ['today', 'tasks', 'notes'];
-const onDesk = () => state.kind === 'assistant' && (!state.view || DESK_VIEWS.includes(state.view));
+const onDesk = () => state.kind === 'assistant' && !state.view;
+const dailyTask = () => ((state.desk && state.desk.tasks) || []).find((task) => task.kind === 'daily') || null;
+const AGENT_HINTS = ['에이전트에게 말하기', '직접 말해도 됩니다'];
 
 function deskSeen(stamp) {                                 // 마지막으로 본 결과의 시각(새 결과가 오면 메뉴에 점이 뜬다)
   try { if (stamp) localStorage.setItem('deskSeen', String(stamp)); return Number(localStorage.getItem('deskSeen') || 0); } catch { return Number(stamp || 0); }
 }
 
-function deskChrome() {                                    // 비서에서만 보이는 것들: 탭, 입력창 안내, 예시
-  const desk = onDesk();
+function firstMeeting() {                                  // 아직 아무것도 맡기지 않았고 대화도 없다: 대화 안에 첫 만남 카드를 띄운다
+  const info = state.desk;
+  if (state.kind !== 'assistant' || !info || !info.available) return false;
+  return info.started === false || (info.started === undefined && !info.tasks.length && state.agentEmpty);
+}
+
+function deskCount() {                                     // 챙기는 것: 맡긴 일과, 에이전트가 데일리 보고에 스스로 넣은 주제
+  if (!state.desk) return 0;
+  const daily = dailyTask();
+  return state.desk.tasks.length + (daily ? (daily.topics || []).filter((topic) => state.added.has(topic)).length : 0);
+}
+
+const progressOf = (plan) => { const items = (plan && plan.items) || []; return {done: items.filter((item) => item.done).length, total: items.length}; };
+const typingIn = (where) => { const active = document.activeElement; return Boolean(active && active.closest && active.closest(where) && /INPUT|TEXTAREA/.test(active.tagName)); };
+
+function deskChrome() {                                    // 에이전트에서만 보이는 것들: 머리의 알약, 입력창 안내, 할 수 있는 일
+  const desk = onDesk(), first = desk && firstMeeting();
   document.body.classList.toggle('desk', desk);
-  $('desktabs').hidden = !desk;
-  for (const [id, view] of [['tab-today', 'today'], ['tab-talk', null], ['tab-tasks', 'tasks'], ['tab-notes', 'notes']]) $(id).setAttribute('aria-pressed', String(state.view === view));
-  $('taskcount').textContent = state.desk && state.desk.tasks.length ? ` ${state.desk.tasks.length}` : '';
-  $('input').placeholder = state.kind === 'assistant' ? '비서에게 맡길 일을 말해 보세요' : '무엇이든 물어보세요';
+  document.body.classList.toggle('meeting', Boolean(first));
+  const pill = $('deskpill');
+  pill.hidden = !state.drawer && !(desk && !first && state.desk);
+  pill.setAttribute('aria-pressed', String(Boolean(state.drawer)));
+  if (state.drawer === 'plan') {
+    const sum = state.plan && !state.plan.error ? progressOf(state.plan) : null;
+    $('deskpilltext').textContent = sum ? `준비할 것 ${sum.done}/${sum.total}` : '준비할 것';
+  } else {
+    const count = deskCount();
+    $('deskpilltext').textContent = count ? `챙기는 것 ${count}` : '챙기는 것';
+  }
+  const input = $('input');
+  if (state.kind === 'assistant') input.placeholder = first ? AGENT_HINTS[1] : AGENT_HINTS[0];
+  else if (AGENT_HINTS.includes(input.placeholder)) input.placeholder = '무엇이든 물어보세요';
 }
 
-const typing = () => { const active = document.activeElement; return Boolean(active && active.closest && active.closest('#page') && /INPUT|TEXTAREA/.test(active.tagName)); };
-
-function paintDesk() {                                     // 지금 보고 있는 비서 화면을 다시 그린다
-  if (state.view === 'today') paintToday(); else if (state.view === 'tasks') paintTasks(); else if (state.view === 'notes' && !typing()) paintNotes();
+function paintWorking() {                                  // 맡긴 일을 하는 동안 대화 끝에 한 줄
+  const old = $('working');
+  const busy = onDesk() && state.desk && !state.busy ? state.desk.tasks.filter((task) => task.running).map((task) => task.title) : [];
+  if (!busy.length && !(onDesk() && state.desk && state.desk.running && !state.busy)) {
+    if (old) { old.remove(); if (!$('thread').childElementCount) document.body.classList.add('empty'); }
+    return;
+  }
+  const text = `${busy.length ? busy.join(', ') : '맡긴 일'} 하는 중`;
+  if (old && old.dataset.text === text && old === $('thread').lastElementChild) return;
+  if (old) old.remove();
+  const line = el('div', {id: 'working', class: 'working'}, el('span', {class: 'spinner'}), el('span', {text}));
+  line.dataset.text = text;
+  document.body.classList.remove('empty');
+  const stick = nearBottom();
+  $('thread').append(line);
+  if (stick) scrollDown(true);
 }
 
+let deskTicket = 0;
 async function watchDesk() {                                // 일을 하는 중이면 5초마다, 아니면 1분마다 상태를 본다
   clearTimeout(deskTimer);
+  const ticket = ++deskTicket;
   const info = await (await api('/api/assistant')).json();
+  if (ticket !== deskTicket) return;                         // 그사이 더 새 상태를 받았다(지우기·처음부터 다시 등)
   state.desk = info;
   $('nav-desk').hidden = !info.available;
-  const reading = state.kind === 'assistant' && !state.view;
-  if (state.kind === 'assistant' && state.deskShown !== undefined && info.delivered !== state.deskShown && !state.busy) {      // 화면에 그린 뒤에 새 결과가 올라왔다
-    const view = state.view;
-    await openConversation(info.conversation_id);
-    if (view && DESK_VIEWS.includes(view)) setView(view);
+  if (onDesk() && state.deskShown !== undefined && info.delivered !== state.deskShown && !state.busy && !document.body.classList.contains('asking')) {
+    await openConversation(info.conversation_id);           // 화면에 그린 뒤에 새 결과가 올라왔다
   }
   const fresh = info.delivered > deskSeen(onDesk() ? info.delivered : 0);
   $('deskmark').hidden = !(info.running || fresh);
-  $('deskmark').classList.toggle('busy', info.running);
+  $('deskmark').classList.toggle('busy', Boolean(info.running));
+  if (onDesk() && !state.busy) { const card = $('thread').querySelector('.first'); if (card && !firstMeeting() && !card.contains(document.activeElement)) card.remove(); }
   deskChrome();
-  if (!reading) paintDesk();
+  paintWorking();
+  if (state.drawer === 'desk' && !typingIn('#drawer')) paintDrawer();
+  renderList();
   deskTimer = setTimeout(() => watchDesk().catch(() => {}), info.running ? 5000 : 60000);
 }
 
 async function openDesk() {
-  await watchDesk();
-  if (!state.desk.available) return;
-  if (state.kind === 'assistant' && state.conversation === state.desk.conversation_id) return setView(null);
+  if (!state.desk) await watchDesk();
+  if (!state.desk || !state.desk.available) return newConversation();
+  if (state.kind === 'assistant' && state.conversation === state.desk.conversation_id) {
+    if (state.view) setView(null);
+    closeSidebarOnMobile();
+    return;
+  }
   await openConversation(state.desk.conversation_id);
-  const today = state.desk.today;                           // 오늘 올라온 것이나 권할 것이 있으면 그것부터 보인다
-  if (state.kind === 'assistant' && today && ((today.day === today.today && today.cards.length) || today.suggestions.length || today.errors.length)) setView('today');
 }
 
 async function deskAction(body) {
-  const response = await api('/api/assistant', {method: 'POST', headers: API_HEADERS, body: JSON.stringify(body)});
-  const reply = await response.json().catch(() => ({}));
-  if (!response.ok) { alert(reply.error || '처리하지 못했습니다.'); return false; }
-  state.desk = reply;
+  deskTicket++;                                               // 이 요청 전에 떠난 상태 확인은 버린다
+  const [reply, failed] = await postJson('/api/assistant', body);
+  if (!reply) return false;
+  if (failed) { alert(failed); return false; }
+  if (Array.isArray(reply.tasks)) state.desk = reply;
   deskChrome();
-  if (state.view === 'notes') paintNotes(); else paintDesk();
-  if (body.action === 'run') watchDesk().catch(() => {});
+  if (state.drawer === 'desk') paintDrawer();
+  if (body.action === 'run' || body.action === 'start' || reply.running) watchDesk().catch(() => {});
   return true;
 }
-const taskAction = (id, action) => deskAction({id, action});
 
-function deskSheet(view) {                                  // 그 화면이 열려 있을 때만 그릴 자리를 준다
-  const sheet = $('page').querySelector('.sheet');
-  return sheet && state.view === view && state.desk ? sheet : null;
+async function deleteMessage(anchor, index) {
+  if (state.busy) return;
+  if (!await confirmPop(anchor, {title: '이 메시지를 지울까요?', ok: '지우기'})) return;
+  if (await deskAction({action: 'message_delete', index})) await openConversation(state.conversation);
 }
 
-function openDeskView(page) {
-  page.append(el('div', {class: 'sheet'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'}))));
-  if (state.desk) paintDesk();
-  watchDesk().catch(() => {});
-}
-
-// 오늘
-const dayText = (day) => { const found = /^\d{4}-(\d{2})-(\d{2})/.exec(day || ''); return found ? `${Number(found[1])}월 ${Number(found[2])}일` : ''; };
-
-function showResult(index) {                                // 카드에서 대화의 그 결과로 간다
-  setView(null);
-  const mark = $('thread').querySelector(`.auto[data-at="${Number(index)}"]`);
-  if (mark) mark.scrollIntoView({block: 'start'});
-}
-
-function paintToday() {
-  const sheet = deskSheet('today');
-  if (!sheet) return;
-  const info = state.desk.today, parts = [];
-  for (const title of info.running) parts.push(el('div', {class: 'line'}, el('span', {class: 'spinner'}), el('span', {class: 'name', text: title}), el('span', {class: 'note', text: '하는 중'})));
-  for (const failed of info.errors) {
-    const again = el('button', {type: 'button', class: 'pill keep'}, icon('refresh'), el('span', {text: '다시 하기'}));
-    again.addEventListener('click', () => { again.disabled = true; taskAction(failed.task, 'run'); });
-    parts.push(el('article', {class: 'pulse bad'}, el('div', {class: 'pulse-top'}, el('strong', {text: failed.title}), el('span', {text: '실패'})),
-                  el('p', {text: failed.note || '결과를 만들지 못했습니다.'}), el('div', {class: 'pulse-foot'}, again)));
-  }
-  if (info.cards.length) parts.push(el('h2', null, info.day === info.today ? '오늘' : dayText(info.day), el('span', {text: info.day === info.today ? dayText(info.day) : ''})));
-  for (const card of info.cards) {
-    const open = el('button', {type: 'button', class: 'pulse-open'}, el('div', {class: 'pulse-top'}, el('strong', {text: card.title})), el('p', {text: card.summary || '결과가 올라왔습니다.'}));
-    open.addEventListener('click', () => showResult(card.index));
-    const foot = el('div', {class: 'pulse-foot'});
-    if (card.kept) {                                        // 반응은 그 일이 남아 있을 때만 받는다(다음에 할 때 반영한다)
-      for (const [value, label] of [['up', '좋아요'], ['down', '별로예요']]) {
-        const button = iconButton('thumb', label, () => deskAction({id: card.task, action: value, day: card.day}));
-        button.classList.add(value);
-        button.setAttribute('aria-pressed', String(card.feedback === value));
-        foot.append(button);
-      }
+// 작은 확인 창: 누른 단추 곁에 뜬다. typed 를 주면 그 말을 적어야 확인 단추가 켜진다(되돌릴 수 없는 일).
+function confirmPop(anchor, {title, text, ok, typed}) {
+  const pop = $('pop');
+  if (pop.done) pop.done(false);
+  return new Promise((resolve) => {
+    const field = typed ? el('input', {type: 'text', placeholder: `"${typed}" 라고 적기`, 'aria-label': `확인하려면 ${typed} 라고 적기`, autocomplete: 'off'}) : null;
+    const go = pillButton(ok || '확인', 'danger solid', () => done(true));
+    const outside = (event) => { if (!pop.contains(event.target) && !anchor.contains(event.target)) done(false); };
+    const keys = (event) => { if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); done(false); } };
+    function done(value) {
+      pop.hidden = true;
+      pop.replaceChildren();
+      pop.done = null;
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', keys, true);
+      anchor.classList.remove('hot');
+      resolve(value);
     }
-    parts.push(el('article', {class: 'pulse'}, open, foot));
-  }
-  if (info.quiet.length) parts.push(el('p', {class: 'quiet', text: `새 소식 없음 · ${info.quiet.join(', ')}`}));
-  if (info.suggestions.length) {
-    parts.push(el('h2', null, '이것도 챙겨 드릴까요'));
-    for (const item of info.suggestions) {
-      const pill = (label, solid, action) => {
-        const button = el('button', {type: 'button', class: 'pill keep' + (solid ? ' solid' : '')}, el('span', {text: label}));
-        button.addEventListener('click', () => { button.disabled = true; deskAction({id: item.id, action}); });
-        return button;
-      };
-      parts.push(el('div', {class: 'topic'}, el('div', {class: 'topic-main'}, el('strong', {text: item.topic}), el('span', {text: [item.kind, item.conditions].filter(Boolean).join(' · ')})),
-                    el('span', {class: 'account-actions'}, pill('맡기기', true, 'suggest_accept'), pill('괜찮아요', false, 'suggest_dismiss'))));
+    if (field) {
+      go.disabled = true;
+      field.addEventListener('input', () => { go.disabled = field.value.trim() !== typed; });
+      field.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !go.disabled) done(true); });
     }
-  }
-  if (info.upcoming.length) {
-    parts.push(el('h2', null, '오늘 예정'));
-    for (const next of info.upcoming) parts.push(el('div', {class: 'line plain'}, el('span', {class: 'due', text: next.time}), el('span', {class: 'name', text: next.title})));
-  }
-  if (!parts.length) parts.push(el('p', {class: 'none', text: state.desk.tasks.length ? '오늘 올라온 것이 없습니다.' : '맡긴 일이 없습니다.'}));
-  sheet.replaceChildren(...parts);
-}
-
-// 맡긴 일
-function lastText(task) {
-  if (task.running || (task.last && task.last.status === 'running')) return '하는 중';
-  if (!task.last) return '아직 한 적 없음';
-  const at = when(task.last.at);
-  return {done: `${at} 올림`, quiet: `${at} 새 소식 없음`, error: `${at} 실패` + (task.last.note ? ` · ${task.last.note}` : '')}[task.last.status] || '';
-}
-
-function paintTasks() {
-  const sheet = deskSheet('tasks'), info = state.desk;
-  if (!sheet) return;
-  const rows = info.tasks.map((task) => {
-    const toggle = el('button', {type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!task.paused), 'aria-label': `${task.title} 켜기`});
-    toggle.addEventListener('click', () => taskAction(task.id, task.paused ? 'resume' : 'pause'));
-    const detail = [task.when, task.notify === 'new' ? '새 것이 있을 때만' : '할 때마다', task.mail ? '메일' : ''].filter(Boolean).join(' · ');
-    const actions = el('span', {class: 'row-actions'}, iconButton('refresh', '지금 하기', () => taskAction(task.id, 'run')));
-    if (info.mail) {
-      const mail = iconButton('mail', task.mail ? '메일로 받지 않기' : '메일로도 받기', () => taskAction(task.id, task.mail ? 'mail_off' : 'mail_on'));
-      mail.setAttribute('aria-pressed', String(Boolean(task.mail)));
-      actions.append(mail);
-    }
-    actions.append(iconButton('trash', '맡긴 일 지우기', () => { if (confirm(`"${task.title}" 일을 지울까요?`)) taskAction(task.id, 'delete'); }));
-    const last = el('span', {class: 'last' + (task.last && task.last.status === 'error' && !task.running ? ' bad' : ''), text: lastText(task)});
-    return el('div', {class: 'topic task' + (task.paused ? ' off' : '')}, toggle,
-              el('div', {class: 'topic-main'}, el('strong', {text: task.title}), el('span', {text: detail}), el('p', {class: 'task-what', text: task.what, title: task.what}), last), actions);
+    pop.replaceChildren(...[el('p', {text: title}), text ? el('small', {text}) : null, field,
+                            el('div', {class: 'btns'}, pillButton('취소', '', () => done(false)), go)].filter(Boolean));
+    pop.done = done;
+    pop.hidden = false;
+    anchor.classList.add('hot');
+    const rect = anchor.getBoundingClientRect(), width = Math.min(300, innerWidth - 24);
+    pop.style.width = width + 'px';
+    pop.style.left = Math.min(Math.max(12, rect.right - width), innerWidth - width - 12) + 'px';
+    const height = pop.offsetHeight;
+    pop.style.top = (rect.bottom + 6 + height > innerHeight - 12 ? Math.max(12, rect.top - height - 6) : rect.bottom + 6) + 'px';
+    setTimeout(() => document.addEventListener('pointerdown', outside, true));
+    document.addEventListener('keydown', keys, true);
+    (field || go).focus();
   });
-  const add = el('button', {type: 'button', class: 'add-topic'}, icon('plus'), el('span', {text: '말로 맡기기'}));
-  add.addEventListener('click', () => { setView(null); $('input').focus(); });
-  sheet.replaceChildren(el('h2', null, '맡긴 일', el('span', {text: `${info.tasks.length} / ${info.max_tasks}`})), ...rows,
-                        ...(info.tasks.length ? [] : [el('p', {class: 'none', text: '맡긴 일이 없습니다.'})]), add);
 }
 
-// 메모: 비서가 적어 둔 것. 보고, 고치고, 지우고, 직접 적을 수 있다
+// ── 첫 만남: 지역 · 분야 · 신청 주체를 고르고 시작 ──
+function firstCard() {
+  const choices = state.choices || {regions: [], applicants: []}, now = state.conditions || {};
+  const fields = state.desk && Array.isArray(state.desk.fields) && state.desk.fields.length ? state.desk.fields : FIELDS;
+  const pick = {region: now.region || null, open: false, fields: new Set(), extra: [], applicant: now.applicant || ''};
+  const box = el('div', {class: 'ask'});
+  const intro = state.desk && state.desk.mail ? '어떤 공고를 챙길까요? 고르면 바로 찾아보고, 매일 아침 메일로 보내 드립니다.' : '어떤 공고를 챙길까요? 고르면 바로 찾아보고, 매일 아침 여기에 정리해 드립니다.';
+  const node = el('article', {class: 'msg assistant first'}, seal(), el('div', {class: 'content'}, el('div', {class: 'body'}, el('p', {text: intro})), box));
+  const extra = el('input', {type: 'text', class: 'extra', placeholder: '직접 적기', 'aria-label': '분야 직접 적기', maxlength: '40', autocomplete: 'off'});
+  const chip = (label, on, handler) => {
+    const button = el('button', {type: 'button', 'aria-pressed': String(on)}, on ? icon('check') : '', el('span', {text: label}));
+    button.addEventListener('click', () => { handler(); paint(); });
+    return button;
+  };
+  const group = (label, row) => el('div', {role: 'group', 'aria-label': label}, el('div', {class: 'label', text: label}), row);
+  const add = () => {
+    const text = extra.value.trim();
+    if (fields.includes(text)) pick.fields.add(text); else if (text && !pick.extra.includes(text)) pick.extra.push(text);
+    extra.value = '';
+    paint();
+    extra.focus();
+  };
+  extra.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); add(); } });
+  const go = el('button', {type: 'button', class: 'pill keep solid go'}, el('span', {text: '시작'}));
+  const paint = () => {
+    const shown = ['서울', '경기', '강원', '충북'].filter((name) => choices.regions.includes(name));
+    if (pick.region && !shown.includes(pick.region)) shown.push(pick.region);
+    const regions = pick.open ? choices.regions : shown;
+    const regionRow = el('div', {class: 'choices'}, chip('전국만', pick.region === '', () => { pick.region = pick.region === '' ? null : ''; }),
+                         ...regions.map((name) => chip(name, pick.region === name, () => { pick.region = pick.region === name ? null : name; })));
+    if (!pick.open && choices.regions.length > regions.length) {
+      const more = el('button', {type: 'button', class: 'more'}, el('span', {text: '그 밖의 지역'}));
+      more.addEventListener('click', () => { pick.open = true; paint(); });
+      regionRow.append(more);
+    }
+    const fieldRow = el('div', {class: 'choices'}, ...fields.map((name) => chip(name, pick.fields.has(name), () => { if (pick.fields.has(name)) pick.fields.delete(name); else pick.fields.add(name); })),
+                        ...pick.extra.map((name) => chip(name, true, () => { pick.extra = pick.extra.filter((other) => other !== name); })), extra);
+    const applicantRow = el('div', {class: 'choices'}, ...choices.applicants.map((name) => chip(name, pick.applicant === name, () => { pick.applicant = pick.applicant === name ? '' : name; })));
+    box.replaceChildren(group('지역', regionRow), group('분야', fieldRow), group('신청 주체', applicantRow), go);
+  };
+  go.addEventListener('click', async () => {
+    if (go.disabled || state.busy) return;
+    go.disabled = true;
+    go.replaceChildren(el('span', {class: 'spinner'}), el('span', {text: '시작'}));
+    const ok = await deskAction({action: 'start', region: pick.region || '', nationwide: true, fields: [...pick.fields],
+                                 extra: [...pick.extra, extra.value.trim()].filter(Boolean).join(', '), applicant: pick.applicant});
+    if (!ok) { go.disabled = false; go.replaceChildren(el('span', {text: '시작'})); return; }
+    state.agentEmpty = false;
+    loadStatus().catch(() => {});                            // 고른 지역·신청 주체가 검색 조건이 됐다
+    await openConversation(state.desk.conversation_id);
+  });
+  paint();
+  return node;
+}
+
+// ── 서랍: 챙기는 것 · 준비할 것 · 메모 · 메일 · 기록 ──
+function openDrawer(kind = 'desk') {
+  state.drawer = kind;
+  document.body.classList.add('drawer-open');
+  document.body.classList.toggle('plan-open', kind === 'plan');
+  $('drawer').hidden = false;
+  $('drawer').setAttribute('aria-label', kind === 'plan' ? '준비할 것' : '에이전트');
+  if (kind === 'desk') {
+    state.plan = null;
+    state.planId = '';
+    paintDrawer();
+    loadAccount();
+    watchDesk().catch(() => {});
+  }
+  deskChrome();
+}
+
+function closeDrawer() {
+  if (!state.drawer) return;
+  state.drawer = null;
+  state.plan = null;
+  state.planId = '';
+  document.body.classList.remove('drawer-open', 'plan-open');
+  $('drawer').hidden = true;
+  $('drawer').replaceChildren();
+  if ($('pop').done) $('pop').done(false);
+  deskChrome();
+}
+
+async function loadAccount() {                              // 메일 주소와 메일 받기(계정 설정과 같은 값)
+  try {
+    const response = await api('/api/account');
+    if (response.ok) state.account = await response.json();
+  } catch { return; }
+  if (state.drawer === 'desk' && !typingIn('#drawer')) paintDrawer();
+}
+
+function drawerHead(title, ...extra) {
+  return el('div', {class: 'drawer-head'}, el('strong', {text: title}), el('span', {class: 'spacer'}), ...extra, iconButton('x', '닫기', closeDrawer));
+}
+
+function kindIcon(name) {
+  const mark = icon(name);
+  mark.classList.add('kind');
+  if (name === 'logo') mark.classList.add('logo');
+  return mark;
+}
+
+function paintDrawer() {
+  if (state.drawer !== 'desk') return;
+  const box = $('drawer'), info = state.desk;
+  if (!info) return box.replaceChildren(drawerHead('에이전트'), el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  const count = deskCount(), parts = [drawerHead('에이전트'), el('h2', null, '챙기는 것', el('span', {class: 'count', text: count ? String(count) : ''}))];
+  for (const task of info.tasks) {
+    parts.push(taskRow(task));
+    if (task.kind === 'daily') for (const topic of (task.topics || []).filter((name) => state.added.has(name))) parts.push(topicRow(topic));
+  }
+  if (!info.tasks.length) parts.push(el('p', {class: 'none', text: '챙기는 것이 없습니다.'}));
+  if ((info.checklists || []).length) {
+    parts.push(el('h2', null, '준비할 것', el('span', {class: 'count', text: String(info.checklists.length)})));
+    for (const summary of info.checklists) parts.push(checklistRow(summary));
+  }
+  parts.push(el('h2', null, '메모', el('span', {class: 'count', text: info.notes.length ? String(info.notes.length) : ''})), ...info.notes.map(noteRow), noteForm(null));
+  parts.push(el('h2', null, '메일'), mailRow(), el('h2', null, '기록'), wipeRows());
+  const keep = box.scrollTop;
+  box.replaceChildren(...parts);
+  box.scrollTop = keep;
+}
+
+function taskRow(task) {
+  const daily = task.kind === 'daily';
+  let sub = task.when || '';
+  if (daily) {
+    const own = (task.topics || []).filter((topic) => !state.added.has(topic));
+    sub = [task.when, state.conditions && state.conditions.region, own.join(', ')].filter(Boolean).join(' · ');
+  }
+  const last = task.last || {};
+  const status = task.running ? el('span', {class: 'state'}, el('span', {class: 'spinner'}), el('span', {text: '하는 중'}))
+    : task.paused ? el('span', {class: 'state', text: '멈춤'})
+    : last.status === 'error' ? el('span', {class: 'state bad', text: '실패' + (last.note ? ` · ${last.note}` : '')}) : null;
+  const actions = el('span', {class: 'row-actions'});
+  const now = iconButton('refresh', '지금 하기', () => { now.disabled = true; deskAction({id: task.id, action: 'run'}); });
+  now.disabled = Boolean(task.running);
+  actions.append(now, iconButton(task.paused ? 'play' : 'pause', task.paused ? '다시' : '멈추기', () => deskAction({id: task.id, action: task.paused ? 'resume' : 'pause'})));
+  if (state.desk.mail && !daily) {
+    const mail = iconButton('mail', task.mail ? '메일로 받지 않기' : '메일로도 받기', () => deskAction({id: task.id, action: task.mail ? 'mail_off' : 'mail_on'}));
+    mail.setAttribute('aria-pressed', String(Boolean(task.mail)));
+    actions.append(mail);
+  }
+  const remove = iconButton('trash', '지우기', async () => {
+    if (await confirmPop(remove, {title: '이 일을 지울까요?', text: task.title, ok: '지우기'})) deskAction({id: task.id, action: 'delete'});
+  });
+  actions.append(remove);
+  return el('div', {class: 'thing' + (task.paused ? ' off' : '') + (task.running ? ' busy' : ''), title: task.what || ''},
+            kindIcon(daily ? 'mail' : task.date ? 'bell' : 'clock'), el('div', {class: 'what'}, el('b', {text: task.title}), sub ? el('span', {text: sub}) : null, status), actions);
+}
+
+function topicRow(topic) {                                  // 에이전트가 데일리 보고에 스스로 넣은 주제
+  const remove = iconButton('x', '빼기', async () => {
+    remove.disabled = true;
+    if (await deskAction({action: 'topic_remove', topic})) { state.added.delete(topic); paintDrawer(); deskChrome(); } else remove.disabled = false;
+  });
+  return el('div', {class: 'thing sub'}, kindIcon('logo'), el('div', {class: 'what'}, el('b', {text: topic}), el('span', {class: 'self', text: '데일리 보고에 포함 · 에이전트가 추가'})),
+            el('span', {class: 'row-actions'}, remove));
+}
+
+function checklistRow(summary) {
+  const due = dueInfo(summary.due);
+  const row = el('button', {type: 'button', class: 'thing plan-row'}, kindIcon('list'),
+                 el('div', {class: 'what'}, el('b', {text: summary.title || '준비할 것'}),
+                    el('span', {text: [`${summary.done || 0}/${summary.total || 0}`, due ? due.badge : ''].filter(Boolean).join(' · ')})));
+  row.addEventListener('click', () => openPlan(summary.id));
+  return row;
+}
+
 function noteForm(note) {                                   // note 가 없으면 새 메모
   const input = el('input', {maxlength: '200', placeholder: '메모 추가', 'aria-label': note ? '메모 고치기' : '메모 추가', autocomplete: 'off'});
   input.value = note ? note.text : '';
@@ -1453,25 +1753,306 @@ function noteForm(note) {                                   // note 가 없으�
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text) return note ? paintNotes() : input.focus();
+    if (!text) return note ? paintDrawer() : input.focus();
     input.blur();
-    if (!await deskAction({id: note ? note.id : '', action: 'note_save', text})) input.focus();
+    if (!await deskAction({id: note ? note.id : '', action: 'note_save', text})) return input.focus();
+    if (!note) { const fresh = $('drawer').querySelector('.note-form:not(.editing) input'); if (fresh) fresh.focus(); }
   });
-  if (note) input.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); input.blur(); paintNotes(); } });
+  input.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); input.blur(); if (note) paintDrawer(); else input.value = ''; } });
   return form;
 }
 
-function paintNotes() {
-  const sheet = deskSheet('notes'), info = state.desk;
-  if (!sheet) return;
-  const rows = info.notes.map((note) => {
-    const row = el('div', {class: 'topic memo'}, el('div', {class: 'topic-main'}, el('strong', {text: note.text}), el('span', {text: `${note.by === 'user' ? '직접 적음' : '비서가 적음'} · ${when(note.at)}`})),
-                   el('span', {class: 'row-actions'},
-                      iconButton('edit', '메모 고치기', () => { const form = noteForm(note); row.replaceWith(form); form.querySelector('input').focus(); }),
-                      iconButton('trash', '메모 지우기', () => deskAction({id: note.id, action: 'note_delete'}))));
-    return row;
+function noteRow(note) {
+  const row = el('div', {class: 'memo-line'}, el('span', {class: 'text', text: note.text, title: `${note.by === 'user' ? '직접 적음' : '에이전트가 적음'} · ${when(note.at)}`}),
+                 el('span', {class: 'row-actions'},
+                    iconButton('edit', '메모 고치기', () => { const form = noteForm(note); row.replaceWith(form); form.querySelector('input').focus(); }),
+                    iconButton('trash', '메모 지우기', () => deskAction({id: note.id, action: 'note_delete'}))));
+  return row;
+}
+
+function maskedMail(address) {
+  const [name, domain] = String(address || '').split('@');
+  return domain ? `${name.slice(0, 1)}•••@${domain}` : '';
+}
+
+function mailRow() {
+  const account = state.account, info = state.desk, email = account ? account.email : '';
+  const address = info.to || maskedMail(email);
+  const ready = account ? Boolean(account.mail_ready && email) : Boolean(info.mail);
+  const on = account ? Boolean(account.mail && email) : Boolean(info.mail);
+  const toggle = el('button', {type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': '메일 받기'});
+  toggle.disabled = !ready;
+  toggle.addEventListener('click', async () => {
+    toggle.disabled = true;
+    const [reply, failed] = await postJson('/api/account', {action: 'mail', on: !on});
+    if (failed) alert(failed); else if (reply) state.account = reply;
+    await watchDesk().catch(() => {});
+    paintDrawer();
   });
-  sheet.replaceChildren(el('h2', null, '메모', el('span', {text: `${info.notes.length} / ${info.max_notes}`})), ...rows, noteForm(null));
+  let label;
+  if (address) label = el('span', {class: 'addr', text: address});
+  else {
+    label = el('button', {type: 'button', class: 'addr', text: account && !account.mail_ready ? '메일 발송 설정 없음' : '메일 주소 없음'});
+    label.addEventListener('click', () => setView('settings'));
+  }
+  return el('div', {class: 'mailrow'}, label, toggle);
+}
+
+function wipeRows() {
+  const clear = el('button', {type: 'button'}, icon('trash'), el('span', {text: '대화 기록 비우기'}));
+  clear.addEventListener('click', async () => {
+    if (!await confirmPop(clear, {title: '대화 기록을 비울까요?', text: '챙기는 것과 메모는 남습니다.', ok: '비우기'})) return;
+    if (!await deskAction({action: 'clear'})) return;
+    state.added = new Set();
+    try { localStorage.removeItem(draftKey(state.desk.conversation_id)); } catch { /* 무시 */ }
+    hideQuestion();
+    await openConversation(state.desk.conversation_id);
+  });
+  const reset = el('button', {type: 'button', class: 'danger'}, icon('refresh'), el('span', {text: '처음부터 다시'}));
+  reset.addEventListener('click', async () => {
+    if (!await confirmPop(reset, {title: '처음부터 다시 할까요?', text: '대화 · 문서 · 챙기는 것 · 메모 · 준비할 것이 모두 지워집니다. 계정과 메일 설정만 남습니다.', ok: '모두 지우기', typed: '처음부터'})) return;
+    if (!await deskAction({action: 'reset'})) return;
+    forgetDrafts();
+    closeDrawer();
+    hideQuestion();
+    Object.assign(state, {added: new Set(), conversation: null, kind: '', deskShown: undefined, agentEmpty: true});
+    await Promise.all([loadStatus().catch(() => {}), loadList().catch(() => {})]);
+    await watchDesk().catch(() => {});
+    await openDesk();
+  });
+  return el('div', {class: 'wipe'}, clear, reset);
+}
+
+// ── 질문 카드: 모델이 ask_user 로 물으면 입력창 자리에 뜬다(1–9 로 고르고 Enter 로 다음) ──
+const quiz = {ask: null, step: 0, picks: []};
+
+function showQuestion(ask) {
+  if (!ask || !Array.isArray(ask.questions) || !ask.questions.length) return hideQuestion();
+  if (!quiz.ask || quiz.ask.id !== ask.id) { quiz.step = 0; quiz.picks = ask.questions.map(() => ({sel: new Set(), text: ''})); }
+  quiz.ask = ask;
+  document.body.classList.add('asking');
+  $('qcard').hidden = false;
+  $('qcard').tabIndex = -1;
+  paintQuestion();
+}
+
+function hideQuestion() {
+  quiz.ask = null;
+  document.body.classList.remove('asking');
+  $('qcard').hidden = true;
+  $('qcard').replaceChildren();
+}
+
+function focusQuestion() { if (quiz.ask && !mobile()) $('qcard').focus({preventScroll: true}); }
+
+function paintQuestion() {
+  const questions = quiz.ask.questions, total = questions.length, step = quiz.step, question = questions[step], pick = quiz.picks[step];
+  const options = Array.isArray(question.options) ? question.options : [];
+  const list = el('div', {class: 'qopts', role: question.multi ? 'group' : 'radiogroup', 'aria-label': question.question || '질문'});
+  options.forEach((option, index) => {
+    const on = pick.sel.has(index);
+    const button = el('button', {type: 'button', class: 'qopt' + (on ? ' sel' : ''), role: question.multi ? 'checkbox' : 'radio', 'aria-checked': String(on), 'data-i': String(index)},
+                      el('span', {class: 'num', text: String(index + 1)}), el('span', {class: 'qlabel', text: option}));
+    button.addEventListener('click', () => choose(index));
+    list.append(button);
+  });
+  const free = el('input', {type: 'text', class: 'free-input', placeholder: '직접 적기', 'aria-label': '직접 적기', maxlength: '300', autocomplete: 'off'});
+  free.value = pick.text;
+  const freeRow = el('label', {class: 'qopt free' + (pick.text.trim() ? ' sel' : '')}, el('span', {class: 'num', text: String(options.length + 1)}), free);
+  free.addEventListener('input', () => {
+    pick.text = free.value;
+    if (!question.multi && pick.text.trim() && pick.sel.size) {
+      pick.sel.clear();
+      for (const button of list.querySelectorAll('button.qopt')) { button.classList.remove('sel'); button.setAttribute('aria-checked', 'false'); }
+    }
+    freeRow.classList.toggle('sel', Boolean(pick.text.trim()));
+  });
+  list.append(freeRow);
+  const skip = el('button', {type: 'button', class: 'pill keep ghost'}, el('span', {text: '건너뛰기'}));
+  skip.addEventListener('click', () => { pick.sel.clear(); pick.text = ''; nextQuestion(); });
+  const back = el('button', {type: 'button', class: 'pill keep back', 'aria-label': '이전', title: '이전'}, icon('left'));
+  back.disabled = step === 0;
+  back.addEventListener('click', () => { if (quiz.step > 0) { quiz.step--; paintQuestion(); focusQuestion(); } });
+  const go = el('button', {type: 'button', class: 'pill keep solid'}, el('span', {text: step === total - 1 ? '보내기' : '다음'}));
+  go.addEventListener('click', nextQuestion);
+  $('qcard').replaceChildren(...[
+    el('div', {class: 'qbar', 'aria-hidden': 'true'}, ...questions.map((_, index) => el('i', {class: index < step ? 'done' : index === step ? 'now' : ''}))),
+    el('div', {class: 'qhead'}, el('span', {text: `질문 ${step + 1}/${total}`}), el('span', {class: 'spacer'}), iconButton('x', '그만 묻기', () => submitAnswers())),
+    el('p', {class: 'qtext', text: question.question || ''}),
+    question.why ? el('p', {class: 'qwhy', text: question.why}) : null,
+    list,
+    el('div', {class: 'qfoot'}, skip, el('span', {class: 'spacer'}), back, go)].filter(Boolean));
+}
+
+function choose(index) {
+  const question = quiz.ask.questions[quiz.step], pick = quiz.picks[quiz.step];
+  if (question.multi) { if (pick.sel.has(index)) pick.sel.delete(index); else pick.sel.add(index); }
+  else { pick.sel = new Set([index]); pick.text = ''; }
+  paintQuestion();
+  focusQuestion();
+}
+
+function nextQuestion() {
+  if (!quiz.ask || state.busy) return;
+  if (quiz.step < quiz.ask.questions.length - 1) { quiz.step++; paintQuestion(); focusQuestion(); } else submitAnswers();
+}
+
+function answerOf(index) {
+  const question = quiz.ask.questions[index], pick = quiz.picks[index], options = question.options || [];
+  const chosen = [...pick.sel].sort((a, b) => a - b).map((at) => options[at]).filter(Boolean), text = pick.text.trim();
+  return question.multi ? [...chosen, text].filter(Boolean) : (text || chosen[0] || '');      // 여럿 고르는 질문은 목록으로 보낸다(없으면 빈 목록 = 건너뜀)
+}
+const answerText = (answer) => (Array.isArray(answer) ? answer.join(', ') : String(answer || ''));
+
+async function submitAnswers() {                            // ✕ 는 남은 질문을 건너뛴 채로 보낸다
+  if (state.busy || !quiz.ask) return;
+  const ask = quiz.ask, answers = ask.questions.map((question, index) => ({id: question.id, answer: answerOf(index)}));
+  hideQuestion();
+  ask.answered = true;
+  for (const old of $('thread').querySelectorAll('.regenerate')) old.remove();
+  for (const entry of answers) if (Array.isArray(entry.answer) && !entry.answer.length) entry.answer = '';
+  addAnswers(ask.questions.map((question, index) => ({question: question.question, answer: answerText(answers[index].answer)})));
+  scrollDown(true);
+  await run({conversation_id: state.conversation, ask_id: ask.id, answers, message: ''});
+}
+
+function questionKey(event) {                                // 질문 카드가 떠 있을 때의 글쇠: 1–9 고르기, Enter 다음
+  if (!quiz.ask || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false;
+  const target = event.target, inCard = $('qcard').contains(target);
+  if (!inCard && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return false;
+  if (!$('pop').hidden || state.drawer && $('drawer').contains(target)) return false;
+  if (target.tagName === 'BUTTON' && !(inCard && target.classList.contains('qopt'))) return false;
+  const question = quiz.ask.questions[quiz.step], options = question.options || [];
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    if (target.classList.contains('qopt') && target.dataset.i !== undefined && !quiz.picks[quiz.step].sel.has(Number(target.dataset.i))) choose(Number(target.dataset.i));
+    nextQuestion();
+    return true;
+  }
+  if (/^[1-9]$/.test(event.key) && !target.classList.contains('free-input')) {
+    const number = Number(event.key);
+    if (number <= options.length) { event.preventDefault(); choose(number - 1); return true; }
+    if (number === options.length + 1) { event.preventDefault(); $('qcard').querySelector('.free-input').focus(); return true; }
+  }
+  return false;
+}
+
+// ── 준비할 것(체크리스트): 오른쪽 패널(휴대폰에서는 화면 전체) ──
+function dueInfo(due) {                                     // "2026-12-12T18:00" → {badge: "D-12", text: "12월 12일 (금) 18:00 마감"}
+  const found = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/.exec(due || '');
+  if (!found) return null;
+  const day = new Date(Number(found[1]), Number(found[2]) - 1, Number(found[3])), today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const left = Math.round((day - today) / 86400000);
+  return {left, badge: left > 0 ? `D-${left}` : left === 0 ? 'D-day' : '마감 지남',
+          text: `${day.getMonth() + 1}월 ${day.getDate()}일 (${'일월화수목금토'[day.getDay()]})` + (found[4] ? ` ${found[4]}:${found[5]}` : '') + ' 마감'};
+}
+
+const shortDate = (text) => { const found = /^\d{4}-(\d{2})-(\d{2})$/.exec(text || ''); return found ? `${found[1]}-${found[2]}` : String(text || ''); };
+
+function noteChecklist(summary) {                           // 준비할 것이 새로 생기거나 바뀌었다: 요약을 고치고, 열어 둔 패널이면 다시 받는다
+  if (state.desk) {
+    const list = state.desk.checklists || (state.desk.checklists = []);
+    const at = list.findIndex((entry) => entry.id === summary.id);
+    if (at >= 0) list[at] = {...list[at], ...summary}; else list.unshift(summary);
+  }
+  if (state.drawer === 'plan' && state.planId === summary.id) openPlan(summary.id, true);
+  else if (state.drawer === 'desk') paintDrawer();
+  deskChrome();
+}
+
+function syncSummary(plan) {
+  const {done, total} = progressOf(plan);
+  const entry = state.desk && (state.desk.checklists || []).find((item) => item.id === plan.id);
+  if (entry) Object.assign(entry, {done, total});
+  deskChrome();
+}
+
+async function openPlan(id, quiet) {
+  if (state.drawer !== 'plan') openDrawer('plan');
+  if (!quiet || state.planId !== id) { state.planId = id; state.plan = null; paintPlan(); }
+  let plan = null;
+  try {
+    const response = await api('/api/checklists/' + encodeURIComponent(id));
+    if (response.ok) plan = await response.json();
+  } catch { plan = null; }
+  if (state.drawer !== 'plan' || state.planId !== id) return;
+  state.plan = plan && Array.isArray(plan.items) ? plan : {error: true};
+  paintPlan();
+  if (!state.plan.error) syncSummary(state.plan);
+  deskChrome();
+}
+
+let toggling = 0;
+async function toggleItem(item) {                           // 바로 칠하고(낙관적), 실패하면 되돌린다
+  const plan = state.plan, before = Boolean(item.done), ticket = ++toggling;
+  item.done = !before;
+  paintPlan();
+  syncSummary(plan);
+  const [reply, failed] = await postJson('/api/checklists/' + encodeURIComponent(plan.id), {action: 'toggle', item: item.id, done: item.done});
+  if (state.plan !== plan) return;
+  if (!reply || failed) {
+    item.done = before;
+    paintPlan();
+    syncSummary(plan);
+    if (failed) alert(failed);
+    return;
+  }
+  if (ticket === toggling && Array.isArray(reply.items)) { state.plan = reply; paintPlan(); syncSummary(reply); }
+}
+
+async function runAction(action) {
+  if (action.kind === 'file' && action.file_id) return openViewer({id: action.file_id, name: action.label || '문서', kind: ''});
+  if (action.kind === 'link') { const href = safeUrl(action.url); if (href) window.open(href, '_blank', 'noopener,noreferrer'); return; }
+  if (action.kind === 'draft' && action.prompt) {
+    if (mobile()) closeDrawer();
+    await openDesk();
+    if (state.busy) return propose(action.prompt);
+    ask(action.prompt);
+  }
+}
+
+function checkRow(item) {
+  const box = el('button', {type: 'button', class: 'box', role: 'checkbox', 'aria-checked': String(Boolean(item.done)), 'aria-label': item.text}, icon('check'));
+  box.addEventListener('click', () => toggleItem(item));
+  const text = el('span', {class: 't'}, el('b', {text: item.text}), item.note ? el('span', {text: item.note}) : null);
+  text.addEventListener('click', () => toggleItem(item));
+  const action = item.action;
+  let go = null;
+  if (action && action.kind) {
+    go = el('button', {type: 'button', class: 'go' + (action.kind === 'link' ? '' : ' ai'), text: action.label || {file: '열기', link: '열기', draft: '초안 쓰기'}[action.kind] || '열기'});
+    go.addEventListener('click', () => runAction(action));
+  }
+  return el('div', {class: 'check' + (item.done ? ' done' : '')}, box, text, go);
+}
+
+function paintPlan() {
+  if (state.drawer !== 'plan') return;
+  const box = $('drawer'), plan = state.plan;
+  if (!plan) return box.replaceChildren(drawerHead('준비할 것'), el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  if (plan.error) return box.replaceChildren(drawerHead('준비할 것'), el('p', {class: 'none', text: '준비할 것을 불러오지 못했습니다.'}));
+  const remove = iconButton('trash', '준비할 것 지우기', async () => {
+    if (!await confirmPop(remove, {title: '준비할 것을 지울까요?', text: plan.title, ok: '지우기'})) return;
+    const [reply, failed] = await postJson('/api/checklists/' + encodeURIComponent(plan.id), {action: 'delete'});
+    if (failed) return alert(failed);
+    if (!reply) return;
+    if (state.desk) state.desk.checklists = (state.desk.checklists || []).filter((entry) => entry.id !== plan.id);
+    closeDrawer();
+  });
+  const due = dueInfo(plan.due), {done, total} = progressOf(plan);
+  const fill = el('span', {class: 'fill'});
+  fill.style.width = (total ? Math.round((done / total) * 100) : 0) + '%';
+  const parts = [drawerHead('준비할 것', remove), el('h3', {text: plan.title || '준비할 것'})];
+  if (due) parts.push(el('div', {class: 'due'}, el('span', {class: 'd' + (due.left < 0 ? ' over' : ''), text: due.badge}), el('span', {text: due.text})));
+  parts.push(el('div', {class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(total), 'aria-valuenow': String(done)},
+                el('span', {class: 'track'}, fill), el('span', {text: `${done} / ${total}`})),
+             el('div', {class: 'checks'}, ...(plan.items || []).map(checkRow)));
+  if ((plan.schedule || []).length) parts.push(el('h2', {text: '일정'}), el('div', {class: 'sched'}, ...plan.schedule.flatMap((entry) => [el('span', {text: shortDate(entry.date)}), el('span', {text: entry.text})])));
+  const href = plan.url && safeUrl(plan.url);
+  if (href) parts.push(el('div', {class: 'foot'}, el('a', {class: 'pill keep', href, target: '_blank', rel: 'noopener noreferrer'}, icon('out'), el('span', {text: '공고문'}))));
+  const keep = box.scrollTop;
+  box.replaceChildren(...parts);
+  box.scrollTop = keep;
 }
 
 // ── 문서: 올린 문서와 모델이 만들거나 고친 문서를 대화와 상관없이 모아 본다 ──
@@ -1598,55 +2179,454 @@ async function openTools(page) {
   loadStatus().catch(() => {});                              // 방금 다시 확인한 연결 상태를 위쪽 표시에도 반영한다
 }
 
-// ── 계정: 가입 신청을 검토해 등록하거나 거절한다(검토하는 계정에게만 보인다) ──
+// ── 계정 화면들이 함께 쓰는 것 ──────────────────────────────────────────
+async function postJson(path, body) {                      // → [답, 실패 문구(성공이면 '')]. 로그인이 풀렸으면 답이 null(로그인 화면으로 넘어가는 중)
+  try {
+    const response = await api(path, {method: 'POST', headers: API_HEADERS, body: JSON.stringify(body)});
+    const reply = await response.json().catch(() => ({}));
+    return [reply, response.ok ? '' : reply.error || '처리하지 못했습니다.'];
+  } catch (error) {
+    return error.message === 'login' ? [null, ''] : [{}, '연결이 끊겼습니다. 다시 해 보세요.'];
+  }
+}
+
+function pillButton(label, kind, handler) {                // kind: '' | 'solid' | 'danger' | 'danger solid'
+  const button = el('button', {type: handler ? 'button' : 'submit', class: 'pill keep' + (kind ? ' ' + kind : '')}, el('span', {text: label}));
+  if (handler) button.addEventListener('click', () => handler(button));
+  return button;
+}
+
+function flag(text, kind) { return el('span', {class: 'flag' + (kind ? ' ' + kind : ''), text}); }
+
+function ago(seconds) {                                    // "방금" · "5분 전" · "3시간 전" · "2일 전" · 그 전은 날짜
+  const gap = Date.now() / 1000 - seconds;
+  if (gap < 60) return '방금';
+  if (gap < 3600) return `${Math.floor(gap / 60)}분 전`;
+  if (gap < 86400) return `${Math.floor(gap / 3600)}시간 전`;
+  if (gap < 7 * 86400) return `${Math.floor(gap / 86400)}일 전`;
+  return when(seconds);
+}
+
+function stampOf(seconds) {                                // "오늘 09:12" · "11월 29일 09:12"
+  const at = new Date(seconds * 1000), clock = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  return (at.toDateString() === new Date().toDateString() ? '오늘' : `${at.getMonth() + 1}월 ${at.getDate()}일`) + ' ' + clock;
+}
+
+function shortNumber(number) {                             // 12,345 → "1.2만", 123,456,789 → "1.2억"
+  const trim = (value) => (value >= 100 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, ''));
+  number = Number(number) || 0;
+  return number >= 1e8 ? trim(number / 1e8) + '억' : number >= 1e4 ? trim(number / 1e4) + '만' : number.toLocaleString();
+}
+
+const dayKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const tokens = (usage) => (Number(usage.prompt_tokens) || 0) + (Number(usage.completion_tokens) || 0);
+
+// ── 계정(관리자): 가입 신청 검토, 계정마다의 접속·사용량, 정지·해제·재설정 메일·지우기 ──
 async function openAccounts(page) {
-  const sheet = el('div', {class: 'sheet'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  const sheet = el('div', {class: 'sheet wide'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
   page.append(sheet);
-  const paint = (info) => {
+  const opened = new Set(), details = new Map();          // 펼친 계정, 받아 둔 접속 기록·날별 사용량
+  let info = null;
+
+  const decide = async (name, action) => {
+    const [reply, failed] = await postJson('/api/accounts', {name, action});
+    if (!reply) return;
+    if (failed) { alert(failed); return reply.pending ? paint(reply) : load(); }
+    if (action === 'remove' || action === 'reject') { opened.delete(name); details.delete(name); }
+    paint(reply);
+  };
+
+  const actions = (person) => {
+    const box = el('div', {class: 'person-actions'});
+    const signup = person.kind === 'signup';
+    if (signup && person.status === 'active') {
+      box.append(pillButton('정지', '', (button) => {
+        if (!confirm(`"${person.name}" 계정을 정지할까요? 바로 로그아웃되고, 해제할 때까지 로그인할 수 없습니다.`)) return;
+        button.disabled = true;
+        decide(person.name, 'suspend');
+      }));
+    }
+    if (signup && person.status === 'suspended') box.append(pillButton('정지 해제', 'solid', (button) => { button.disabled = true; decide(person.name, 'resume'); }));
+    if (person.status === 'active' && person.email && !person.passkey_only) {
+      box.append(pillButton('재설정 메일', '', async (button) => {
+        if (!confirm(`${person.email} 로 비밀번호 재설정 링크를 보낼까요?`)) return;
+        button.disabled = true;
+        const [reply, failed] = await postJson('/api/accounts', {name: person.name, action: 'reset'});
+        if (!reply) return;
+        if (failed) { button.disabled = false; return alert(failed); }
+        button.lastElementChild.textContent = '보냈습니다';
+      }));
+    }
+    if (signup) {
+      box.append(pillButton('지우기', 'danger', (button) => {
+        if (!confirm(`"${person.name}" 계정을 지울까요?\n대화·문서·맡긴 일·기록이 모두 지워지고 되돌릴 수 없습니다.`)) return;
+        button.disabled = true;
+        decide(person.name, 'remove');
+      }));
+    }
+    return box.childElementCount ? box : null;
+  };
+
+  const history = (data) => {                              // 최근 30일 사용량 막대와 접속 기록
+    const days = new Map((data.usage || []).map((row) => [row.day, row]));
+    const slots = [];
+    for (let back = 29; back >= 0; back--) { const date = new Date(); date.setDate(date.getDate() - back); slots.push(date); }
+    const rows = slots.map((date) => days.get(dayKey(date)) || {questions: 0, runs: 0, mails: 0, prompt_tokens: 0, completion_tokens: 0});
+    const sum = (key) => rows.reduce((total, row) => total + (Number(row[key]) || 0), 0);
+    const total = `질문 ${sum('questions').toLocaleString()} · 토큰 ${shortNumber(rows.reduce((all, row) => all + tokens(row), 0))} · 에이전트 ${sum('runs')} · 메일 ${sum('mails')}`;
+    const peak = Math.max(1, ...rows.map((row) => Number(row.questions) || 0));
+    const readout = el('span', {text: total});
+    const bars = el('div', {class: 'bars'});
+    rows.forEach((row, index) => {
+      const date = slots[index], text = `${date.getMonth() + 1}월 ${date.getDate()}일 · 질문 ${row.questions} · 토큰 ${shortNumber(tokens(row))} · 에이전트 ${row.runs} · 메일 ${row.mails}`;
+      const fill = el('i');
+      fill.style.height = (row.questions ? Math.max(6, (row.questions / peak) * 100) : 0) + '%';
+      const slot = el('span', {title: text}, fill);
+      slot.addEventListener('pointerenter', () => { readout.textContent = text; });
+      bars.append(slot);
+    });
+    bars.addEventListener('pointerleave', () => { readout.textContent = total; });
+    const visits = data.visits || [];
+    const visitRow = (visit) => el('div', {class: 'visit'},
+      el('span', {class: 'at', text: stampOf(visit.last)}), el('span', {class: 'ip', text: visit.ip}),
+      el('span', {text: (info.located && visit.place) || '—'}), el('span', {text: visit.agent || '—'}),
+      el('span', {class: 'hits', text: `${visit.hits}회`, title: `처음 ${stampOf(visit.first)}`}));
+    const list = el('div', {class: 'visits'}, ...visits.slice(0, 8).map(visitRow));
+    if (visits.length > 8) {
+      const more = el('button', {type: 'button', class: 'visits-more', text: `${visits.length - 8}건 더 보기`});
+      more.addEventListener('click', () => more.replaceWith(...visits.slice(8).map(visitRow)));
+      list.append(more);
+    }
+    return [el('h3', null, '최근 30일', readout), bars,
+            el('div', {class: 'bars-axis'}, el('span', {text: `${slots[0].getMonth() + 1}월 ${slots[0].getDate()}일`}), el('span', {text: '오늘'})),
+            el('h3', null, '접속 기록', el('span', {text: visits.length ? `${visits.length}건` : ''})),
+            visits.length ? list : el('p', {class: 'person-none', text: '기록 없음'})];
+  };
+
+  const personRow = (person) => {
+    const month = person.month || {}, today = person.today || {};
+    const name = el('span', {class: 'person-name'}, el('strong', {text: person.name}));
+    if (person.kind === 'config') name.append(flag('관리자', 'key'));
+    if (person.status === 'suspended') name.append(flag('정지', 'bad'));
+    if (person.passkeys) name.append(flag(person.passkey_only ? '패스키만' : '패스키'));
+    const mail = el('span', {class: 'person-mail', text: person.email || '메일 없음'});
+    if (person.email && !person.verified) mail.append(flag('확인 전'));
+    const last = person.last;
+    const seen = el('span', {class: 'person-seen'}, el('span', {text: last ? ago(last.last) : '—'}),
+                    last ? el('span', {class: 'sub', text: `${(info.located && last.place) || '—'} · ${last.ip}`, title: last.agent || ''}) : null);
+    const stat = (label, text, zero, title) => el('span', {class: 'num' + (zero ? ' zero' : ''), 'data-label': label, ...(title ? {title} : {})}, text);
+    const used = tokens(month);
+    const stats = el('span', {class: 'person-stats'},
+      stat('질문', `${today.questions || 0} / ${month.questions || 0}`, !month.questions, '오늘 / 이번 달'),
+      stat('토큰', shortNumber(used), !used, `이번 달 · 입력 ${(month.prompt_tokens || 0).toLocaleString()} · 출력 ${(month.completion_tokens || 0).toLocaleString()}`),
+      stat('에이전트', String(month.runs || 0), !month.runs, '이번 달 에이전트 실행'),
+      stat('메일', String(month.mails || 0), !month.mails, '이번 달 보낸 메일'),
+      stat('파일', person.files ? size(person.files) : '—', !person.files));
+    const caret = icon('right');
+    const row = el('button', {type: 'button', class: 'person-row', 'aria-expanded': 'false'}, el('span', {class: 'person-id'}, name, mail), seen, stats, caret);
+    const detail = el('div', {class: 'person-detail'});
+    const node = el('div', {class: 'person' + (person.status === 'suspended' ? ' off' : '')}, row, detail);
+    const fill = async () => {
+      const head = actions(person);
+      const known = details.get(person.name);
+      detail.replaceChildren(...[head, ...(known ? history(known) : [el('p', {class: 'waiting'}, el('span', {class: 'spinner'}))])].filter(Boolean));
+      if (known) return;
+      let data = null;
+      try {
+        const response = await api('/api/accounts?name=' + encodeURIComponent(person.name));
+        if (response.ok) data = await response.json();
+      } catch { data = null; }
+      if (!detail.isConnected) return;
+      if (!data) return detail.replaceChildren(...[head, el('p', {class: 'person-none', text: '기록을 받지 못했습니다.'})].filter(Boolean));
+      details.set(person.name, data);
+      detail.replaceChildren(...[head, ...history(data)].filter(Boolean));
+    };
+    const show = (open) => {
+      node.classList.toggle('open', open);
+      row.setAttribute('aria-expanded', String(open));
+      detail.hidden = !open;
+      if (open) { opened.add(person.name); fill(); } else opened.delete(person.name);
+    };
+    row.addEventListener('click', () => show(!opened.has(person.name)));
+    show(opened.has(person.name));
+    return node;
+  };
+
+  const paint = (next) => {
     if (state.view !== 'accounts') return;
+    if (next) info = next;
     if (!info || !info.pending) return sheet.replaceChildren(el('p', {class: 'none', text: '계정 목록을 받지 못했습니다.'}));
     $('accountmark').hidden = !info.pending.length;
-    const decide = async (name, action) => {
-      const response = await api('/api/accounts', {method: 'POST', headers: API_HEADERS, body: JSON.stringify({name, action})});
-      const reply = await response.json().catch(() => ({}));
-      if (!response.ok) { alert(reply.error || '처리하지 못했습니다.'); reply.pending ? paint(reply) : load(); return; }
-      paint(reply);
-    };
-    const row = (account, ...actions) => el('div', {class: 'topic'},
+    const pendingRow = (account) => el('div', {class: 'topic'},
       el('div', {class: 'topic-main'}, el('strong', {text: account.name}), el('span', {text: account.email})),
-      el('span', {class: 'result-side', text: when(account.decided || account.created)}), el('span', {class: 'account-actions'}, ...actions));
-    const pill = (label, solid, handler) => {
-      const button = el('button', {type: 'button', class: 'pill keep' + (solid ? ' solid' : '')}, el('span', {text: label}));
-      button.addEventListener('click', () => { button.disabled = true; handler(); });
-      return button;
-    };
+      el('span', {class: 'result-side', text: when(account.created)}),
+      el('span', {class: 'account-actions'}, pillButton('승인', 'solid', (button) => { button.disabled = true; decide(account.name, 'approve'); }),
+                                                pillButton('거절', '', (button) => { button.disabled = true; decide(account.name, 'reject'); })));
+    const people = info.people || [];
+    const head = el('div', {class: 'people-head', 'aria-hidden': 'true'}, el('span', {text: '아이디'}), el('span', {text: '최근 접속'}),
+                    el('span', {class: 'person-stats'}, el('span', {class: 'num', text: '질문 오늘/월'}), el('span', {class: 'num', text: '토큰/월'}),
+                       el('span', {class: 'num', text: '에이전트/월'}), el('span', {class: 'num', text: '메일/월'}), el('span', {class: 'num', text: '파일'})), el('span'));
     sheet.replaceChildren(...[
       el('h2', null, '가입 신청', el('span', {text: info.pending.length ? `${info.pending.length}건` : ''})),
-      ...info.pending.map((account) => row(account, pill('승인', true, () => decide(account.name, 'approve')), pill('거절', false, () => decide(account.name, 'reject')))),
+      ...info.pending.map(pendingRow),
       info.pending.length ? null : el('p', {class: 'none', text: '기다리는 신청이 없습니다.'}),
-      info.active.length ? el('h2', null, '등록된 계정', el('span', {text: `${info.active.length}개`})) : null,
-      ...info.active.map((account) => row(account, iconButton('trash', '계정 지우기', () => {
-        if (confirm(`"${account.name}" 계정을 지울까요? 이 계정의 대화와 문서도 모두 지워집니다.`)) decide(account.name, 'remove');
-      })))].filter(Boolean));                                 // 빈 자리(null)를 그대로 넣으면 글자로 찍힌다
+      el('h2', null, '계정', el('span', {text: `${people.length}개`})),
+      el('div', {class: 'people'}, head, ...people.map(personRow)),
+      info.located && info.credit ? el('p', {class: 'credit'}, el('a', {href: safeUrl(info.credit_url) || '#', target: '_blank', rel: 'noopener noreferrer', text: info.credit})) : null,
+    ].filter(Boolean));                                       // 빈 자리(null)를 그대로 넣으면 글자로 찍힌다
   };
   const load = async () => {
-    let info;
-    try { info = await (await api('/api/accounts')).json(); } catch { info = null; }
-    paint(info);
+    let next;
+    try { next = await (await api('/api/accounts')).json(); } catch { next = null; }
+    paint(next);
   };
   load();
 }
 
+// ── 계정 설정: 메일 주소·메일 받기·비밀번호·패스키·계정 지우기 ──────────
+const b64url = {
+  bytes(text) {
+    const plain = atob(String(text).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(text).length + 3) % 4));
+    return Uint8Array.from(plain, (char) => char.charCodeAt(0));
+  },
+  text(buffer) {
+    let plain = '';
+    for (const byte of new Uint8Array(buffer)) plain += String.fromCharCode(byte);
+    return btoa(plain).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  },
+};
+
+async function makePasskey() {                            // → [계정 정보, 실패 문구]. 사용자가 취소하면 둘 다 비어 있다
+  const [start, refused] = await postJson('/api/passkey', {step: 'options'});
+  if (!start || refused) return [null, refused];
+  const options = start.options;
+  const publicKey = {...options, challenge: b64url.bytes(options.challenge), user: {...options.user, id: b64url.bytes(options.user.id)},
+                     excludeCredentials: (options.excludeCredentials || []).map((item) => ({...item, id: b64url.bytes(item.id)}))};
+  let made;
+  try {
+    made = await navigator.credentials.create({publicKey});
+  } catch (error) {
+    if (error.name === 'InvalidStateError') return [null, '이 기기에는 이미 등록한 패스키가 있습니다.'];
+    if (error.name === 'NotAllowedError' || error.name === 'AbortError') return [null, ''];
+    return [null, '패스키를 만들지 못했습니다.'];
+  }
+  if (!made) return [null, ''];
+  const response = made.response;
+  const credential = {id: made.id, rawId: b64url.text(made.rawId), type: made.type,
+                      response: {clientDataJSON: b64url.text(response.clientDataJSON), attestationObject: b64url.text(response.attestationObject),
+                                 transports: response.getTransports ? response.getTransports() : []},
+                      clientExtensionResults: made.getClientExtensionResults ? made.getClientExtensionResults() : {},
+                      authenticatorAttachment: made.authenticatorAttachment || undefined};
+  const [account, failed] = await postJson('/api/passkey', {step: 'finish', credential});
+  return [failed ? null : account, failed];
+}
+
+async function openSettings(page) {
+  const sheet = el('div', {class: 'sheet'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  page.append(sheet);
+  let info = null;
+  try {
+    const response = await api('/api/account');
+    if (response.ok) info = await response.json();
+  } catch { info = null; }
+  if (state.view !== 'settings') return;
+  if (!info || !info.name) return sheet.replaceChildren(el('p', {class: 'none', text: '계정 정보를 받지 못했습니다.'}));
+  // open: 펼친 칸(email · password · delete) · step: 메일 칸의 단계(address · code) · done: 칸마다 잠깐 보일 완료 문구 · error: 칸 밖의 실패 문구
+  const ui = {open: info.pending_email ? 'email' : '', step: info.pending_email ? 'code' : 'address', done: {}, error: {}};
+
+  const act = async (body) => {                            // 계정 정보를 고치고 다시 그린다. 실패하면 [답, 문구] 를 돌려준다
+    const [reply, failed] = await postJson('/api/account', body);
+    if (!reply) return {error: ''};
+    if (failed) return {error: failed, field: reply.field};
+    info = reply;
+    return null;
+  };
+
+  const row = (label, value, ...side) => el('div', {class: 'pref'}, el('span', {class: 'pref-label', text: label}),
+                                             el('div', {class: 'pref-value'}, ...value.filter(Boolean)), el('span', {class: 'pref-side'}, ...side.filter(Boolean)));
+  const open = (name, step) => pillButton('바꾸기', '', () => { ui.open = name; ui.step = step || ui.step; ui.done = {}; paint(name); });
+  const input = (name, label, type, extra) => el('input', {name, type, 'aria-label': label, placeholder: label, ...extra});
+
+  const form = (inputs, buttons, submit) => {               // submit: 성공하면 null, 실패하면 {error, field}
+    const error = el('p', {class: 'pref-error', role: 'alert'});
+    error.hidden = true;
+    const cancel = pillButton('취소', '', () => { ui.open = ''; paint(); });
+    const node = el('form', {class: 'pref-form', novalidate: ''}, el('div', {class: 'pref-inputs'}, ...inputs), el('div', {class: 'pref-buttons'}, ...buttons, cancel), error);
+    node.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      for (const item of inputs) item.removeAttribute('aria-invalid');
+      error.hidden = true;
+      for (const button of node.querySelectorAll('button')) button.disabled = true;
+      const problem = await submit(event.submitter);
+      if (!node.isConnected) return;
+      for (const button of node.querySelectorAll('button')) button.disabled = false;
+      if (!problem || !problem.error) return;
+      error.textContent = problem.error;
+      error.hidden = false;
+      const bad = inputs.find((item) => item.name === problem.field);
+      if (bad) { bad.setAttribute('aria-invalid', 'true'); bad.focus(); bad.select(); }
+    });
+    return node;
+  };
+
+  const emailForm = () => {
+    if (ui.step === 'code' && info.pending_email) {
+      const code = input('code', '확인 코드 6자리', 'text', {inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '6'});
+      const again = pillButton('다시 보내기', '', async (button) => {
+        button.disabled = true;
+        const problem = await act({action: 'email_code', email: info.pending_email});
+        button.disabled = false;
+        ui.done.email = problem ? '' : '코드를 다시 보냈습니다.';
+        if (problem) { ui.error.email = problem.error; } else ui.error.email = '';
+        paint('email');
+      });
+      const node = form([code], [pillButton('확인', 'solid'), again], async () => {
+        if (!/^\d{6}$/.test(code.value.trim())) return {error: '메일로 받은 6자리 숫자를 넣어 주세요.', field: 'code'};
+        const problem = await act({action: 'email_confirm', code: code.value.trim()});
+        if (problem) return problem;
+        ui.open = ''; ui.step = 'address'; ui.done.email = '메일 주소를 바꿨습니다.';
+        paint();
+        return null;
+      });
+      node.prepend(el('p', {class: 'pref-hint'}, el('strong', {text: info.pending_email}), ' 로 보낸 코드'));
+      if (ui.error.email) { const error = node.querySelector('.pref-error'); error.textContent = ui.error.email; error.hidden = false; ui.error.email = ''; }
+      return node;
+    }
+    const address = input('email', '새 메일 주소', 'email', {autocomplete: 'email', maxlength: '120'});
+    return form([address], [pillButton('코드 보내기', 'solid')], async () => {
+      const value = address.value.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return {error: '메일 주소를 확인해 주세요.', field: 'email'};
+      const problem = await act({action: 'email_code', email: value});
+      if (problem) return problem;
+      ui.step = 'code';
+      paint('email');
+      return null;
+    });
+  };
+
+  const passwordForm = () => {
+    const current = input('current', '지금 비밀번호', 'password', {autocomplete: 'current-password'});
+    const fresh = input('password', '새 비밀번호 (8자 이상)', 'password', {autocomplete: 'new-password'});
+    const again = input('again', '새 비밀번호 다시', 'password', {autocomplete: 'new-password'});
+    return form([current, fresh, again], [pillButton('바꾸기', 'solid')], async () => {
+      if (!current.value) return {error: '지금 비밀번호를 넣어 주세요.', field: 'current'};
+      if (fresh.value.length < 8) return {error: '새 비밀번호는 8자 이상이어야 합니다.', field: 'password'};
+      if (fresh.value !== again.value) return {error: '새 비밀번호가 서로 다릅니다.', field: 'again'};
+      const problem = await act({action: 'password', current: current.value, password: fresh.value});
+      if (problem) return problem;
+      ui.open = ''; ui.done.password = '바꿨습니다. 다른 기기에서는 로그아웃되었습니다.';
+      paint();
+      return null;
+    });
+  };
+
+  const deleteForm = () => {
+    const password = input('password', '비밀번호', 'password', {autocomplete: 'current-password'});
+    return form([password], [pillButton('계정 지우기', 'danger solid')], async () => {
+      if (!password.value) return {error: '비밀번호를 넣어 주세요.', field: 'password'};
+      if (!confirm('계정을 지울까요?\n대화·문서·맡긴 일이 모두 지워지고 되돌릴 수 없습니다.')) return null;
+      const [reply, failed] = await postJson('/api/account', {action: 'delete', password: password.value});
+      if (!reply) return {error: ''};
+      if (failed) return {error: failed, field: reply.field === 'current' ? 'password' : reply.field};
+      forgetDrafts();
+      location.assign('/login');
+      return null;
+    });
+  };
+
+  const toggle = (on, label, disabled, change) => {
+    const button = el('button', {type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(Boolean(on)), 'aria-label': label});
+    button.disabled = Boolean(disabled);
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      const problem = await change(!on);
+      if (problem && problem.error) alert(problem.error);
+      paint();
+    });
+    return button;
+  };
+
+  const passkeyRow = (key) => {
+    const last = info.passkeys.length === 1 && info.passkey_only;
+    const remove = iconButton('trash', '패스키 지우기', async () => {
+      if (!confirm(`"${key.name}" 패스키를 지울까요?` + (last ? '\n마지막 패스키라 비밀번호 로그인이 다시 켜집니다.' : ''))) return;
+      remove.disabled = true;
+      const problem = await act({action: 'passkey_remove', id: key.id});
+      if (problem && problem.error) alert(problem.error);
+      paint();
+    });
+    return el('div', {class: 'pref key'}, icon('key'),
+              el('div', {class: 'pref-value'}, el('strong', {text: key.name || '패스키'}),
+                 el('span', {class: 'sub', text: `등록 ${new Date(key.created * 1000).toDateString() === new Date().toDateString() ? '오늘' : when(key.created)} · ` + (key.used ? `사용 ${ago(key.used)}` : '쓴 적 없음')})),
+              el('span', {class: 'pref-side'}, remove));
+  };
+
+  const paint = (focus) => {
+    if (state.view !== 'settings') return;
+    const noMail = !info.mail_ready;
+    const email = row('메일', [
+      el('span', null, info.email || '없음', info.email && !info.verified ? flag('확인 전') : null),
+      ui.done.email ? el('span', {class: 'pref-done', text: ui.done.email}) : null,
+      noMail ? el('span', {class: 'sub', text: '메일 발송 설정 없음'}) : null],
+      ui.open === 'email' || noMail ? null : open('email', 'address'));
+    if (noMail) email.lastElementChild.append(Object.assign(pillButton('바꾸기', '', () => {}), {disabled: true}));
+    const passkeys = window.PublicKeyCredential ? el('button', {type: 'button', class: 'pref-add'}, icon('plus'), el('span', {text: '패스키 추가'})) : null;
+    if (passkeys) {
+      passkeys.addEventListener('click', async () => {
+        passkeys.disabled = true;
+        const [account, failed] = await makePasskey();
+        if (account) info = account;
+        ui.error.passkey = failed;
+        paint();
+      });
+    }
+    const keyBox = el('div', {class: 'prefs'}, ...info.passkeys.map(passkeyRow), passkeys,
+                      ui.error.passkey ? el('p', {class: 'pref-error pad', role: 'alert', text: ui.error.passkey}) : null);
+    ui.error.passkey = '';
+    const parts = [
+      el('h2', null, '계정'),
+      el('div', {class: 'prefs'},
+         row('아이디', [el('strong', {text: info.name})]),
+         email,
+         ui.open === 'email' ? emailForm() : null,
+         row('메일 받기', [noMail ? el('span', {class: 'sub', text: '메일 발송 설정 없음'}) : null],
+             toggle(info.mail && !noMail, '메일 받기', noMail, (on) => act({action: 'mail', on})))),
+      el('h2', null, '로그인'),
+      el('div', {class: 'prefs'},
+         row('비밀번호', [
+           el('span', {text: info.passkey_only ? '로그인에는 쓰지 않음' : '••••••••'}),
+           ui.done.password ? el('span', {class: 'pref-done', text: ui.done.password}) : null],
+           ui.open === 'password' ? null : open('password')),
+         ui.open === 'password' ? passwordForm() : null,
+         info.configured ? row('패스키로만', [el('span', {class: 'sub', text: info.passkeys.length ? '비밀번호 로그인 끄기' : '먼저 패스키를 등록해 주세요'})],
+                               toggle(info.passkey_only, '비밀번호 로그인 끄기 (패스키로만)', !info.passkey_only && !info.passkeys.length, (on) => {
+                                 if (on && !confirm('비밀번호로는 로그인할 수 없게 됩니다. 등록한 패스키로만 들어올 수 있습니다.\n끌까요?')) return null;
+                                 return act({action: 'passkey_only', on});
+                               })) : null),
+      el('h2', null, '패스키', el('span', {text: info.passkeys.length ? `${info.passkeys.length}개` : ''})),
+      keyBox,
+      info.deletable ? el('div', {class: 'prefs danger-zone'},
+                          row('계정 지우기', [], ui.open === 'delete' ? null : pillButton('지우기', 'danger', () => { ui.open = 'delete'; paint('delete'); })),
+                          ui.open === 'delete' ? deleteForm() : null) : null,
+    ].filter(Boolean);
+    sheet.replaceChildren(...parts);
+    if (focus) { const first = sheet.querySelector('.pref-form input'); if (first) first.focus(); }
+  };
+  paint();
+}
+
 (async () => {
   try {
-    watchDesk().catch(() => {});
+    const desk = watchDesk().catch(() => {});
     if (!await loadStatus()) setTimeout(() => loadStatus().catch(() => {}), 2500);     // 서버가 막 떴으면 자료 서버 확인이 조금 늦다
+    let opened = false;
     if (state.admin) {
       setInterval(() => loadStatus().catch(() => {}), 300000);                            // 새 가입 신청이 왔는지 가끔 본다
-      if (new URLSearchParams(location.search).get('view') === 'accounts') { history.replaceState(null, '', '/'); setView('accounts'); }      // 알림 메일의 링크
+      if (new URLSearchParams(location.search).get('view') === 'accounts') { history.replaceState(null, '', '/'); setView('accounts'); opened = true; }      // 알림 메일의 링크
     }
     await loadList();
-    loadDraft();
-    $('input').focus();
+    await desk;
+    if (!opened && state.desk && state.desk.available) await openDesk();              // 들어오면 에이전트 대화부터
+    else if (!opened) { loadDraft(); $('input').focus(); }
   } catch { /* 로그인 화면으로 넘어가는 중 */ }
 })();

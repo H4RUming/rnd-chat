@@ -1,4 +1,4 @@
-"""메일 보내기: 브리핑(마크다운)을 메일 본문(HTML + 글)으로 바꿔 SMTP 로 보낸다.
+"""메일 보내기: 맡긴 일의 결과(마크다운)를 메일 본문(HTML + 글)으로 바꿔 SMTP 로 보낸다. 모델이 쓰는 메일 도구(send_mail)도 여기 둔다.
 
 본문에 들어가는 글은 모두 도구가 찾아온 자료에서 온 것이라 믿을 수 없다. 그래서 전부 이스케이프하고, 링크는 출처 목록에 있는
 http(s) 주소로만 만든다. 메일 프로그램은 스타일 시트를 잘 버리므로 꾸밈은 태그마다 직접 적는다.
@@ -8,13 +8,15 @@ from __future__ import annotations
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 import html
+import json
 import re
 import smtplib
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from . import docs
 from .settings import Mail
 from .sources import renumber
+from .tools import ToolResult
 
 _CITE = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
 _BOLD = re.compile(r'\*\*(.+?)\*\*')
@@ -117,3 +119,51 @@ def send(mail: Mail, to: str, subject: str, page: str, plain: str, timeout: floa
         server.starttls()
         server.login(mail.username, mail.password)
         server.send_message(message(mail, to, subject, page, plain))
+
+
+# ── 모델이 쓰는 메일 도구: 받는 사람은 언제나 그 계정 자신이다 ──
+MAX_PER_DAY = 10                 # 모델이 대화에서 보내는 메일(send_mail)의 하루 상한. 데일리 보고·맡긴 일·지금 하기의 메일은 따로 세고 막지 않는다
+SUBJECT_CHARS, BODY_CHARS = 120, 20000
+SPEC = {'type': 'function', 'function': {
+    'name': 'send_mail',
+    'description': '''사용자 자신의 메일 주소로 메일을 한 통 보낸다(받는 사람은 정할 수 없고 늘 이 계정의 주소다).
+"메일로 보내줘", "정리해서 메일로 줘" 처럼 사용자가 메일로 받겠다고 했을 때 쓴다. 에이전트 대화에서는 마감이 하루 이틀 남은 공고처럼
+사용자가 놓치면 안 되는 일을 알릴 때도 쓸 수 있다. 같은 내용을 거듭 보내지 않는다(하루에 보낼 수 있는 수에 상한이 있다).
+
+- subject: 메일 제목. 무엇에 대한 메일인지 한눈에 보이게 짧게(예: "강원 드론 공고 3건 정리").
+- body: 메일 본문(마크다운). 굵은 글, 목록, 표를 쓸 수 있고, 앞선 도구 결과의 출처 번호([1])를 그대로 쓰면 메일 끝에 출처가 붙는다.
+  본문은 사용자가 메일만 읽어도 알 수 있게 그 자체로 완결되게 쓴다. 인사와 맺음말은 쓰지 않는다.
+보냈으면 답에서 보냈다고 한 문장으로 알린다. 보내지 못했다는 결과가 오면 그 까닭을 사용자에게 그대로 알린다.''',
+    'parameters': {'type': 'object', 'properties': {'subject': {'type': 'string'}, 'body': {'type': 'string'}}, 'required': ['subject', 'body']}}}
+
+
+class Mailbox:
+    """한 요청에 묶인 메일 도구. ok: 지금 이 계정에 메일을 보낼 수 있는지, left: 오늘 더 보낼 수 있는 수,
+    deliver: (제목, 마크다운 본문)을 받아 실제로 보내는 함수(받는 주소·출처·사용량 기록은 부르는 쪽이 맡는다)."""
+
+    def __init__(self, deliver: Callable[[str, str], Awaitable[None]], ok: Callable[[], bool], left: Callable[[], int]):
+        self.deliver, self.ok, self.left = deliver, ok, left
+
+    def specs(self) -> list[dict[str, Any]]:
+        return [SPEC]
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult | None:
+        if name != 'send_mail':
+            return None
+        title = ' '.join(str(arguments.get('subject') or '').split())[:SUBJECT_CHARS]
+        body = str(arguments.get('body') or '').strip()[:BODY_CHARS]
+        if not title or not body:
+            return ToolResult('subject 와 body 를 모두 채워 다시 호출하세요.', is_error=True)
+        if not self.ok():
+            return ToolResult('보내지 못했습니다: 이 계정은 메일 주소가 없거나 메일 받기를 꺼 두었습니다. 사용자에게 계정 설정에서 메일 주소를 '
+                              '등록하거나 메일 받기를 켜면 받을 수 있다고 알리고, 내용은 이 대화에서 답하세요.', is_error=True, summary={'mail': title, 'sent': False})
+        if self.left() <= 0:
+            return ToolResult(f'보내지 못했습니다: 오늘 보낼 수 있는 메일({MAX_PER_DAY}통)을 모두 보냈습니다. 사용자에게 내일 다시 보낼 수 있다고 알리고, '
+                              '내용은 이 대화에서 답하세요.', is_error=True, summary={'mail': title, 'sent': False})
+        try:
+            await self.deliver(title, body)
+        except Exception as exc:                         # 메일 서버가 받지 않았다
+            return ToolResult(f'보내지 못했습니다: 메일 서버 오류({type(exc).__name__}). 사용자에게 그렇게 알리고, 내용은 이 대화에서 답하세요.',
+                              is_error=True, summary={'mail': title, 'sent': False})
+        return ToolResult(json.dumps({'sent': title, 'note': '사용자의 메일 주소로 보냈습니다. 보냈다고 한 문장으로 알리세요.'}, ensure_ascii=False),
+                          summary={'mail': title, 'sent': True})

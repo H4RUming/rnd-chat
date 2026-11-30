@@ -94,7 +94,7 @@ def _address(item: dict[str, Any]) -> str:
 
 class Sources:
     """대화 하나의 출처 목록. items 는 대화에 그대로 저장된다(번호 n 은 1부터). 보통은 지워지지 않지만, 오래 이어지는
-    비서 대화는 답이 가리키지 않는 출처를 덜어 내고(prune) 빈 번호를 다시 쓴다."""
+    에이전트 대화는 답이 가리키지 않는 출처를 덜어 내고(prune) 빈 번호를 다시 쓴다."""
 
     def __init__(self, items: list[dict[str, Any]] | None = None, limit: int = MAX_SOURCES):
         self.items: list[dict[str, Any]] = items if items is not None else []

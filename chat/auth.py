@@ -51,6 +51,8 @@ class Users:
     def __init__(self, entries: list[dict[str, Any]]):
         self._users: dict[str, User] = {}
         self._stamps: dict[str, str] = {}
+        self.configured: set[str] = set()            # 설정 파일에 적힌 계정(관리자 등). 가입으로 생긴 계정은 여기 없다
+        self.passkey_only: set[str] = set()          # 비밀번호로는 들어올 수 없고 패스키로만 들어오는 계정
         for entry in entries:
             name = str(entry.get('name') or '').strip()
             hashed, plain = str(entry.get('password_hash') or ''), str(entry.get('password') or '')
@@ -61,6 +63,9 @@ class Users:
             if name in self._users:
                 raise ValueError(f'설정 [[users]] 의 name 이 겹칩니다: {name}')
             self._users[name] = User(name, hashed, '' if hashed else plain)
+            self.configured.add(name)
+            if entry.get('passkey_only') is True:
+                self.passkey_only.add(name)
 
     def __len__(self) -> int:
         return len(self._users)
@@ -79,6 +84,20 @@ class Users:
     def remove(self, name: str) -> None:
         self._users.pop(name, None)
         self._stamps.pop(name, None)
+        self.passkey_only.discard(name)
+
+    def known(self, name: str) -> bool:
+        return name in self._users
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._users)
+
+    def set_hash(self, name: str, password_hash: str) -> None:
+        """비밀번호를 바꾼다. 표식도 새로 만들어지므로 예전 비밀번호로 만든 세션은 서버를 다시 띄우면 받아들여지지 않는다."""
+        if name in self._users and password_hash.startswith('scrypt$'):
+            self._users[name] = User(name, password_hash)
+            self._stamps.pop(name, None)
 
     @property
     def plaintext(self) -> list[str]:
@@ -99,9 +118,14 @@ class Users:
         return self._stamps[name]
 
     def verify(self, name: str, password: str) -> bool:
+        """로그인할 때의 대조. 패스키로만 들어오는 계정은 비밀번호가 맞아도 들이지 않는다."""
+        return self.matches(name, password, login=True)
+
+    def matches(self, name: str, password: str, login: bool = False) -> bool:
+        """비밀번호가 맞는지(로그인한 사람이 비밀번호를 바꾸거나 계정을 지울 때 다시 묻는 대조)."""
         user = self._users.get(name)
         password = password[:MAX_PASSWORD]
-        if user is None:
+        if user is None or (login and name in self.passkey_only):
             _check_hash(password, _DUMMY)            # 계정이 있는지에 따라 응답 시간이 달라지지 않게
             return False
         if user.password_hash:

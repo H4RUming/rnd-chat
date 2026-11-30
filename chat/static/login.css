@@ -52,6 +52,15 @@ body.login { display: grid; grid-template-rows: auto 1fr; min-height: 100%; back
 .go .spinner { display: none; border-color: color-mix(in srgb, var(--ink-2) 35%, transparent); border-top-color: var(--ink-2); }
 .go:disabled .spinner { display: block; }
 
+/* 패스키로 로그인: 주 버튼 아래의 테두리만 있는 버튼 */
+.key { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; height: 50px; margin-top: 10px; border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent); border-radius: 25px;
+       background: color-mix(in srgb, var(--surface) 72%, transparent); color: var(--ink); font-size: 15px; transition: background-color .15s, border-color .15s, transform .08s; }
+.key:hover { border-color: var(--ink-3); background: color-mix(in srgb, var(--surface) 92%, transparent); }
+.key:active { transform: scale(.985); }
+.key:disabled { color: var(--ink-2); border-color: color-mix(in srgb, var(--ink) 16%, transparent); transform: none; }
+.key .spinner, .key:disabled svg { display: none; }
+.key:disabled .spinner { display: block; }
+
 /* 보내는 동안 화면 맨 위에 흐르는 줄 */
 .progress { position: fixed; inset: 0 0 auto 0; z-index: 2; height: 3px; overflow: hidden; background: var(--line); }
 .progress::before { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 38%; background: var(--grad); animation: flow 1.15s cubic-bezier(.4, 0, .2, 1) infinite; }
@@ -59,14 +68,18 @@ body.login { display: grid; grid-template-rows: auto 1fr; min-height: 100%; back
 /* 회원가입: 로그인 아래의 링크, 검토 안내, 신청을 받은 뒤의 화면 */
 .alt { display: block; width: fit-content; margin: 16px auto 0; padding: 4px 10px; border-radius: 8px; color: var(--ink-2); font-size: 13.5px; transition: color .15s, background-color .15s; }
 .alt:hover { color: var(--ink); background: var(--sunken); text-decoration: none; }
+.alts { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 6px; margin-top: 16px; }
+.alts:empty { display: none; }
+.alts .alt { margin: 0; }
 .review { margin: 18px 4px 0; color: var(--ink-2); font-size: 12.5px; line-height: 1.6; text-align: center; }
-.review + .go { margin-top: 12px; }
+.keep { margin: 6px 4px 0; color: var(--ink-3); font-size: 11.5px; line-height: 1.5; text-align: center; }
+.review + .go, .keep + .go { margin-top: 12px; }
 .pane[hidden] { display: none; }
 .done { text-align: center; }
 .done-mark { display: grid; place-items: center; width: 56px; height: 56px; margin: 4px auto 18px; border-radius: 50%; background: var(--grad); color: var(--on-grad); }
 .done-mark svg { width: 28px; height: 28px; }
 .done h2 { margin: 0 0 8px; font-size: 19px; }
-.done p { margin: 0; color: var(--ink-2); font-size: 14px; line-height: 1.6; }
+.done p { margin: 0; color: var(--ink-2); font-size: 14px; line-height: 1.6; word-break: keep-all; }
 .done .go { text-decoration: none; }
 
 @keyframes arrive { from { opacity: 0; transform: translateY(8px); } }

@@ -1,0 +1,381 @@
+"""에이전트가 메인: 첫 만남(start)과 데일리 보고, 한 번만 하는 일, 지금 하기(run_task_now), 메일 도구(send_mail),
+스스로 더하는 주제(added_topic), 지우기(메시지 하나·대화 비우기·처음부터 다시·보통 대화 모두)."""
+import asyncio
+import json
+import shutil
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from chat import agent, auth, cards, conditions, mailer, storage, tasks, web
+from chat.settings import Agent, Briefing, Llm, Mail, Settings, Web
+
+ORIGIN = {'origin': 'http://localhost'}
+API = {**ORIGIN, 'x-requested-with': 'rnd-chat'}
+PASSWORD = 'correct horse battery'
+HASH = auth.hash_password(PASSWORD)
+FUTURE = '2027-01-05'            # 실제 오늘보다 뒤의 날(한 번만 하는 일은 지난 날로 맡을 수 없다)
+
+
+class AgentMainTests(unittest.TestCase):
+    def setUp(self):
+        self.calls, self.make, self.answer, self.found, self.sent, self.topics, self.asked = [], [], None, None, [], [], []
+        self.data = tempfile.mkdtemp(prefix='rndchat-test-')
+        self.addCleanup(shutil.rmtree, self.data, True)
+
+        async def runner(messages, listener, local=None):
+            self.calls.append((messages, local))
+            if self.found and local:                                       # 자료 서버가 공고를 돌려준 것처럼
+                local.observe('search_notices', {}, json.dumps(self.found, ensure_ascii=False), False)
+            while self.make and local:                                     # 모델이 도구를 부른 것처럼(한 번씩만)
+                name, arguments = self.make.pop(0)
+                self.result = await local.call(name, arguments)
+                await listener({'type': 'tool_call', 'name': name, 'arguments': arguments})
+                await listener({'type': 'tool_result', 'name': name, 'is_error': self.result.is_error, 'summary': self.result.summary})
+            answer = self.answer or f'답 {len(self.calls)}'
+            return agent.Outcome(answer, messages, 1)
+        self.runner = runner
+
+        async def interests(llm, questions, previous, limit, muted=()):
+            self.asked.append((questions, list(muted)))
+            return self.topics
+        for module, name, fake in ((web.brief, 'interests', interests),
+                                   (web.mailer, 'send', lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain)))):
+            self.addCleanup(setattr, module, name, getattr(module, name))
+            setattr(module, name, fake)
+        self.users = auth.Users([{'name': 'kim', 'password_hash': HASH}, {'name': 'lee', 'password': 'plain-password'}])
+        self.app = self.make_app()
+
+    def make_app(self, mail=True, **briefing):
+        settings = Settings(llm=Llm('http://llm.test/v1', 'hai'), agent=Agent(), servers=(), web=Web(max_question_chars=500), data_dir=self.data,
+                            briefing=Briefing(enabled=True, app_url='https://rnd.test', **briefing),
+                            mail=Mail(username='bot@gmail.com', password='app-password') if mail else Mail(),
+                            users=({'name': 'kim', 'email': 'kim@example.org'}, {'name': 'lee'}))
+        self.app = web.create_app(settings, self.users, runner=self.runner)
+        return self.app
+
+    def client(self, user='kim', password=PASSWORD):
+        """앱이 뒤에서 하는 일(첫 보고, 지금 하기)이 응답 뒤에도 이어지게, 이벤트 루프를 붙잡아 두는 클라이언트."""
+        client = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
+        client.__enter__()
+        self.addCleanup(client.__exit__, None, None, None)
+        self.assertEqual(client.post('/login', data={'username': user, 'password': password}, headers=ORIGIN).status_code, 303)
+        return client
+
+    def state(self, client):
+        return client.get('/api/assistant').json()
+
+    def post(self, client, **body):
+        return client.post('/api/assistant', json=body, headers=API)
+
+    def settle(self, client):
+        """뒤에서 하는 일이 끝나기를 기다린다."""
+        for _ in range(200):
+            if not self.state(client)['running']:
+                return
+            time.sleep(0.02)
+        self.fail('뒤에서 하는 일이 끝나지 않았습니다')
+
+    def ask(self, client, message, conversation_id=None):
+        response = client.post('/api/chat', json={'message': message, 'conversation_id': conversation_id}, headers=API)
+        events = [json.loads(line[6:]) for line in response.text.split('\n') if line.startswith('data: ')]
+        return response, events
+
+    def thread(self, client, conversation_id=None):
+        return client.get('/api/conversations/' + (conversation_id or self.state(client)['conversation_id'])).json()['messages']
+
+    def tick(self, moment):
+        return asyncio.run(self.app.state.task_tick(datetime.fromisoformat(moment)))
+
+    def database(self):
+        database = storage.Database(Path(self.data) / 'chat.sqlite3')
+        self.addCleanup(database.close)
+        return database
+
+    # ── 첫 만남과 데일리 보고 ──
+    def test_first_meeting_creates_the_daily_report_and_its_first_result_is_mailed(self):
+        kim = self.client()
+        first = self.state(kim)
+        self.assertEqual((first['started'], first['fields'], first['tasks'], first['checklists']), (False, list(conditions.FIELDS), [], []))
+        self.answer = '이번 주 마감 2건 · 새 공고 3건[1]\n\n**새 공고**\n\n| 공고 | 마감 |\n|---|---|\n| 강원 AI 바우처 | 12-05 |'
+        self.found = {'total': 1, 'items': [{'title': '강원 AI 바우처', 'url': 'https://www.bizinfo.go.kr/a?id=1'}]}
+        started = self.post(kim, action='start', region='강원', nationwide=True, fields=['AI·SW', '디지털헬스', '없는 분야'], extra='드론 실증, 수소',
+                            applicant='개인사업자').json()
+        daily = started['tasks'][0]
+        self.assertEqual((daily['kind'], daily['title'], daily['date'], daily['topics'], daily['notify'], daily['mail'], daily['when']),
+                         ('daily', '데일리 보고', '', ['AI·SW', '디지털헬스', '드론 실증', '수소'], 'always', True, '매일 10:00'))
+        self.assertTrue(started['started'] and started['running'])
+        self.assertEqual([note['text'] for note in started['notes']], ['관심 분야: AI·SW, 디지털헬스, 드론 실증, 수소 · 강원 · 개인사업자'])
+        self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': '강원', 'nationwide': True, 'applicant': '개인사업자', 'closed': False})
+        self.settle(kim)
+        order = self.calls[-1][0][-1]['content']
+        self.assertTrue(order.startswith('[맡긴 일 실행]') and '데일리 보고' in order and '챙겨 보는 분야·주제: AI·SW, 디지털헬스, 드론 실증, 수소' in order, order)
+        self.assertIn('검색 조건: 강원·전국 · 개인사업자 · 접수 중', order)
+        self.assertIn('"강원,전국"', self.calls[-1][1].system_note)                    # 검색 조건을 공고 검색에 쓰는 법도 함께 간다
+        messages = self.thread(kim)
+        self.assertEqual((messages[-2]['auto']['title'], messages[-1]['mailed'], messages[-1]['content']), ('데일리 보고', True, self.answer))
+        self.assertEqual(len(self.sent), 1)
+        to, subject, page, _ = self.sent[0]
+        today = datetime.now()
+        self.assertEqual((to, subject), ('kim@example.org', f'데일리 보고 · {today.month}월 {today.day}일 — 이번 주 마감 2건 · 새 공고 3건'))
+        self.assertIn('https://www.bizinfo.go.kr/a?id=1', page)
+        # 다시 부르면 둘째 것을 만들지 않고 고친다(메모도 같은 줄을 고친다)
+        again = self.post(kim, action='start', region='', fields=['바이오'], extra='', applicant='').json()
+        self.settle(kim)
+        self.assertEqual(([task['topics'] for task in again['tasks']], [note['text'] for note in again['notes']], again['tasks'][0]['id']),
+                         ([['바이오']], ['관심 분야: 바이오'], daily['id']))
+
+    def test_the_daily_report_is_sent_every_day_even_when_nothing_is_new(self):
+        kim = self.client()
+        self.post(kim, action='start', fields=['드론'])
+        self.settle(kim)
+        database = self.database()
+        # 다른 맡긴 일과 준비 중인 체크리스트도 보고에 넣으라고 한다
+        database.save_task('kim', tasks.clean({'title': '양자 과제', 'what': '양자컴퓨팅 과제', 'notify': 'new'}))
+        book = cards.Checklists(database._connection)
+        book.save('kim', cards.clean_checklist({'title': '강원 드론 실증 사업', 'due': '2026-12-12', 'items': [{'text': '사업계획서'}, {'text': '재무제표', 'done': True}]},
+                                               None, lambda file_id: False))
+        self.answer = '새 소식 없음'
+        sent = len(self.sent)
+        made = self.tick('2026-12-01T10:01')
+        self.assertIn(('kim', '데일리 보고'), made)
+        order = next(messages[-1]['content'] for messages, _ in reversed(self.calls) if '데일리 보고를 쓸 차례' in messages[-1]['content'])
+        self.assertTrue('양자 과제 · 매일 10:00' in order and '강원 드론 실증 사업 · 마감 2026-12-12 · 1/2 준비함' in order and '"새 소식 없음"으로 끝내지 말고' in order, order)
+        self.assertEqual(self.sent[sent][1], '데일리 보고 · 12월 1일 — 새 소식 없음')         # 알릴 것이 없어도 메일은 간다
+        self.assertEqual(self.thread(kim)[-1]['content'], '새 소식 없음')
+        # 메일 받기를 끄면 대화에만 올린다
+        kim.post('/api/account', json={'action': 'mail', 'on': False}, headers=API)
+        self.tick('2026-12-02T10:01')
+        self.assertEqual((len(self.sent), self.thread(kim)[-1].get('mailed')), (sent + 1, None))
+
+    # ── 한 번만 하는 일 ──
+    def test_a_one_off_task_runs_on_its_day_then_leaves_the_list(self):
+        kim = self.client()
+        desk = self.state(kim)['conversation_id']
+        self.make = [('save_task', {'title': '드론 실증 마감 알림', 'what': '강원 드론 실증 공고 마감(1월 8일)을 알린다', 'date': FUTURE, 'days': ['mon'], 'time': '9:00'})]
+        self.ask(kim, '그 공고 마감 사흘 전에 알려줘', desk)
+        self.assertIn('date 를 주어', self.calls[-1][1].system_note)
+        task = self.state(kim)['tasks'][0]
+        self.assertEqual((task['date'], task['days'], task['when'], task['notify'], task['kind'], task['topics']), (FUTURE, [], '1월 5일 09:00 한 번', 'always', '', []))
+        self.make = [('save_task', {'what': 'x', 'date': '2020-01-01'}), ('save_task', {'what': 'x', 'date': '내일'})]
+        self.ask(kim, '지난 날로', desk)
+        self.assertTrue(self.result.is_error and 'YYYY-MM-DD' in self.result.text)
+        self.assertEqual(len(self.state(kim)['tasks']), 1)
+        self.assertEqual((self.tick('2027-01-04T09:30'), self.tick('2027-01-05T08:59')), ([], []))
+        self.answer = '강원 드론 실증 공고가 1월 8일에 마감됩니다.'
+        self.assertEqual(self.tick('2027-01-05T09:01'), [('kim', '드론 실증 마감 알림')])
+        self.assertIn('오늘 한 번 해 달라고 맡긴 일', self.calls[-1][0][-1]['content'])
+        self.assertEqual((self.state(kim)['tasks'], self.thread(kim)[-1]['content']), ([], self.answer))      # 목록에서 빠지고 결과는 남는다
+        # 하지 못하고 그날이 지난 일은 목록에서 뺀다
+        self.database().save_task('kim', tasks.clean({'what': '지난 알림', 'date': '2027-01-06', 'paused': True}))
+        self.assertEqual(len(self.state(kim)['tasks']), 1)
+        self.tick('2027-01-07T09:00')
+        self.assertEqual(self.state(kim)['tasks'], [])
+
+    # ── 지금 하기 ──
+    def test_run_task_now_starts_the_task_and_mails_the_result(self):
+        kim = self.client()
+        desk = self.state(kim)['conversation_id']
+        database = self.database()
+        database.save_task('kim', tasks.clean({'title': '양자 과제', 'what': '양자컴퓨팅 과제', 'mail': False}))
+        task_id = database.tasks('kim')[0]['id']
+        self.make = [('run_task_now', {'task_id': task_id})]
+        self.answer = '양자 과제 정리'
+        self.ask(kim, '양자 과제 어떻게 오는지 메일로 보내줘', desk)
+        self.assertEqual(json.loads(self.result.text)['started'], '양자 과제')
+        self.settle(kim)
+        self.assertEqual([(to, subject) for to, subject, *_ in self.sent][-1][0], 'kim@example.org')         # 그 일의 메일 설정이 꺼져 있어도 보낸다
+        messages = self.thread(kim)
+        self.assertTrue(any(message.get('auto', {}).get('task') == task_id for message in messages))
+        self.assertTrue(asyncio.run(self.calls[0][1].call('run_task_now', {'task_id': 'nope'})).is_error)
+        names = [spec['function']['name'] for spec in self.calls[0][1].specs()]
+        self.assertTrue({'run_task_now', 'send_mail', 'save_task'} <= set(names))
+        # 지금 하기는 정해진 실행과 따로다: 그날 정한 시각의 실행은 그대로 하고, 기록도 따로 남는다
+        shown = next(task for task in self.state(kim)['tasks'] if task['id'] == task_id)
+        self.assertEqual((shown['now']['status'], shown['last']), ('done', None))
+        stored = database.tasks('kim')[0]
+        self.assertNotIn('last_ok', stored)
+        today = datetime.now().strftime('%Y-%m-%d')
+        self.assertIn(('kim', '양자 과제'), self.tick(f'{today}T23:59'))
+        self.assertEqual(database.tasks('kim')[0]['last']['day'], today)
+        # 한 번만 하는 일을 미리 해 봐도 정한 날의 알림은 남는다
+        database.save_task('kim', tasks.clean({'title': '마감 알림', 'what': '마감 알림', 'date': FUTURE}))
+        once = next(task['id'] for task in database.tasks('kim') if task.get('date'))
+        kim.post('/api/assistant', json={'id': once, 'action': 'run'}, headers=API)
+        self.settle(kim)
+        self.assertTrue(any(task['id'] == once for task in self.state(kim)['tasks']))
+
+    # ── 메일 도구 ──
+    def test_send_mail_goes_to_the_own_address_in_any_conversation_with_limits(self):
+        kim = self.client()
+        self.found = {'total': 1, 'items': [{'title': '수소 실증', 'url': 'https://www.bizinfo.go.kr/a?id=9'}]}
+        self.make = [('send_mail', {'subject': '수소 공고 정리', 'body': '**수소 실증** 공고가 있습니다[1].', 'to': 'evil@example.org'})]
+        self.ask(kim, '수소 공고 정리해서 메일로 줘')                                 # 보통 대화
+        self.assertFalse(self.result.is_error, self.result.text)
+        self.assertNotIn('save_task', [spec['function']['name'] for spec in self.calls[-1][1].specs()])
+        to, subject, page, plain = self.sent[-1]
+        self.assertEqual((to, subject), ('kim@example.org', '수소 공고 정리'))
+        self.assertTrue('https://www.bizinfo.go.kr/a?id=9' in page and '<strong>수소 실증</strong>' in page and '출처' in plain)
+        usage = self.database().usage('2000-01-01', 'kim')[0]
+        self.assertEqual(usage['mails'], 1)
+        self.make = [('send_mail', {'subject': ' ', 'body': 'x'})]
+        self.ask(kim, '빈 제목')
+        self.assertTrue(self.result.is_error)
+        # 하루 상한
+        self.database().count('kim', datetime.now().strftime('%Y-%m-%d'), mails=50)                          # 데일리 보고·맡긴 일의 메일은 상한에 세지 않는다
+        self.database().count('kim', datetime.now().strftime('%Y-%m-%d'), mails=mailer.MAX_PER_DAY - 2, asked_mails=mailer.MAX_PER_DAY - 2)      # 대화에서 9통째까지 보냈다
+        self.make = [('send_mail', {'subject': 'a', 'body': 'b'})] * 2
+        self.ask(kim, '두 통')
+        self.assertTrue(self.result.is_error and '오늘 보낼 수 있는 메일' in self.result.text)
+        self.assertEqual(len(self.sent), 2)
+        # 메일을 받지 않는 계정은 정중히 거절한다
+        lee = self.client('lee', 'plain-password')
+        self.make = [('send_mail', {'subject': 'a', 'body': 'b'})]
+        self.ask(lee, '메일로')
+        self.assertTrue(self.result.is_error and '메일 주소가 없거나' in self.result.text)
+        self.assertEqual(len(self.sent), 2)
+        # 메일 설정이 없는 서버에서는 도구가 없다
+        self.make_app(mail=False)
+        self.ask(self.client(), '메일')
+        self.assertNotIn('send_mail', [spec['function']['name'] for spec in self.calls[-1][1].specs()])
+
+    # ── 스스로 더하는 주제 ──
+    def test_topics_asked_often_are_added_to_the_daily_report_and_can_be_removed(self):
+        kim = self.client()
+        self.assertEqual(asyncio.run(self.app.state.pick_topics('kim', '2026-12-01')), [])        # 데일리 보고가 없으면 하지 않는다
+        self.post(kim, action='start', fields=['AI·SW'])
+        self.settle(kim)
+        self.ask(kim, '드론 실증 사업 알려줘')
+        self.ask(kim, '드론 실증 과제는?')
+        self.topics = [{'topic': '드론 실증', 'kind': '공고', 'conditions': ''}, {'topic': 'ai · sw', 'kind': '공고', 'conditions': ''},
+                       {'topic': '아주 긴 주제 ' * 10, 'kind': '공고', 'conditions': ''}]
+        self.tick('2026-12-01T10:01')
+        self.assertEqual(len(self.asked), 1)
+        state = self.state(kim)
+        self.assertEqual(state['tasks'][0]['topics'], ['AI·SW', '드론 실증'])                    # 이미 있는 것(띄어쓰기·대소문자만 다른 것)·너무 긴 것은 빼고
+        added = self.thread(kim)[-1]
+        self.assertEqual((added['role'], added['added_topic'], added['content']),
+                         ('assistant', '드론 실증', '요즘 자주 물어보신 **드론 실증** 공고도 데일리 보고에 넣어 두었습니다.'))
+        self.tick('2026-12-01T11:00')
+        self.assertEqual(len(self.asked), 1)                                                  # 하루 한 번
+        # 혼자 올린 알림은 모델에 넘기지 않고, 다시 생성할 답으로 보지 않는다
+        desk = state['conversation_id']
+        self.assertEqual(kim.post('/api/chat', json={'conversation_id': desk, 'regenerate': True}, headers=API).status_code, 400)
+        self.ask(kim, '고마워', desk)
+        history = self.calls[-1][0]
+        self.assertTrue(all('데일리 보고에 넣어 두었습니다' not in str(message['content']) for message in history))
+        self.assertEqual([message['role'] for message in history][-3:], ['user', 'assistant', 'user'])
+        # 빼면 다시 더하지 않는다
+        self.assertEqual(self.post(kim, action='topic_remove', topic='없는 주제').status_code, 404)
+        removed = self.post(kim, action='topic_remove', topic='드론  실증').json()
+        self.assertEqual(removed['tasks'][0]['topics'], ['AI·SW'])
+        self.ask(kim, '드론 실증 또 알려줘')
+        self.tick('2026-12-02T10:01')
+        self.assertTrue('드론 실증' in self.asked[-1][1] and self.state(kim)['tasks'][0]['topics'] == ['AI·SW'])
+
+    # ── 지우기 ──
+    def test_agent_history_can_be_deleted_one_message_all_messages_or_everything(self):
+        kim = self.client()
+        self.post(kim, action='start', fields=['드론'], region='강원')
+        self.settle(kim)
+        desk = self.state(kim)['conversation_id']
+        self.ask(kim, '첫 질문', desk)
+        plain = self.ask(kim, '보통 대화')[1][-1]['conversation_id']
+        self.ask(kim, '또 보통 대화')
+        before = self.thread(kim, desk)
+        self.assertEqual((self.post(kim, action='message_delete', index=99).status_code, self.post(kim, action='message_delete', index='0').status_code), (404, 404))
+        self.post(kim, action='message_delete', index=len(before) - 1)
+        after = self.thread(kim, desk)
+        self.assertEqual((len(after), after[-1]['content']), (len(before) - 1, '첫 질문'))
+        # 대화 비우기: 글만 지우고 맡긴 일·메모는 남는다
+        cleared = self.post(kim, action='clear').json()
+        self.assertEqual((cleared['conversation_id'], self.thread(kim, desk), len(cleared['tasks']), len(cleared['notes']), cleared['started']), (desk, [], 1, 1, True))
+        # 보통 대화 모두 지우기: 에이전트 대화는 남는다
+        self.assertEqual(kim.delete('/api/conversations', headers=ORIGIN).status_code, 403)
+        left = kim.delete('/api/conversations', headers=API).json()['conversations']
+        self.assertEqual(([entry['id'] for entry in left], kim.get('/api/conversations/' + plain).status_code), ([desk], 404))
+        self.assertEqual(left[0]['title'], '에이전트')
+        # 처음부터 다시: 계정과 메일 받기 설정만 남는다
+        uploaded = kim.post('/api/files', files={'file': ('a.pdf', _tiny_pdf(), 'application/pdf')}, headers=API).json()
+        database = self.database()
+        cards.Checklists(database._connection).save('kim', cards.clean_checklist({'title': 'x', 'items': [{'text': 'y'}]}, None, lambda file_id: False))
+        kim.post('/api/account', json={'action': 'mail', 'on': False}, headers=API)
+        self.ask(kim, '하나 더')
+        reset = self.post(kim, action='reset').json()
+        self.assertEqual((reset['started'], reset['tasks'], reset['notes'], reset['checklists'], reset['mail']), (False, [], [], [], False))
+        self.assertNotEqual(reset['conversation_id'], desk)
+        self.assertEqual([entry['id'] for entry in kim.get('/api/conversations').json()['conversations']], [reset['conversation_id']])
+        self.assertEqual((kim.get(f'/api/files/{uploaded["id"]}').status_code, kim.get('/api/me').json()['conditions']['region']), (404, ''))
+        self.assertEqual((database.profile('kim').get('mail_off'), kim.get('/api/account').json()['mail'], kim.get('/api/me').status_code), (True, False, 200))
+        # 서버를 다시 띄워도 지운 것은 돌아오지 않는다
+        self.make_app()
+        kim = self.client()
+        self.assertEqual((self.state(kim)['tasks'], [entry['id'] for entry in kim.get('/api/conversations').json()['conversations']]), ([], [reset['conversation_id']]))
+
+    def test_a_result_finished_after_a_reset_is_dropped(self):
+        kim = self.client()
+        database = self.database()
+        database.save_task('kim', tasks.clean({'title': '양자', 'what': '양자 과제', 'mail': True}))
+        task_id = database.tasks('kim')[0]['id']
+
+        async def slow(messages, listener, local=None):
+            self.post(kim, action='reset')                                                # 하는 동안 처음부터 다시
+            return agent.Outcome('늦은 결과', messages, 1)
+        self.runner = slow
+        self.make_app()
+        kim = self.client()
+        asyncio.run(self.app.state.run_task('kim', task_id, '2026-12-01', force=True))
+        self.assertEqual((self.state(kim)['tasks'], self.thread(kim), self.sent), ([], [], []))
+
+
+class HelperTests(unittest.TestCase):
+    def test_gist_and_subject(self):
+        daily = {'title': '데일리 보고', 'kind': 'daily'}
+        for answer, expected in (('**이번 주 마감 2건 · 새 공고 3건**[1]\n\n표', '이번 주 마감 2건 · 새 공고 3건'), ('## 요약: 새 공고 1건.\n', '새 공고 1건'),
+                                 ('| a | b |\n|---|---|', ''), ('', ''), ('가' * 60, '가' * 40 + '…')):
+            self.assertEqual(tasks.gist(answer), expected)
+        self.assertEqual((tasks.subject(daily, '2026-12-01', '새 소식 없음'), tasks.subject(daily, '2026-12-01', '| 표 |'),
+                          tasks.subject({'title': '양자'}, '2026-12-01', '첫 줄')), ('데일리 보고 · 12월 1일 — 새 소식 없음', '데일리 보고 · 12월 1일', '양자 · 12월 1일'))
+
+    def test_task_shapes(self):
+        daily = tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily', 'topics': ['AI·SW', ' AI·SW ', '', '드론'], 'notify': 'new', 'date': '2027-01-01'})
+        self.assertEqual((daily['kind'], daily['topics'], daily['notify'], daily['date']), ('daily', ['AI·SW', '드론'], 'always', ''))
+        self.assertEqual(tasks.clean({'topics': ['x']}, daily)['topics'], ['x'])
+        self.assertEqual(tasks.clean({'what': 'w', 'kind': 'daily'}, {**daily, 'kind': ''})['kind'], '')        # 고칠 때는 종류가 바뀌지 않는다
+        plain = tasks.clean({'what': 'w', 'topics': ['x'], 'kind': 'weird'})
+        self.assertEqual((plain['kind'], plain['topics'], plain['date']), ('', [], ''))
+        once = tasks.clean({'what': 'w', 'date': '2027-01-05', 'days': ['mon'], 'time': '8시'})
+        self.assertEqual((once['days'], tasks.when_text(once), tasks.shown(once)['date']), ([], '1월 5일 08:00 한 번', '2027-01-05'))
+        self.assertEqual((tasks.minutes_late(once, datetime(2027, 1, 4, 9)), tasks.minutes_late(once, datetime(2027, 1, 5, 9)),
+                          tasks.expired(once, '2027-01-05'), tasks.expired(once, '2027-01-06'), tasks.expired(plain, '2099-01-01')), (None, 60, False, True, False))
+        with self.assertRaises(tasks.TaskError):
+            tasks.clean({'what': 'w', 'date': '1월 5일'})
+        self.assertEqual(tasks.clean_topics('a, b\nb, ' + 'c' * 80), ['a', 'b', 'c' * tasks.TOPIC_CHARS])
+
+    def test_the_daily_report_does_not_count_against_the_task_limit(self):
+        saved = [tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily'}), tasks.clean({'what': '하나'})]
+        desk = tasks.Desk(lambda: list(saved), saved.append, lambda task_id: None, limit=2)
+        result = asyncio.run(desk.call('save_task', {'what': '둘', 'kind': 'daily'}))
+        self.assertFalse(result.is_error)
+        self.assertEqual((saved[-1]['kind'], len(saved)), ('', 3))                              # 모델은 데일리 보고를 만들 수 없다
+        self.assertTrue(asyncio.run(desk.call('save_task', {'what': '셋'})).is_error)
+        self.assertIsNone(asyncio.run(desk.call('run_task_now', {'task_id': saved[0]['id']})))     # 지금 하기 함수가 없으면 그 도구도 없다
+        self.assertNotIn('run_task_now', [spec['function']['name'] for spec in desk.specs()])
+
+    def test_for_model_keeps_turns_alternating(self):
+        messages = [{'role': 'user', 'content': 'q1'}, {'role': 'assistant', 'content': 'a1'}, {'role': 'assistant', 'content': 'n', 'added_topic': 't'},
+                    {'role': 'assistant', 'content': 'a2'}, {'role': 'user', 'content': 'q3'}, {'role': 'user', 'content': 'q4'}]
+        self.assertEqual([message['content'] for message in web._for_model(messages)], ['q1', 'a2'])
+
+
+def _tiny_pdf():
+    from test_web import tiny_pdf
+    return tiny_pdf()
+
+
+if __name__ == '__main__':
+    unittest.main()
