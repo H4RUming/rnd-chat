@@ -20,7 +20,8 @@ from .tools import Hub, ToolResult, parse_arguments
 Event = dict[str, Any]
 Listener = Callable[[Event], Awaitable[None] | None]
 ONE_BY_ONE = {'get_history_notice': 'get_history_requirements'}      # 한 건씩 여는 도구 → 여러 건을 한 번에 받는 도구
-MAX_WEB_SEARCHES = 6             # 한 질문에서 웹 검색(search_web)을 하는 횟수. 넘으면 지금까지 연 원문으로 답하게 한다
+MAX_WEB_SEARCHES = 16            # 한 질문에서 웹 검색(search_web)을 하는 횟수의 상한(여러 기관을 한꺼번에 물어도 모자라지 않게)
+SIMILAR_WEB_SEARCHES = 3         # 같은 내용을 낱말·날짜만 바꿔 찾는 웹 검색은 이만큼까지
 BARREN_LIMIT = 3                 # 같은 조건에서 검색어만 바꾼 검색이 새 자료 없이 끝난 횟수가 이만큼이면 더 실행하지 않는다
 SEARCH_SHARE = 0.65              # 질문 하나에 넘기는 도구 결과 가운데 검색 결과가 쓸 수 있는 몫(나머지는 공고문·첨부를 읽는 데 남긴다)
 REQUIREMENTS = 'get_history_requirements'
@@ -178,7 +179,8 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     reminded = False                                    # 일부만 보고 답하려 해서 끝까지 확인하라고 한 번 돌려보냈는지
     asked = False                                       # "확인 필요" 판정을 질문 카드 없이 내려 해서 한 번 돌려보냈는지
     closed_told = False                                 # 마감된 공고까지 물었는데 접수 중 공고만 찾고 답하려 해서 한 번 돌려보냈는지
-    web_log: list[str] = []                             # 이번 질문에서 실제로 한 웹 검색
+    web_refused = 0                                     # 그래서 실행하지 않은 웹 검색 수
+    web_log: list[set[str]] = []                        # 이번 질문에서 실제로 한 웹 검색(검색어의 낱말들)
     called: set[str] = set()                            # 이번 질문에서 부른 도구(review_all 이면 그것이 다시 부른 도구까지)
     question = _last_question(messages)
     spent = 0                                           # 이번 질문에서 모델에 넘긴 도구 결과의 글자 수
@@ -348,11 +350,17 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                         was = ' 글이 길어 잘렸으면 next_offset 을 offset 으로 넣어 이어 읽으세요.'
                     result = ToolResult(f'이 조회는 이미 끝났습니다(결과는 위에 그대로 있습니다).{was} 다시 부를 필요가 없습니다. 다른 조건으로 찾거나, 지금까지 찾은 자료로 답하세요.')
                     repeated = True
-                elif _bare(call['name']) == 'search_web' and sum(_bare(name) == 'search_web' for name in web_log) >= MAX_WEB_SEARCHES:
-                    # 실측: 한 공고의 마감일을 찾으려고 날짜만 바꾼 따옴표 검색을 스무 번 가까이 되풀이했다(145초). 웹 검색은 몫을 정해 둔다.
-                    result = ToolResult(f'이번 질문에서 웹 검색을 {MAX_WEB_SEARCHES}번 했습니다. 더 검색하지 말고, 지금까지 연 원문으로 답하세요. '
-                                        '원문에서 확인하지 못한 값은 "원문 미확인"으로 적습니다.')
-                    repeated = True
+                elif _bare(call['name']) == 'search_web' and (len(web_log) >= MAX_WEB_SEARCHES or
+                                                              sum(_similar(_query_words(arguments), earlier) for earlier in web_log) >= SIMILAR_WEB_SEARCHES):
+                    # 실측: 한 공고의 마감일을 찾으려고 날짜만 바꾼 따옴표 검색을 스무 번 가까이 되풀이했다(145초). 다른 기관·다른 사업을 찾는 검색은
+                    # 넉넉히 두고, 같은 것을 낱말만 바꿔 되풀이하는 검색을 막는다.
+                    many = len(web_log) >= MAX_WEB_SEARCHES
+                    web_refused += 1
+                    result = ToolResult((f'이번 질문에서 웹 검색을 {MAX_WEB_SEARCHES}번 했습니다. 더 검색하지 말고, ' if many else
+                                         f'같은 내용을 낱말만 바꿔 {SIMILAR_WEB_SEARCHES}번 찾았습니다. 이 내용은 더 찾지 말고(다른 기관·다른 사업은 찾아도 됩니다), ')
+                                        + '지금까지 연 원문으로 답하세요. 원문에서 확인하지 못한 값은 "원문 미확인"으로 적습니다.')
+                    # 같은 것을 되풀이한 검색 하나를 막았다고 바로 마무리하지는 않는다(다른 기관을 이어서 찾을 수 있다). 거듭 막히면 마무리한다.
+                    repeated = many or web_refused > 2
                 elif _gone(dead, call['name'], arguments):
                     # 실측: 응답이 없는 대학 사이트를 limit·use_browser·쪽 주소만 바꿔 여덟 번 열다(번번이 시간 초과) 조회 횟수 상한에 걸렸다
                     where, (why, count) = _gone(dead, call['name'], arguments)
@@ -378,7 +386,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                             await emit({'type': 'sources', 'sources': fresh})
                 else:
                     if _bare(call['name']) == 'search_web':
-                        web_log.append(call['name'])
+                        web_log.append(_query_words(arguments))
                     result = await local.call(call['name'], arguments) if local else None
                 if result is None:
                     result = await hub.call(call['name'], arguments)
@@ -528,14 +536,30 @@ def _wants_closed(question: str, this_year: int | None = None) -> bool:
     return bool(_CLOSED.search(question)) or any(int(year) < this_year for year in _YEAR.findall(question))
 
 
+_HOST = re.compile(r'(?<![\w.@-])((?:[a-z0-9-]+\.)+(?:ac|go|or|co|re|ne)\.kr|(?:[a-z0-9-]+\.)+(?:com|org|net|kr))(?![\w-])', re.I)
+
+
 def _relabel(text: str, sources: Any) -> str:
-    """근거가 모두 웹에서 연 원문인 줄에 "확인됨"이라 적었으면 "웹에서 확인"으로 바로잡는다. "확인됨"은 수집한 자료에서 확인했다는 뜻이라,
-    웹에서 본 것을 그렇게 적으면 근거를 속이는 것이 된다(실측: 대학 게시판에서 연 공고를 "확인됨"으로 적었다)."""
-    if '확인됨' not in (text or ''):
+    """출처 표시를 근거와 맞춘다.
+    - 근거가 모두 웹에서 연 원문인 줄에 "확인됨"이라 적었으면 "웹에서 확인"으로 바로잡는다. "확인됨"은 수집한 자료에서 확인했다는 뜻이라,
+      웹에서 본 것을 그렇게 적으면 근거를 속이는 것이 된다(실측: 대학 게시판에서 연 공고를 "확인됨"으로 적었다).
+    - 표의 줄에 "웹에서 확인"이라 적었는데 그 줄이 가리키는 사이트의 원문을 이번에 연 적이 없으면(열다 실패해 검색 소개글만 봤으면)
+      "원문 미확인(검색 결과 소개글만 확인)"으로 바로잡는다(실측: 인증서 문제로 열지 못한 대학 공고를 "웹에서 확인"으로 적었다).
+      줄에 번호도 사이트도 없을 때도 같다. 연 원문을 번호 없이 적은 경우라면 낮춰 적는 셈이지만, 부풀려 적는 것보다 낫다."""
+    if '확인됨' not in (text or '') and '웹에서 확인' not in (text or ''):
         return text
     items = {item['n']: item for item in (getattr(sources, 'items', None) or []) if isinstance(item, dict) and 'n' in item}
+    opened = {str(item.get('site') or urlsplit(str(item.get('url') or '')).netloc).lower().removeprefix('www.')
+              for item in items.values() if item.get('tool') in ('open_link', 'view_link')}
     lines = []
     for line in text.split('\n'):
+        if line.lstrip().startswith('|') and '웹에서 확인' in line and items:
+            cited = [int(number) for group in re.findall(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]', line) for number in re.split(r'\s*,\s*', group)]
+            hosts = {host.lower().removeprefix('www.') for host in _HOST.findall(line)}
+            backed = any(items.get(number, {}).get('tool') in WEB_TOOLS - {'search_web'} for number in cited) or \
+                     any(host == site or host.endswith('.' + site) or site.endswith('.' + host) for host in hosts for site in opened)
+            if not backed:                               # 연 원문에는 늘 번호가 붙는다: 번호도 연 사이트도 없으면 원문을 열지 않은 것이다
+                line = line.replace('웹에서 확인', '원문 미확인(검색 결과 소개글만 확인)')
         if re.search(r'(?<![가-힣])확인됨', line):
             cited = [int(number) for group in re.findall(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]', line) for number in re.split(r'\s*,\s*', group)]
             links = re.findall(r'\]\((https?://[^)\s]+)\)', line)
@@ -545,6 +569,19 @@ def _relabel(text: str, sources: Any) -> str:
                 line = re.sub(r'(?<![가-힣])확인됨', '웹에서 확인', line)
         lines.append(line)
     return '\n'.join(lines)
+
+
+def _query_words(arguments: dict[str, Any]) -> set[str]:
+    """웹 검색어의 뜻 낱말(숫자·날짜·따옴표·site:·filetype: 같은 것은 뺀다): 같은 것을 낱말만 바꿔 찾는지 가리는 데 쓴다."""
+    query = re.sub(r'\b(?:site|filetype|inurl|intitle):\S+', ' ', str(arguments.get('query') or ''), flags=re.I)
+    return {word.lower() for word in re.findall(r'[가-힣A-Za-z]{2,}', query)}
+
+
+def _similar(words: set[str], earlier: set[str]) -> bool:
+    """두 검색어가 같은 것을 찾는가: 짧은 쪽 낱말의 70% 이상이 겹친다."""
+    if not words or not earlier:
+        return False
+    return len(words & earlier) / min(len(words), len(earlier)) >= 0.7
 
 
 def _undecided(text: str) -> bool:
@@ -568,6 +605,9 @@ def _table_rows(answer: str) -> list[int]:
     return tables
 
 
+_LISTING = re.compile(r'싣|실었|실은|정리|찾았|찾은|찾아|추렸|골랐|모았|보여\s*드|표로|확인한|확인했')
+
+
 def _stated_counts(sentence: str) -> set[int]:
     return {int(number.replace(',', '')) for number in re.findall(r'(\d[\d,]*)\s*건', sentence or '')}
 
@@ -578,7 +618,13 @@ def _count_gap(answer: str) -> tuple[int, list[int]] | None:
     rows = sum(tables)
     first = next((line for line in (answer or '').split('\n') if line.strip()), '')
     stated = _stated_counts(first)
-    if rows < 10 or not stated or _ROW.match(first) or rows in stated:      # 줄이 적은 표는 목록이 아니라 확인표인 일이 많다
+    if not stated or _ROW.match(first) or rows in stated or rows < 2:
+        return None
+    if rows < 10 and (not _LISTING.search(first) or max(stated) == max(tables) or 0 in stated):      # "해당 0건"이면 아래 표는 목록이 아니다
+        # 줄이 적은 표는 목록이 아니라 판정표·비교표인 일이 많다: 첫 문장이 "N건을 정리/실었다"고 말할 때만, 그리고 어느 표와도 건수가 맞지 않을
+        # 때만 어긋났다고 본다(실측: "6건을 정리합니다" 아래 표 두 개에 8줄). 첫 문장의 가장 큰 건수가 가장 큰 표의 줄 수와 같으면(예: "3건을 정리하고
+        # 일정 2건을 붙입니다") 맞는 것으로 본다. 어느 표든 맞으면 넘기면 "4건(강원대 1건·…)" 아래 3·3·1줄이 1건과 맞아 빠져나갔다(실측).
+        # 줄이 많은 표는 예전대로 모든 표의 합과 맞아야 한다(30건 아래 36줄).
         return None
     return rows, tables
 

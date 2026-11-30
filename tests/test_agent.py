@@ -885,4 +885,39 @@ class HonestyTests(unittest.TestCase):
         llm = ScriptedLlm(replies)
         outcome = asyncio.run(agent.run(llm, hub, [{'role': 'user', 'content': '강원대 RISE 공고'}], Limits(), None))
         self.assertEqual((outcome.answer, len(hub.calls)), ('답', agent.MAX_WEB_SEARCHES))
-        self.assertTrue(any('웹 검색을 6번 했습니다' in str(message.get('content')) for message in llm.requests[-1][0]))
+        self.assertTrue(any(f'웹 검색을 {agent.MAX_WEB_SEARCHES}번 했습니다' in str(message.get('content')) for message in llm.requests[-1][0]))
+
+    def test_web_searches_that_only_reword_the_same_thing_are_limited(self):
+        from chat import tools as toolmod
+        hub = FakeHub({'search_web': toolmod.ToolResult('{"count": 0, "results": []}')})
+        same = [f'"강원대학교 RISE사업 1단계 산학공동 기술개발연구과제" "2025. 8. {day}"' for day in (1, 13, 20, 22, 26)]
+        others = ['한림대학교 RISE 산학협력단 공고', '가톨릭관동대 RISE 산학공동 과제', '연세대 미래캠퍼스 RISE 공모']
+        order = same[:4] + others[:1] + same[4:] + others[1:]                     # 막힌 검색 사이에 다른 기관 검색이 끼어 있다
+        replies = [{'tool_calls': [call('search_web', {'query': query}, f'c{number}')]} for number, query in enumerate(order)] + [{'content': '답'}]
+        outcome = asyncio.run(agent.run(ScriptedLlm(replies), hub, [{'role': 'user', 'content': 'RISE 공고'}], Limits(), None))
+        self.assertEqual([arguments['query'] for _, arguments in hub.calls], same[:agent.SIMILAR_WEB_SEARCHES] + others)
+
+    def test_small_tables_are_checked_only_when_the_first_sentence_lists(self):
+        two = '| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\n**둘째**\n\n| a | b |\n|---|---|\n| 7 | 8 |\n| 9 | 0 |'
+        self.assertEqual(agent._count_gap('웹에서 원문을 확인한 6건을 정리합니다.\n\n' + two), (5, [3, 2]))
+        self.assertIsNone(agent._count_gap('5건을 정리합니다.\n\n' + two))              # 합과 맞다
+        self.assertIsNone(agent._count_gap('3건을 정리했고, 일정 2건을 붙입니다.\n\n' + two))   # 표 하나와 맞다
+        self.assertIsNone(agent._count_gap('신청 가능합니다. 기준 9건 가운데 확인된 것은 아래와 같습니다.\n\n' + two))      # 목록이라는 말이 없다
+        many = '| a |\n|---|\n' + '| x |\n' * 36
+        self.assertEqual(agent._count_gap('30건을 싣습니다.\n\n' + many)[0], 36)
+
+
+    def test_web_confirmed_rows_need_an_opened_page(self):
+        class Book:
+            items = [{'n': 1, 'tool': 'open_link', 'url': 'https://www.kangwon.ac.kr/a', 'site': 'kangwon.ac.kr'},
+                     {'n': 2, 'tool': 'get_history_notice', 'url': 'https://www.bizinfo.go.kr/b', 'site': 'bizinfo.go.kr'}]
+        text = ('| 공고 | 출처 |\n|---|---|\n| 강원대 공고 | 웹에서 확인 (www.kangwon.ac.kr) |\n| 관동대 공고 | 웹에서 확인 (uicf.cku.ac.kr) |\n'
+                '| 번호 붙은 줄[1] | 웹에서 확인 |\n| 근거 없는 줄 | 웹에서 확인 |')
+        rows = agent._relabel(text, Book()).split('\n')[2:]
+        self.assertEqual([row.rsplit('|', 2)[1].strip() for row in rows],
+                         ['웹에서 확인 (www.kangwon.ac.kr)', '원문 미확인(검색 결과 소개글만 확인) (uicf.cku.ac.kr)', '웹에서 확인', '원문 미확인(검색 결과 소개글만 확인)'])
+
+    def test_count_sentence_with_a_breakdown_still_has_to_match_the_rows(self):
+        tables = '\n\n'.join('| a |\n|---|\n' + '| x |\n' * count for count in (3, 3, 1))
+        first = '웹에서 원문을 찾아 확인했습니다. 확인한 공고는 4건이며, 강원대 1건·한림대 2건·가톨릭관동대 1건입니다.'
+        self.assertEqual(agent._count_gap(first + '\n\n' + tables), (7, [3, 3, 1]))
