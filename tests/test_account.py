@@ -458,6 +458,18 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.act(lee, action='passkey_remove', id='cred-k').status_code, 404)
         self.assertEqual(len(self.database().passkeys('kim')), 1)
 
+    def test_passkeys_can_be_renamed_by_their_owner_only(self):
+        self.database().add_passkey('cred-k', 'kim', b'public', 0, 'Mac', time.time())
+        kim, lee = self.client('kim'), self.client('lee')
+        renamed = self.act(kim, action='passkey_rename', id='cred-k', name='  회사   맥북  ').json()
+        self.assertEqual(([key['name'] for key in renamed['passkeys']], renamed['name']), (['회사 맥북'], 'kim'))      # 계정 정보를 그대로 돌려준다
+        for name in ('', '   ', 'x' * 41, None):
+            self.assertEqual(self.act(kim, action='passkey_rename', id='cred-k', name=name).status_code, 400)
+        self.assertEqual(self.act(kim, action='passkey_rename', id='cred-k', name='가' * 40).status_code, 200)
+        self.assertEqual((self.act(kim, action='passkey_rename', id='nope', name='a').status_code,
+                          self.act(lee, action='passkey_rename', id='cred-k', name='남의 것').status_code), (404, 404))
+        self.assertEqual(self.database().passkeys('kim')[0]['name'], '가' * 40)
+
     # ── 패스키 API ──
     def test_passkey_requests_are_checked_and_failed_logins_count_toward_the_ip_lock(self):
         guest = self.client()

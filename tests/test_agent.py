@@ -563,6 +563,148 @@ class FeedbackTests(unittest.TestCase):
         self.assertGreaterEqual(Sources().limit, 900)
 
 
+class QualityTests(unittest.TestCase):
+    """2026-11-30 답 품질: 수집 대상 밖의 것을 "0건"이라 하는 첫 문장, 큰 표에서 빠지는 세부 조건, 깨진 연락처."""
+
+    def test_web_search_hits_get_no_cite_until_the_page_is_opened(self):
+        from chat.sources import Sources
+        sources = Sources()
+        url = 'https://www.example.ac.kr/notice/1'
+        hits = {'query': '강원대 RISE', 'count': 2, 'results': [{'title': '강원대 RISE 산학공동 공고', 'url': url, 'snippet': '마감 12월'},
+                                                              {'title': '다른 글', 'url': 'https://blog.example.com/2', 'snippet': '…'}]}
+        text, summary = sources.observe('search_web', {'query': '강원대 RISE'}, json.dumps(hits, ensure_ascii=False), False)
+        data = json.loads(text)
+        self.assertEqual([item.get('cite') for item in data['results']], [None, None])
+        self.assertIn('open_link', data['cite_note'])
+        self.assertEqual((summary['count'], [item['title'] for item in summary['items']]), (2, ['강원대 RISE 산학공동 공고', '다른 글']))
+        self.assertEqual(sources.items, [])
+        opened = json.loads(sources.observe('open_link', {'url': url}, json.dumps({'title': '강원대 RISE 산학공동 공고', 'text': '마감 12월 5일'}, ensure_ascii=False), False)[0])
+        self.assertEqual(opened['cite'], 1)
+        self.assertEqual(sources.items[0]['url'], url)
+
+    def test_requirement_excerpts_asked_smaller_than_the_default_are_widened(self):
+        ids = [f'PBLN_{n:015d}' for n in range(30)]
+        self.assertEqual(agent._requirement_arguments({'notice_ids': ids, 'each': 1200}, 100000), {'notice_ids': ids})      # 자리가 있으면 기본값
+        self.assertEqual(agent._requirement_arguments({'notice_ids': ids, 'each': 3000}, 100000)['each'], 3000)            # 키운 것은 그대로
+        self.assertEqual(agent._requirement_arguments({'notice_ids': ids}, 1000), {'notice_ids': ids})
+        self.assertEqual(agent._requirement_arguments({'notice_ids': ids, 'each': 800}, 60000)['each'], 1000)               # 들어갈 만큼까지만
+        self.assertEqual(agent._requirement_arguments({'notice_ids': ids, 'each': 800}, 20000)['each'], 800)                # 자리가 없으면 그대로
+        self.assertEqual(agent._requirement_arguments({'notice_ids': 'PBLN_1, PBLN_2', 'each': '500'}, 100000), {'notice_ids': 'PBLN_1, PBLN_2'})
+        # 실행 흐름에서: 서버에는 키운 인자가 가고, 화면에 알리는 호출도 같은 인자다
+        hub = FakeHub({'get_history_requirements': tools.ToolResult('{"count": 2, "results": []}')})
+        llm = ScriptedLlm([{'tool_calls': [call('get_history_requirements', {'notice_ids': ids[:2], 'each': 1200})]},
+                           {'tool_calls': [call('get_history_requirements', {'notice_ids': ids[:2]}, 'c2')]}, {'content': '답'}])
+        heard = []
+        outcome, _ = run(llm, hub, listener=heard.append)
+        self.assertEqual(hub.calls, [('get_history_requirements', {'notice_ids': ids[:2]})])                               # 같은 조회가 되어 두 번째는 실행하지 않는다
+        self.assertEqual([event['arguments'] for event in heard if event['type'] == 'tool_call'][0], {'notice_ids': ids[:2]})
+        self.assertEqual(outcome.answer, '답')
+
+    def test_a_link_that_keeps_failing_is_not_opened_again_with_other_arguments(self):
+        down, up = 'https://g-rise.example.ac.kr/', 'https://www.example.ac.kr/notice/1'
+        hub = FakeHub({'open_link': lambda arguments: tools.ToolResult('읽기 시간 초과', is_error=True) if arguments['url'] == down
+                       else tools.ToolResult(json.dumps({'title': '공고', 'text': '본문'}, ensure_ascii=False))})
+        steps = [[{'url': down}], [{'url': down, 'use_browser': True}], [{'url': down, 'limit': 8000}, {'url': up, 'limit': 8000}],
+                 [{'url': up, 'limit': 12000}, {'url': up, 'offset': 12000}]]
+        llm = ScriptedLlm([{'tool_calls': [call('open_link', arguments, f'c{step}-{n}') for n, arguments in enumerate(group)]} for step, group in enumerate(steps)]
+                          + [{'content': '답'}])
+        outcome, _ = run(llm, hub)
+        self.assertEqual([arguments for _, arguments in hub.calls],
+                         [{'url': down}, {'url': down, 'use_browser': True}, {'url': up, 'limit': 8000}, {'url': up, 'offset': 12000}])
+        sent = [message['content'] for message in outcome.messages if message['role'] == 'tool']
+        self.assertIn('2번 열지 못했습니다', sent[2])                                  # 세 번째 시도는 실행하지 않고 그렇게 알린다
+        self.assertIn('이미 끝났습니다', sent[4])                                      # limit 만 바꿔 다시 연 것은 같은 조회
+        self.assertIn('offset', sent[4])
+        self.assertEqual(outcome.answer, '답')
+        # 응답이 없던 사이트는 다른 쪽 주소도 열지 않는다. 페이지가 없는 것(404)은 그 주소만 센다
+        dead = {}
+        for url, error in ((down, '응답 시간이 초과되었습니다.'), (down + 'a', '응답 시간이 초과되었습니다.'), (up, 'HTTP 404'), (up, 'HTTP 404')):
+            for key in agent._dead_keys('open_link', {'url': url}, error):
+                dead[key] = (error, dead.get(key, ('', 0))[1] + 1)
+        self.assertEqual(agent._gone(dead, 'open_link', {'url': down + 'bbs/board.php?bo_table=notice'})[0], 'g-rise.example.ac.kr 사이트')
+        self.assertEqual(agent._gone(dead, 'open_link', {'url': up})[0], '이 주소')
+        self.assertIsNone(agent._gone(dead, 'open_link', {'url': 'https://www.example.ac.kr/notice/2'}))
+        self.assertIsNone(agent._gone(dead, 'search_web', {'query': 'x'}))
+
+    def test_large_eligibility_tables_are_rechecked_against_the_excerpts(self):
+        rows = [f'| 공고 {n}[{n}] | 중소기업 | 1,000만 원 |' for n in range(1, 11)]
+        answer = '공고 10건을 확인했고 10건을 싣습니다.\n\n| 공고 | 자격 | 지원 |\n|---|---|---|\n' + '\n'.join(rows)
+        fixes = ('| 공고 3[3] | 중소기업(본사 관할: 원주·횡성·속초·홍천·평창·고성·양양·영월) | 1,000만 원 |\n'
+                 '| 공고 5[5] | 중소기업 |\n'                                  # 칸 수가 다르다: 받지 않는다
+                 '| 공고 6[6] | 중 | 1,000만 원 |\n'                          # 내용이 줄었다: 받지 않는다
+                 '| 없는 공고[99] | 무엇 | 무엇 |')
+        hub = FakeHub({'get_history_requirements': tools.ToolResult('{"count": 10, "results": []}')})
+        llm = ScriptedLlm([{'tool_calls': [call('get_history_requirements', {'notice_ids': ['PBLN_1']})]}, {'content': answer}, {'content': fixes}])
+        outcome, _ = run(llm, hub)
+        lines = outcome.answer.split('\n')
+        self.assertIn('| 공고 3[3] | 중소기업(본사 관할: 원주·횡성·속초·홍천·평창·고성·양양·영월) | 1,000만 원 |', lines)
+        self.assertEqual([line for line in lines if line.startswith('| 공고 ') and '[' in line and '원주' not in line], [row for row in rows if '공고 3[' not in row])
+        self.assertNotIn('없는 공고', outcome.answer)
+        self.assertIn('[표 점검]', llm.requests[2][0][-1]['content'])
+        self.assertEqual((llm.thinking[2], llm.streamed[2]), (False, False))
+        # 고칠 줄이 없다고 하면 그대로, 발췌를 받지 않은 답이나 줄이 적은 표는 점검하지 않는다
+        llm = ScriptedLlm([{'tool_calls': [call('get_history_requirements', {'notice_ids': ['PBLN_1']})]}, {'content': answer}, {'content': '없음'}])
+        self.assertEqual(run(llm, hub)[0].answer, answer)
+        self.assertEqual(run(ScriptedLlm([{'content': answer}]), FakeHub({}))[0].answer, answer)
+        short = '공고 3건입니다.\n\n| 공고 | 자격 | 지원 |\n|---|---|---|\n' + '\n'.join(rows[:3])
+        llm = ScriptedLlm([{'tool_calls': [call('get_history_requirements', {'notice_ids': ['PBLN_1']})]}, {'content': short}])
+        self.assertEqual(run(llm, hub)[0].answer, short)
+
+    def test_short_notice_numbers_are_turned_into_the_stored_form(self):
+        self.assertEqual(agent._notice_ids({'notice_ids': ['111253', 'PBLN_112660', 'PBLN_000000000114508', 'pbln_113080']}),
+                         {'notice_ids': ['PBLN_000000000111253', 'PBLN_000000000112660', 'PBLN_000000000114508', 'PBLN_000000000113080']})
+        self.assertEqual(agent._notice_ids({'notice_ids': '111253, 112660'})['notice_ids'], ['PBLN_000000000111253', 'PBLN_000000000112660'])
+        self.assertEqual(agent._notice_ids({'notice_id': '111084', 'document_id': 'FILE_1'}), {'notice_id': 'PBLN_000000000111084', 'document_id': 'FILE_1'})
+        self.assertEqual(agent._notice_ids({'notice_id': '공고', 'query': '111253'}), {'notice_id': '공고', 'query': '111253'})     # 다른 인자는 그대로
+        hub = FakeHub({'get_history_notice': lambda arguments: tools.ToolResult(json.dumps({'notice_id': arguments['notice_id']}))})
+        run(ScriptedLlm([{'tool_calls': [call('get_history_notice', {'notice_id': '111253'})]}, {'content': '답'}]), hub)
+        self.assertEqual(hub.calls, [('get_history_notice', {'notice_id': 'PBLN_000000000111253'})])
+
+    CHECK = ('| 항목 | 판정 |\n|---|---|\n| 강원대 RISE 산학공동 기술개발 | 수집 대상 아님 |\n| 한림대 RISE 공고 | 웹에서 확인[2] |\n'
+             '| 강원 RISE 기업 지원 | 검색 결과 없음(기업마당 공고 이력, 강원) |')
+
+    def test_a_none_found_first_sentence_over_rows_with_other_reasons_is_rewritten(self):
+        answer = '물으신 RISE 공고는 0건입니다.\n\n' + self.CHECK
+        self.assertEqual(agent._reason_gap(answer), {'수집 대상 아님': 1, '웹에서 확인': 1, '검색 결과 없음': 1})
+        fixed = '물으신 3건 가운데 1건은 웹에서 확인했고, 1건은 수집 대상이 아니며 웹에서도 원문을 찾지 못했고, 1건은 기업마당 공고 이력에 없었습니다.'
+        llm = ScriptedLlm([{'content': answer}, {'content': fixed}])
+        outcome, _ = run(llm, FakeHub({}))
+        self.assertEqual(outcome.answer, fixed + '\n\n' + self.CHECK)                       # 표는 그대로, 첫 문장만
+        self.assertIn('수집 대상 아님 1건', llm.requests[1][0][-1]['content'])
+        self.assertEqual(llm.thinking[1], False)
+        # 고친 문장이 여전히 "0건"이면 받지 않는다
+        self.assertEqual(run(ScriptedLlm([{'content': answer}, {'content': '0건입니다.'}]), FakeHub({}))[0].answer, answer)
+        # 표 없이 글로만 수집 대상이 아니라고 하는 답도 같다(실측: "찾지 못했습니다 … 대학 자체 게시판이라 수집 대상이 아닙니다")
+        prose = '강원대 RISE 공고는 찾지 못했습니다.\n대학 자체 게시판의 공고라 수집 대상이 아닙니다.'
+        self.assertEqual(agent._reason_gap(prose), {'수집 대상 아님': 1})
+
+    def test_first_sentences_that_already_agree_with_the_rows_are_left_alone(self):
+        for first in ('수집된 공고에는 없는 대학 자체 공고라 웹에서 찾았습니다.', '대학 자체 게시판의 공고는 수집 대상이 아니어서 확인할 수 없습니다.',
+                      '물으신 3건 가운데 1건은 웹에서 확인했습니다.', '강원 2025년 마감 드론 공고는 0건입니다(검색 결과 없음).'):
+            with self.subTest(first=first):
+                body = self.CHECK if '0건' not in first else '| 항목 | 판정 |\n|---|---|\n| 드론 | 검색 결과 없음 |'
+                self.assertIsNone(agent._reason_gap(first + '\n\n' + body))
+                self.assertEqual(run(ScriptedLlm([{'content': first + '\n\n' + body}]), FakeHub({}))[0].answer, first + '\n\n' + body)
+        self.assertIsNone(agent._reason_gap('공고 120건을 확인했고 맞는 30건입니다.\n\n' + self.CHECK))     # 0건이라 하지 않은 첫 문장
+
+    def test_broken_mail_addresses_are_repaired_from_the_source_or_flagged(self):
+        source = [{'role': 'tool', 'tool_call_id': 'c1', 'content': '{"contact": "강원테크노파크 070-4120-0309, rladufma@gwtp.or.kr"}'}]
+        self.assertEqual(agent._fix_addresses('접수: rladufma@gwtp@gwtp.or.kr 로 이메일[3]', source), '접수: rladufma@gwtp.or.kr 로 이메일[3]')
+        flagged = agent._fix_addresses('문의 kim@a@b.kr', source)                                       # 자료에 바른 주소가 없다
+        self.assertEqual(flagged, '문의 kim@a@b.kr (주소 형식이 잘못됨, 원문 확인 필요)')
+        self.assertEqual(agent._fix_addresses(flagged, source), flagged)                                # 두 번 덧붙이지 않는다
+        broken_source = [{'role': 'tool', 'tool_call_id': 'c1', 'content': '문의: rladufma@gwtp@gwtp.or.kr, rladufma@gwtp.or.kr'}]
+        self.assertIn('원문 확인 필요', agent._fix_addresses('rladufma@gwtp@gwtp.or.kr', broken_source))   # 원문이 깨진 그대로면 바꾸지 않고 알린다
+        self.assertEqual(agent._fix_addresses('문의 rladufma@gwtp.or.kr', source), '문의 rladufma@gwtp.or.kr')
+        # 실행 흐름에서: 도구 결과를 본 뒤의 답이 고쳐져 나간다
+        hub = FakeHub({'get_history_notice': tools.ToolResult(source[0]['content'])})
+        llm = ScriptedLlm([{'tool_calls': [call('get_history_notice', {'notice_id': 'PBLN_000000000127316'})]}, {'content': '이메일 접수(rladufma@gwtp@gwtp.or.kr)입니다.'}])
+        heard = []
+        outcome, _ = run(llm, hub, listener=heard.append)
+        self.assertEqual(outcome.answer, '이메일 접수(rladufma@gwtp.or.kr)입니다.')
+        self.assertEqual([event['text'] for event in heard if event['type'] == 'answer'], [outcome.answer])
+
+
 class LlmClientTests(unittest.TestCase):
     def client(self, handler, **extra):
         return Client(Llm(base_url='http://llm.test/v1', model='hai', **extra), transport=httpx.MockTransport(handler))
@@ -688,3 +830,59 @@ class SettingsAndToolsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HonestyTests(unittest.TestCase):
+    """지시 불이행(마감 공고를 물었는데 접수 중만 찾음)과 근거 속이기(웹에서 본 것을 "확인됨")를 코드로 막는다."""
+
+    def test_questions_that_include_closed_notices(self):
+        for question in ('2025년에 마감된 강원 AI 공고 알려줘', '작년 드론 지원사업 공고 정리해줘', '마감 포함해서 양자 공고 찾아줘',
+                         '지난해 강원 RISE 사업 공고', '2024년 스마트공장 사업'):
+            self.assertTrue(agent._wants_closed(question, 2026), question)
+        for question in ('지금 신청할 수 있는 AI 공고', '이 공고 마감일 알려줘', '마감까지 며칠 남았어?', '2026년 AI 바우처 공고', '2025년 양자 과제 건수',
+                         '신청 기간 알려줘'):
+            self.assertFalse(agent._wants_closed(question, 2026), question)
+
+    def run_agent(self, question, replies, tools):
+        from chat import tools as toolmod
+        hub = FakeHub({name: toolmod.ToolResult('{"total": 0, "items": []}') for name in tools})
+        llm, events = ScriptedLlm(replies), []
+        outcome = asyncio.run(agent.run(llm, hub, [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': question}], Limits(), events.append))
+        return outcome, llm
+
+    def test_closed_notices_question_answered_from_open_notices_only_is_sent_back_once(self):
+        tools = ['search_notices', 'search_history']
+        outcome, llm = self.run_agent('2025년에 마감된 강원 AI 공고 알려줘', [
+            {'tool_calls': [call('search_notices', {'query': 'AI'})]}, {'content': '검색 결과 없음'},
+            {'tool_calls': [call('search_history', {'query_text': 'AI'})]}, {'content': '이력에서 3건을 찾았습니다.'}], tools)
+        self.assertEqual((outcome.answer, len(llm.requests)), ('이력에서 3건을 찾았습니다.', 4))
+        self.assertIn('search_history', llm.requests[2][0][-1]['content'])
+        # 이력을 이미 찾았거나, 접수 중 공고만 묻는 질문이면 돌려보내지 않는다
+        outcome, llm = self.run_agent('2025년에 마감된 강원 AI 공고 알려줘', [{'tool_calls': [call('search_history', {'query_text': 'AI'})]}, {'content': '없습니다.'}], tools)
+        self.assertEqual(len(llm.requests), 2)
+        outcome, llm = self.run_agent('지금 신청할 수 있는 AI 공고', [{'tool_calls': [call('search_notices', {'query': 'AI'})]}, {'content': '없습니다.'}], tools)
+        self.assertEqual(len(llm.requests), 2)
+        # 한 번만 돌려보낸다
+        outcome, llm = self.run_agent('작년 드론 공고', [{'content': '없습니다.'}, {'content': '그래도 없습니다.'}], tools)
+        self.assertEqual((outcome.answer, len(llm.requests)), ('그래도 없습니다.', 2))
+
+    def test_rows_backed_only_by_web_pages_cannot_say_confirmed(self):
+        class Book:
+            items = [{'n': 1, 'tool': 'get_history_notice', 'url': 'https://www.bizinfo.go.kr/a'}, {'n': 2, 'tool': 'open_link', 'url': 'https://uicf.kangwon.ac.kr/x.pdf'},
+                     {'n': 3, 'tool': 'open_link', 'url': 'https://www.bizinfo.go.kr/b'}]
+        text = ('| 공고 | 상태 |\n|---|---|\n| 기업마당 공고[1] | 확인됨 |\n| 강원대 RISE[2] | 확인됨 |\n| 섞인 줄[1][2] | 확인됨 |\n'
+                '| 링크만 있는 줄 [원문](https://rise.hallym.ac.kr/x) | 확인됨 |\n| 기업마당 링크 [원문](https://www.bizinfo.go.kr/c) | 확인됨 |\n| 근거 없음 | 확인됨 |')
+        fixed = agent._relabel(text, Book())
+        rows = fixed.split('\n')[2:]
+        self.assertEqual([row.rsplit('|', 2)[1].strip() for row in rows], ['확인됨', '웹에서 확인', '확인됨', '웹에서 확인', '확인됨', '확인됨'])
+        self.assertEqual(agent._relabel('웹에서 확인[2]', Book()), '웹에서 확인[2]')
+
+
+    def test_web_searches_have_a_budget_per_question(self):
+        from chat import tools as toolmod
+        hub = FakeHub({'search_web': toolmod.ToolResult('{"count": 0, "results": []}')})
+        replies = [{'tool_calls': [call('search_web', {'query': f'q{number}'}, f'c{number}')]} for number in range(agent.MAX_WEB_SEARCHES + 2)] + [{'content': '답'}]
+        llm = ScriptedLlm(replies)
+        outcome = asyncio.run(agent.run(llm, hub, [{'role': 'user', 'content': '강원대 RISE 공고'}], Limits(), None))
+        self.assertEqual((outcome.answer, len(hub.calls)), ('답', agent.MAX_WEB_SEARCHES))
+        self.assertTrue(any('웹 검색을 6번 했습니다' in str(message.get('content')) for message in llm.requests[-1][0]))

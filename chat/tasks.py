@@ -28,7 +28,8 @@ _DAY_WORDS = {**{name: key for key, name in DAY_NAMES.items()}, **{f'{name}요�
 NOTIFY = ('always', 'new')
 QUIET = '새 소식 없음'
 MAX_SEEN = 3000                  # 일 하나가 기억하는 "이미 보여 준 자료" 수
-STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
+STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
+# added: 데일리 보고의 topics 가운데 에이전트가 스스로 더한 것(화면에 표시한다). 모델은 save_task 로 이 값을 바꾸지 못한다
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
@@ -173,7 +174,16 @@ def clean(entry: dict[str, Any], known: dict[str, Any] | None = None, default_ti
     if not task['what']:
         raise TaskError('what 에 그때마다 무엇을 찾아 정리할지 적어야 합니다')
     task['title'] = task['title'] or task['what'][:30]
-    return {**{key: base[key] for key in STATE if key in base}, 'created': base.get('created') or time.time(), **task}
+    kept = {key: base[key] for key in STATE if key in base}
+    if 'added' in kept:                                 # 스스로 더한 주제 가운데 목록에서 빠진 것은 지운다
+        kept['added'] = added_topics({**kept, **task})
+    return {**kept, 'created': base.get('created') or time.time(), **task}
+
+
+def added_topics(task: dict[str, Any]) -> list[str]:
+    """데일리 보고의 topics 가운데 에이전트가 스스로 더한 것(지금 topics 에 남아 있는 것만, topics 에 적힌 모양으로)."""
+    wanted = {same_topic(topic) for topic in task.get('added') or [] if isinstance(topic, str)}
+    return [topic for topic in task.get('topics') or [] if same_topic(topic) in wanted]
 
 
 def daily_what(topics: list[str], where: str = '', applicant: str = '') -> str:
@@ -270,10 +280,39 @@ def gist(answer: str, limit: int = 40) -> str:
     return ''
 
 
+_SECTION = re.compile(r'^\s*(?:#{1,6}\s*|\*\*)\s*(?:\d+[.)]\s*)?(.+?)\s*(?:\*\*)?\s*$')
+
+
+def tally(answer: str) -> dict[str, int]:
+    """데일리 보고의 부분별 공고 수(표의 줄 수). {'마감': n, '새 공고': n, '접수 중': n} 가운데 찾은 것만."""
+    counts: dict[str, int] = {}
+    current = ''
+    for line in (answer or '').split('\n'):
+        stripped = line.strip()
+        heading = _SECTION.match(stripped) if (stripped.startswith('#') or (stripped.startswith('**') and stripped.rstrip().endswith('**'))) else None
+        if heading:
+            title = heading.group(1)
+            current = '마감' if '마감' in title else '새 공고' if '새' in title else '접수 중' if '신청할 수 있는' in title or '접수' in title else ''
+            if current:
+                counts.setdefault(current, 0)
+            continue
+        if current and stripped.startswith('|') and not re.fullmatch(r'\|?[\s:|-]+\|?', stripped):
+            counts[current] += 1
+    return {key: max(0, value - 1) for key, value in counts.items()}      # 표마다 첫 줄은 머리글
+
+
 def subject(task: dict[str, Any], day: str, answer: str) -> str:
-    """결과 메일의 제목. 데일리 보고는 요점을 붙인다(예: "데일리 보고 · 12월 1일 — 이번 주 마감 2건")."""
+    """결과 메일의 제목. 데일리 보고는 요점을 붙인다(예: "데일리 보고 · 12월 1일 — 이번 주 마감 2건 · 새 공고 3건").
+    요점은 모델이 쓴 첫 줄에 기대지 않고 표의 줄 수로 만든다(첫 줄에 다른 말이 오는 일이 실측됐다). 표가 없으면 첫 줄."""
     label = f'{task["title"]} · {int(day[5:7])}월 {int(day[8:10])}일'
-    point = gist(answer) if task.get('kind') == DAILY else ''
+    if task.get('kind') != DAILY:
+        return label
+    counts = tally(answer)
+    if counts:
+        parts = [f'{name} {counts[key]}건' for key, name in (('마감', '이번 주 마감'), ('새 공고', '새 공고')) if counts.get(key)]
+        point = ' · '.join(parts) or ('새로 마감되거나 올라온 공고 없음' if '마감' in counts or '새 공고' in counts else '')
+    else:
+        point = gist(answer)
     return f'{label} — {point}' if point else label
 
 
@@ -315,15 +354,23 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 준비 중인 것:
 {preparing}
 
-담을 것(차례대로, 모두 위 분야·주제와 검색 조건에 맞는 것만):
-1. 새 공고: {fresh}.
-2. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
-3. 지금 신청할 수 있는 공고: 접수 중인 것 가운데 1·2에 싣지 않은 것을 마감이 가까운 순으로 10건까지.
+담을 것(차례대로):
+1. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
+2. 새 공고: {fresh}.
+3. 지금 신청할 수 있는 공고: 접수 중인 것 가운데 1·2에 싣지 않은 것을 마감이 가까운 순으로.
 4. 챙길 일: 위 "맡아 둔 다른 일"과 "준비 중인 것" 가운데 오늘 짚을 것(마감이 다가오는 것, 아직 준비하지 못한 것). 둘 다 없으면 이 부분은 뺍니다.
 
+고르는 법(가장 중요합니다. 많이 싣는 것보다 맞는 것만 싣는 것이 낫습니다):
+- 분야·주제가 공고의 지원 대상·내용과 직접 맞는 것만 싣습니다. 제목에 낱말이 스치기만 한 것(전시회 참가, 정부 포상, 학위과정 모집,
+  분야와 무관한 인증·장비 사업 등)은 싣지 않습니다.
+- 검색 조건에 신청 주체가 있으면 공고문의 신청 대상으로 판단해 신청할 수 없는 것(불가)은 싣지 않고, 확인이 필요한 것은 이유를 적어 싣습니다.
+- 한 공고는 한 부분에만 싣습니다(이번 주 마감 > 새 공고 > 지금 신청할 수 있는 공고 순으로 먼저 해당하는 곳). 같은 공고의 재공고·수정 공고는 최신 것 하나만.
+- 부분마다 7건까지 싣고, 넘으면 맞는 정도가 높은 것부터 고른 뒤 표 아래에 "그 밖에 N건"이라고만 적습니다.
+
 쓰는 법:
-- 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 이 줄은 메일 제목에도 쓰이므로 머리말, 제목 기호, 출처 번호를 붙이지 않습니다.
-- 그 아래에 부분마다 굵은 제목을 달고 표로 정리합니다(공고는 이름·지역·소관·신청 마감). 부분마다 10건까지 싣습니다.
+- 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 건수 확인 문장("확인한 N건 가운데 …")은 이 보고에서는 쓰지 않습니다.
+- 그 아래에 부분마다 굵은 제목("**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**챙길 일**")을 달고 표로 정리합니다.
+  공고 표의 칸: 공고명 · 지역 · 신청 마감 · 신청 주체(공고문) · 내 조건(가능 / 확인 필요 — 이유). 신청 주체를 고르지 않았으면 마지막 두 칸 대신 소관.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
 - 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
@@ -402,14 +449,21 @@ def from_interests(interests: list[dict[str, Any]], at: str, mail: bool, paused:
                   'time': at, 'notify': 'always', 'mail': mail, 'paused': paused}, default_time=at)
 
 
+def started_at(task: dict[str, Any]) -> float | None:
+    """지금 하고 있는 실행이 시작된 때(epoch 초). 정해진 실행(last)과 지금 하기(last_now) 가운데 하는 중인 기록의 것."""
+    moments = [float(record.get('at') or 0) for record in (task.get('last') or {}, task.get('last_now') or {}) if record.get('status') == 'running']
+    return max(moments) if moments and max(moments) else None
+
+
 def shown(task: dict[str, Any], running: bool = False) -> dict[str, Any]:
-    """화면에 보내는 일 하나(기억해 둔 주소 목록 같은 것은 빼고)."""
+    """화면에 보내는 일 하나(기억해 둔 주소 목록 같은 것은 빼고). started: 하는 중이면 시작한 때(epoch 초), 아니면 None.
+    added: 데일리 보고의 topics 가운데 에이전트가 스스로 더한 것."""
     last = task.get('last') or {}
     now = task.get('last_now') or {}
     return {**{key: task.get(key) for key in ('id', 'title', 'what', 'days', 'time', 'notify', 'mail', 'paused')}, 'when': when_text(task),
             'now': {key: now.get(key) for key in ('day', 'status', 'at', 'note')} if now else None,      # 지금 하라고 한 것의 기록(정해진 실행과 따로)
-            'kind': task.get('kind') or '', 'date': task.get('date') or '', 'topics': list(task.get('topics') or []),
-            'running': running, 'last': {key: last.get(key) for key in ('day', 'status', 'at', 'note')} if last else None,
+            'kind': task.get('kind') or '', 'date': task.get('date') or '', 'topics': list(task.get('topics') or []), 'added': added_topics(task),
+            'running': running, 'started': started_at(task) if running else None, 'last': {key: last.get(key) for key in ('day', 'status', 'at', 'note')} if last else None,
             'feedback': {entry['day']: entry['value'] for entry in task.get('feedback') or []}}
 
 

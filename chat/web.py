@@ -380,6 +380,26 @@ def _brief_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     return brief
 
 
+class StepLog:
+    """답에 딸려 두는 도구 사용 내역(steps). 하나마다 이름·줄인 인자·결과 요약·걸린 초(seconds)를 둔다(대화를 다시 열어도 보인다)."""
+
+    def __init__(self, limit: int = 60):
+        self.steps: list[dict[str, Any]] = []
+        self.limit = limit
+        self._open: tuple[int, float] | None = None     # 결과를 기다리는 단계 (번호, 시작한 때)
+
+    def on(self, event: dict[str, Any]) -> None:
+        if event['type'] == 'tool_call':
+            self._open = None
+            if len(self.steps) < self.limit:
+                self.steps.append({'name': event['name'], 'args': _brief_arguments(event['arguments'])})
+                self._open = (len(self.steps) - 1, time.monotonic())
+        elif event['type'] == 'tool_result' and self._open is not None:      # 인자를 읽지 못한 호출은 tool_call 없이 결과만 온다
+            index, began = self._open
+            self.steps[index].update(is_error=event['is_error'], summary=event.get('summary') or {}, seconds=round(time.monotonic() - began, 1))
+            self._open = None
+
+
 def create_app(settings: Settings, users: Users, runner: Runner | None = None, hub: Hub | None = None,
                sessions: Sessions | None = None, throttle: Throttle | None = None, ip_throttle: Throttle | None = None) -> Starlette:
     web = settings.web
@@ -535,15 +555,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         created: list[dict[str, Any]] = []
         try:
             item = conversations.assistant(user)
-            steps: list[dict[str, Any]] = []
+            log_steps = StepLog()
+            steps = log_steps.steps
 
             async def listen(event: dict[str, Any]) -> None:
                 if event['type'] == 'file':
                     created.append(event['file'])
-                elif event['type'] == 'tool_call' and len(steps) < 60:
-                    steps.append({'name': event['name'], 'args': _brief_arguments(event['arguments'])})
-                elif event['type'] == 'tool_result' and steps:
-                    steps[-1].update(is_error=event['is_error'], summary=event.get('summary') or {})
+                log_steps.on(event)
             sources = Sources(item['sources'])
             local = LocalTools(store, user, previews, sources)
             daily = task.get('kind') == tasks.DAILY
@@ -678,7 +696,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         if not fresh or daily is None:
             return []
         added = [entry for entry in fresh if entry['topic'] in tasks.clean_topics([*(daily.get('topics') or []), *(item['topic'] for item in fresh)])]
-        database.save_task(user, {**daily, 'topics': tasks.clean_topics([*(daily.get('topics') or []), *(entry['topic'] for entry in added)])})
+        topics = tasks.clean_topics([*(daily.get('topics') or []), *(entry['topic'] for entry in added)])
+        database.save_task(user, {**daily, 'topics': topics,          # added: 스스로 더한 주제(화면에 표시, 주제를 빼면 함께 빠진다)
+                                  'added': tasks.added_topics({'topics': topics, 'added': [*(daily.get('added') or []), *(entry['topic'] for entry in added)]})})
         thread = conversations.assistant(user)
         for entry in added:
             looking = {'과제': '과제', '둘 다': '공고·과제'}.get(entry.get('kind', ''), '공고')
@@ -716,7 +736,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         """첨부 하나를 모델에 설명하는 글과 쪽 그림(지금 질문일 때만). 고칠 수 있는 문서는 좌표가 적힌 개요를 준다."""
         found = store.get(user, meta['id'])
         if found is None:
-            return f'[첨부했던 "{meta["name"]}" 은 더 이상 보관되어 있지 않습니다]', []
+            return f'[첨부했던 문서는 더 이상 보관되어 있지 않습니다: "{meta["name"]}"]', []
         kind, images, pages = found[0]['kind'], [], ''
         parsed = None
         try:
@@ -1135,6 +1155,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                     write_config(user, {'passkey_only': None})
                     users.passkey_only.discard(user)
                 return JSONResponse(account_info(user))
+            if action == 'passkey_rename' and database is not None:
+                label = ' '.join(str(body.get('name') or '').split())
+                if not 1 <= len(label) <= 40:
+                    return JSONResponse({'error': '이름은 1~40자여야 합니다.', 'field': 'name'}, status_code=400)
+                if not database.rename_passkey(user, str(body.get('id') or ''), label):
+                    return JSONResponse({'error': '그 패스키를 찾지 못했습니다.'}, status_code=404)
+                return JSONResponse(account_info(user))
             if action == 'passkey_only' and user in users.configured and database is not None:
                 on = body.get('on') is True
                 if on and not database.passkeys(user):
@@ -1463,20 +1490,43 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         created: list[dict[str, Any]] = []
         card: dict[str, Any] = {'ask': None, 'checklist': None}      # 이번 답이 띄운 질문 카드, 만들거나 고친 체크리스트의 id
 
-        steps: list[dict[str, Any]] = []                 # 도구 사용 내역(대화를 다시 열어도 볼 수 있게 답과 함께 둔다)
+        log_steps = StepLog()                             # 도구 사용 내역(대화를 다시 열어도 볼 수 있게 답과 함께 둔다)
+        steps = log_steps.steps
+        # 진행 단계(stage)를 화면에 알린다: thinking = 도구 결과를 받고 모델이 다음을 정하는 중, writing = 답을 쓰기 시작함,
+        # checking = 전체 확인(review_all) 중. agent.run 은 한 차례의 도구들을 부르는 동안 이벤트 사이에 쉬지 않으므로(결과 → 다음 호출이
+        # 같은 순간에 이어진다), 결과 뒤에 다음 호출 없이 실제로 기다리게 될 때(= 모델을 다시 부를 때)만 thinking 이 나간다.
+        flow = {'pending': False, 'writing': False}
+        loop = asyncio.get_running_loop()
+
+        def after_tools() -> None:
+            if flow['pending']:
+                flow['pending'] = False
+                queue.put_nowait({'type': 'stage', 'stage': 'thinking'})
 
         async def listen(event: dict[str, Any]) -> None:
-            if event['type'] == 'file':
+            kind = event['type']
+            log_steps.on(event)
+            if kind in ('tool_call', 'tool_result'):
+                event = {**event, 'at': round(time.time(), 3)}       # 화면이 단계마다 걸린 시간을 보인다
+            if kind in ('tool_call', 'delta', 'answer', 'reset'):
+                flow['pending'] = False
+            if kind == 'file':
                 created.append(event['file'])
-            elif event['type'] == 'tool_call' and len(steps) < 60:
-                steps.append({'name': event['name'], 'args': _brief_arguments(event['arguments'])})
-            elif event['type'] == 'tool_result' and steps:
-                steps[-1].update(is_error=event['is_error'], summary=event.get('summary') or {})
-            elif event['type'] == 'ask':
+            elif kind == 'ask':
                 card['ask'] = event['ask']
-            elif event['type'] == 'checklist':
+            elif kind == 'checklist':
                 card['checklist'] = event['checklist']['id']
+            elif kind in ('tool_call', 'reset'):
+                flow['writing'] = False
+            elif kind == 'tool_result':
+                flow['pending'] = True
+                loop.call_soon(after_tools)
+            elif kind == 'delta' and not flow['writing']:
+                flow['writing'] = True
+                await queue.put({'type': 'stage', 'stage': 'writing'})
             await queue.put(event)
+            if kind == 'tool_call' and event['name'] == sweep.NAME:
+                await queue.put({'type': 'stage', 'stage': 'checking'})
 
         async def work() -> None:
             kept = False
@@ -1498,6 +1548,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 local.system_note += checklists.note(session.user)
                 if desk:
                     local.system_note += tasks.note(database.tasks(session.user), briefing.max_tasks, mail_ok(session.user), briefing.time, notes=notes_of(session.user))
+                    if ask_id:                                   # 카드로 받은 답 가운데 사용자의 사정은 메모로 남긴다(다음 공고에서 다시 묻지 않게. 실측: 남기지 않았다)
+                        local.system_note += ('\n\n[이번 차례는 질문 카드에 대한 답입니다] 판단을 이어 가기 전에, 답 가운데 다른 공고에서도 쓰일 사용자의 사정'
+                                              '(본사·사업장 소재지, 업종, 업력, 신청 주체, 보유 인증·지식재산, 매출·인원 규모 등)을 save_note 로 짧게 적어 두세요. '
+                                              '이미 메모에 있는 것은 고쳐 쓰고(note_id), "아직 정해지지 않음"·"건너뜀" 같은 답과 그 공고에만 해당하는 답은 적지 않습니다.')
                 async with gate:
                     started = time.monotonic()
                     outcome = await run(history, listen, local)
@@ -1726,7 +1780,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         item = conversations.assistant(user) if desk_on else None
         return {'available': desk_on, 'conversation_id': item['id'] if item else '', 'updated': item['updated'] if item else 0,
                 'started': bool(mine or (item and item['messages'])), 'fields': list(conditions.FIELDS),      # started 가 거짓이면 화면이 첫 만남을 띄운다
-                'tasks': [tasks.shown(task, (user, task['id']) in running) for task in mine], 'max_tasks': briefing.max_tasks,
+                'tasks': [tasks.shown(task, (user, task['id']) in running) for task in mine], 'max_tasks': briefing.max_tasks, 'time': briefing.time,
                 'notes': [{key: entry.get(key, '') for key in ('id', 'text', 'by', 'at')} for entry in notes_of(user)] if desk_on else [], 'max_notes': tasks.MAX_NOTES,
                 'today': today_of(user) if desk_on else None, 'checklists': checklists.summaries(user),
                 'mail': mail_ok(user), 'to': _masked(emails[user]) if mail_ok(user) else '', 'running': any(owner == user for owner, _ in running),
@@ -1756,7 +1810,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         database.save_task(user, task)
         log.info('agent started user=%s topics=%d again=%s', user, len(topics), daily is not None)
         if (user, task['id']) not in running:
-            start_job(run_task(user, task['id'], datetime.now().strftime('%Y-%m-%d'), force=True))
+            # 첫 보고는 그날의 데일리 보고로 친다(지금 해 보기가 아니다): 그날 정한 시각이 이미 지났으면 같은 날 또 보내지 않고,
+            # 아직 오지 않았으면 그 시각의 보고도 그대로 한다
+            first = datetime.now().strftime('%H:%M') >= task['time']
+            start_job(run_task(user, task['id'], datetime.now().strftime('%Y-%m-%d'), force=not first))
             await asyncio.sleep(0)                               # 하기 시작한 것이 돌려주는 목록에 보이게
 
     def reset_account(user: str) -> None:
@@ -1810,7 +1867,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 kept = [entry for entry in (daily or {}).get('topics') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
                 if daily is None or not topic or len(kept) == len(daily.get('topics') or []):
                     return JSONResponse({'error': '그 주제를 찾지 못했습니다.'}, status_code=404)
-                database.save_task(user, {**daily, 'topics': kept})
+                database.save_task(user, {**daily, 'topics': kept, 'added': tasks.added_topics({**daily, 'topics': kept})})
                 muted = [entry for entry in profile_of(user).get('muted') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
                 keep_profile(user, muted=[*muted, topic][-30:])
                 return JSONResponse(desk_state(user))

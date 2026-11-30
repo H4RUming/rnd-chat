@@ -21,6 +21,19 @@ const TOOLS = {
   save_task: '맡긴 일 저장', delete_task: '맡긴 일 지우기', save_note: '메모 적기', delete_note: '메모 지우기', lookup_class_code: 'NTIS 분류코드 조회', ntis_status: 'NTIS 연결 확인', create_document: '워드 문서 만들기', create_spreadsheet: '엑셀 파일 만들기',
   edit_document: '문서 고치기', inspect_document: '문서 들여다보기', review_all: '전체 결과 확인', related_terms: 'NTIS 가까운 검색어',
   send_mail: '메일 보내기', run_task_now: '지금 해 보기', ask_user: '물어보기', save_checklist: '준비할 것 정리', search_web: '웹 검색',
+  get_history_requirements: '이력 공고 자격 확인',
+};
+// 답을 기다리는 동안의 진행 줄: 도구 → 지금 하는 일
+const STAGES = {
+  search: '공고 찾는 중', search_notices: '공고 찾는 중', fetch: '공고문 읽는 중', get_notice: '공고문 읽는 중', read_document: '첨부 읽는 중',
+  search_history: '지난 공고 찾는 중', count_history: '지난 공고 세는 중', get_history_notice: '지난 공고 읽는 중', get_history_requirements: '지난 공고 자격 보는 중',
+  read_history_document: '지난 공고 첨부 읽는 중', view_history_document: '지난 공고 첨부 보는 중', history_status: '자료 범위 보는 중',
+  search_web: '웹에서 찾는 중', open_link: '원문 여는 중', view_link: '원문 화면 보는 중',
+  search_projects: 'NTIS 과제 찾는 중', count_projects: 'NTIS 과제 세는 중', get_project: 'NTIS 과제 읽는 중', search_results: 'NTIS 성과 찾는 중',
+  count_results: 'NTIS 성과 세는 중', search_reports: 'NTIS 보고서 찾는 중', lookup_term: '용어 찾는 중', related_terms: '검색어 넓히는 중',
+  review_all: '전체 결과 확인하는 중', ask_user: '물어볼 것 정리하는 중', save_checklist: '준비할 것 정리하는 중', send_mail: '메일 보내는 중',
+  run_task_now: '맡긴 일 시작하는 중', save_task: '맡긴 일 저장하는 중', delete_task: '맡긴 일 지우는 중', save_note: '메모 적는 중', delete_note: '메모 지우는 중',
+  create_document: '문서 만드는 중', create_spreadsheet: '엑셀 만드는 중', edit_document: '문서 고치는 중', inspect_document: '문서 살펴보는 중',
 };
 const FIELDS = ['AI·SW', '디지털헬스', '제조·소부장', '드론', '에너지', '바이오', '콘텐츠', '농식품'];
 const SERVERS = {bizinfo: '진행 중 공고', history: '공고 이력', ntis: 'NTIS 과제·성과', linkreader: '링크·첨부 읽기'};
@@ -605,7 +618,7 @@ function paintNext(view) {
   view.next.replaceChildren(...chips);
 }
 
-const metaText = (seconds, steps) => `${Number(seconds).toFixed(1)}초` + (steps ? ` · 작업 ${steps}단계` : '');
+const metaText = (seconds, steps) => (Number(seconds) < 60 ? `${Number(seconds).toFixed(1)}초` : tookText(Number(seconds))) + (steps ? ` · 작업 ${steps}단계` : '');      // 1분이 넘으면 "6분 2초"
 
 function exportLink(view, format, name, label) {
   const href = `/api/conversations/${encodeURIComponent(state.conversation)}/export?index=${view.index}&format=${format}`;
@@ -635,7 +648,8 @@ function addActions(view) {
   if (state.conversation && view.node === $('thread').lastElementChild && !made && !(view.ask && !view.ask.answered)) {
     const again = iconButton('refresh', '다시 생성', () => regenerate(view));
     again.classList.add('regenerate');
-    view.actions.append(again);
+    const remove = view.actions.querySelector('.remove');           // 지우기는 늘 맨 끝(손가락 화면에서는 숨어 있다가 눌러야 보인다)
+    if (remove) remove.before(again); else view.actions.append(again);
   }
 }
 
@@ -666,24 +680,68 @@ function resultText(summary, isError) {
   return '완료';
 }
 
-function addStep(view, event) {
-  if (!view.steps) {
-    view.stepList = el('ol');
-    view.steps = el('details', {class: 'steps', open: ''},
-                    el('summary', null, el('span', {class: 'spinner'}), el('span', {class: 'steps-label', text: '작업 중'}), icon('right')), view.stepList);
-    view.steps.querySelector('summary svg').classList.add('caret');
-    view.body.before(view.steps);
+// 걸린 시간: 진행 줄의 전체 시간은 "1:23", 단계마다는 "4.2초" · "38초" · "1분 5초"
+const clockText = (seconds) => { const whole = Math.max(0, Math.floor(seconds)); return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`; };
+const tookText = (seconds, whole) => {                     // whole: 아직 하는 중인 단계(1초씩 올라가는 정수로)
+  if (seconds < 10 && !whole) return `${Math.max(0.1, seconds).toFixed(1)}초`;
+  const round = whole ? Math.floor(seconds) : Math.round(seconds);
+  return round < 60 ? `${round}초` : `${Math.floor(round / 60)}분 ${round % 60}초`;
+};
+const clip = (text, size = 28) => { text = String(text || '').replace(/\s+/g, ' ').trim(); return text.length > size ? text.slice(0, size - 1) + '…' : text; };
+const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } };
+const sourceBy = (test) => { for (const source of state.sources.values()) if (test(source)) return source; return null; };
+
+function stageSubject(name, args) {                         // 진행 줄에 붙일 짧은 대상: 검색어 · 공고 제목 · 주소의 호스트 · 파일 이름
+  args = args || {};
+  const inner = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
+  if (typeof args.notice_id === 'string') {
+    const source = sourceBy((item) => String(item.url || '').includes(args.notice_id));
+    if (source) return clip(source.title);
   }
+  if (typeof args.url === 'string' && args.url) {
+    if (/^(read_document|read_history_document|view_history_document)$/.test(name) && args.filename) return clip(args.filename);
+    if (name === 'open_link' || name === 'view_link') return hostOf(args.url);
+    const source = sourceBy((item) => item.url === args.url);
+    return source ? clip(source.title) : hostOf(args.url);
+  }
+  const text = args.query || args.query_text || inner.query || inner.query_text || args.title || args.filename || args.subject || args.project_number || args.words || '';
+  return typeof text === 'string' || typeof text === 'number' ? clip(text) : '';
+}
+
+function ensureSteps(view, live) {                          // 작업 단계 묶음. live 면 머리줄이 답을 기다리는 동안의 진행 줄이다
+  if (view.steps) return view.steps;
+  view.stepList = el('ol');
+  const caret = icon('right');
+  caret.classList.add('caret');
+  view.steps = el('details', {class: 'steps' + (live ? ' live empty' : '')},
+                  el('summary', null, el('span', {class: 'spinner'}), el('span', {class: 'steps-label', text: live ? '생각하는 중' : '작업 중'}),
+                     el('span', {class: 'steps-detail'}), el('span', {class: 'steps-clock'}), caret), view.stepList);
+  if (!live) view.steps.open = true;
+  view.steps.firstElementChild.addEventListener('click', (event) => { if (view.steps && view.steps.classList.contains('empty')) event.preventDefault(); });
+  view.body.before(view.steps);
+  return view.steps;
+}
+
+function setStage(view, label, detail) {
+  if (!view.steps) return;
+  view.steps.querySelector('.steps-label').textContent = label;
+  view.steps.querySelector('.steps-detail').textContent = detail || '';
+}
+
+function addStep(view, event) {
+  ensureSteps(view, false);
+  view.steps.classList.remove('empty');
   const args = Object.entries(event.arguments || event.args || {}).filter(([, value]) => value !== '' && value !== 0 && value !== null && value !== false);
   const headline = args.filter(([key]) => !['limit', 'offset', 'file_id', 'blocks', 'sheets', 'markdown', 'search_in', 'sort'].includes(key)).slice(0, 3).map(([, value]) => brief(value)).join(' · ');
   const list = el('dl');
   for (const [key, value] of args) list.append(el('dt', {text: ARGS[key] || key}), el('dd', {text: brief(value)}));
   const step = el('details', {class: 'step running'},
                   el('summary', null, el('span', {class: 'step-name', text: TOOLS[event.name] || event.name}),
-                     headline ? el('span', {class: 'step-args', text: headline}) : null, el('span', {class: 'step-result'})),
+                     headline ? el('span', {class: 'step-args', text: headline}) : null, el('span', {class: 'step-result'}), el('span', {class: 'step-time'})),
                   el('div', {class: 'step-body'}, list));
   view.stepList.append(el('li', null, step));
-  view.steps.querySelector('.steps-label').textContent = `${TOOLS[event.name] || event.name} 중`;
+  if (!view.steps.classList.contains('live')) view.steps.querySelector('.steps-label').textContent = `${TOOLS[event.name] || event.name} 중`;
+  return step;
 }
 
 function finishStep(view, event) {
@@ -692,6 +750,7 @@ function finishStep(view, event) {
   const summary = event.summary || {};
   step.className = 'step ' + (event.is_error ? 'error' : 'done');
   step.querySelector('.step-result').textContent = resultText(summary, event.is_error);
+  if (typeof event.seconds === 'number') step.querySelector('.step-time').textContent = tookText(event.seconds);
   const body = step.querySelector('.step-body');
   if (summary.error) body.append(el('p', {class: 'error', text: summary.error}));
   if ((summary.items || []).length) {
@@ -705,13 +764,17 @@ function finishStep(view, event) {
   }
 }
 
-function finishSteps(view, stopped) {
+function finishSteps(view, stopped) {                       // 답이 오면 진행 줄은 "작업 n단계" 한 줄로 접힌다(도구를 쓰지 않았으면 없앤다)
+  if (view.hint) { view.hint.remove(); view.hint = null; }
   if (!view.steps) return;
   const count = view.stepList.childElementCount;
+  if (!count) { view.steps.remove(); view.steps = view.stepList = null; return; }
+  view.steps.classList.remove('live', 'empty');
   for (const item of view.stepList.querySelectorAll('.running')) item.className = 'step ' + (stopped ? 'stopped' : 'done');
   const mark = view.steps.querySelector('.spinner');
   if (mark) mark.replaceWith(icon(stopped ? 'alert' : 'check'));
-  view.steps.querySelector('.steps-label').textContent = `작업 ${count}단계` + (stopped ? ' (중단)' : '');
+  setStage(view, `작업 ${count}단계` + (stopped ? ' (중단)' : ''), '');
+  view.steps.querySelector('.steps-clock').textContent = '';
   view.steps.removeAttribute('open');
 }
 
@@ -888,10 +951,38 @@ async function run(payload, sent) {                          // sent: 이 질문
   const view = addAssistant();
   view.node.classList.add('pending');
   const started = performance.now(), clock = el('span', {class: 'clock'});
-  view.body.append(el('p', {class: 'thinking'}, el('span', {class: 'spinner'}), '생각하는 중', clock));
-  const ticking = setInterval(() => { if (clock.isConnected) clock.textContent = `${Math.floor((performance.now() - started) / 1000)}초`; }, 1000);
-  scrollDown(true);
   let buffer = '', scheduled = false, calls = 0, finished = false;
+  // 진행 줄: 지금 하는 일 · 대상 · 전체 시간 · 단계 수. 한 단계가 1분을 넘기면 한 번만 짧게 알린다
+  const live = {kind: 'thinking', label: '생각하는 중', since: performance.now(), hinted: false, queued: false, step: null, stepAt: null, stepClient: 0};
+  ensureSteps(view, true);
+  const stage = (kind, label, detail) => {
+    Object.assign(live, {kind, label, since: performance.now()});
+    setStage(view, label, detail);
+    if (view.hint) { view.hint.remove(); view.hint = null; }
+  };
+  const tick = () => {
+    const seconds = (performance.now() - started) / 1000;
+    if (clock.isConnected) clock.textContent = `${Math.floor(seconds)}초`;
+    if (!view.steps || !view.steps.classList.contains('live') || live.queued) return;
+    view.steps.querySelector('.steps-clock').textContent = clockText(seconds) + (calls ? ` · ${calls}단계` : '');
+    if (live.step && live.step.classList.contains('running')) live.step.querySelector('.step-time').textContent = tookText((performance.now() - live.stepClient) / 1000, true);
+    if (!live.hinted && performance.now() - live.since > 60000) {
+      live.hinted = true;
+      view.hint = el('span', {class: 'steps-hint', text: '자료가 많아 시간이 걸리고 있습니다'});
+      view.steps.firstElementChild.append(view.hint);
+    }
+  };
+  tick();
+  const ticking = setInterval(tick, 1000);
+  const afterResult = (event) => {                          // 도구 결과를 받은 뒤 모델이 그것을 읽는 동안
+    const summary = event.summary || {}, found = (summary.items || []).length + (summary.more || 0);
+    if (event.is_error || summary.error) return '생각하는 중';
+    if (typeof summary.total === 'number' && summary.total > 1) return `결과 ${summary.total.toLocaleString()}건 확인 중`;
+    if (typeof summary.checked === 'number') return `추린 ${(summary.matched || 0).toLocaleString()}건 정리하는 중`;
+    if (found > 1) return `결과 ${found}건 확인 중`;
+    return '생각하는 중';
+  };
+  scrollDown(true);
   const paint = () => {
     scheduled = false;
     if (finished) return;
@@ -927,23 +1018,41 @@ async function run(payload, sent) {                          // sent: 이 질문
         pending = pending.slice(cut + 2);
         if (!chunk.startsWith('data: ')) continue;
         const event = JSON.parse(chunk.slice(6));
+        if (live.queued && event.type !== 'queued') {          // 차례가 왔다: 기다림 안내를 거두고 진행 줄을 다시 보인다
+          live.queued = false;
+          if (view.steps) view.steps.hidden = false;
+          if (!buffer) view.body.replaceChildren();
+        }
         if (event.type === 'queued') {
+          live.queued = true;
+          if (view.steps) view.steps.hidden = true;
           const cancel = el('button', {type: 'button', class: 'pill retry'}, icon('x'), el('span', {text: '취소'}));
           cancel.addEventListener('click', () => { if (state.controller) state.controller.abort(); });
           view.body.replaceChildren(el('p', {class: 'thinking'}, el('span', {class: 'spinner'}), '다른 질문을 처리하고 있어 차례를 기다립니다', clock), cancel);
         }
         else if (event.type === 'delta') {
           buffer += event.text;
+          if (live.kind !== 'writing') stage('writing', '답 쓰는 중');
           if (!scheduled) { scheduled = true; requestAnimationFrame(paint); }
         } else if (event.type === 'reset') {
           buffer = '';
           view.body.replaceChildren();
+          stage('thinking', '생각하는 중');
+        } else if (event.type === 'stage') {                // 서버가 알려 주는 단계(있으면): 생각 · 답 쓰기 · 전체 확인 · 답 확인
+          if (event.stage === 'writing' && live.kind !== 'writing') stage('writing', '답 쓰는 중');
+          else if (event.stage === 'reviewing' && live.kind !== 'reviewing') stage('reviewing', '답 확인하는 중');     // 쓴 답을 다시 맞춰 보는 중(글은 그대로 보인다)
+          else if (event.stage === 'checking' && live.label !== STAGES.review_all) stage('tool', STAGES.review_all, event.detail ? clip(event.detail) : '');
+          else if (event.stage === 'thinking' && (event.detail || !['result', 'thinking'].includes(live.kind))) stage('thinking', '생각하는 중', event.detail ? clip(event.detail) : '');
         } else if (event.type === 'sources') {
           for (const source of event.sources) state.sources.set(source.n, source);
         } else if (event.type === 'tool_call') {
           calls++;
           const stick = nearBottom();
-          addStep(view, event);
+          live.step = addStep(view, event);
+          live.stepAt = typeof event.at === 'number' ? event.at : null;
+          live.stepClient = performance.now();
+          stage('tool', STAGES[event.name] || `${TOOLS[event.name] || event.name} 중`, stageSubject(event.name, event.arguments));
+          tick();
           if (!buffer) view.body.replaceChildren();
           if (stick) scrollDown(true);
         } else if (event.type === 'file') {
@@ -952,9 +1061,14 @@ async function run(payload, sent) {                          // sent: 이 질문
           if (stick) scrollDown(true);
         } else if (event.type === 'tool_progress') {
           const running = view.stepList && view.stepList.lastElementChild && view.stepList.lastElementChild.querySelector('.step.running .step-result');
-          if (running) running.textContent = `${event.checked.toLocaleString()} / ${event.total.toLocaleString()}건`;
+          const counted = `${event.checked.toLocaleString()} / ${event.total.toLocaleString()}건`;
+          if (running) running.textContent = counted;
+          setStage(view, live.label, counted);
         } else if (event.type === 'tool_result') {
+          // 단계마다 걸린 시간: 서버 시각(at)이 양쪽에 있으면 그것으로, 아니면 이 화면이 받은 시각으로 잰다
+          event.seconds = typeof event.at === 'number' && live.stepAt !== null ? event.at - live.stepAt : (performance.now() - live.stepClient) / 1000;
           finishStep(view, event);
+          stage('result', afterResult(event));
         } else if (event.type === 'ask') {                   // 모델이 물어본다: 답이 끝나면 입력창 자리에 질문 카드를 띄운다
           view.ask = event.ask || null;
         } else if (event.type === 'checklist') {             // 준비할 것을 만들거나 고쳤다
@@ -1316,6 +1430,17 @@ $('deskpill').addEventListener('click', () => { if (state.drawer) closeDrawer();
 for (const button of document.querySelectorAll('.side-nav [data-view]')) button.addEventListener('click', () => setView(state.view === button.dataset.view ? null : button.dataset.view));
 bindCitations();
 bindViewer();
+// 손가락으로 쓰는 화면(마우스 올리기가 없다): 메시지·서랍 줄의 지우기 같은 단추는 숨겨 두고, 그 줄을 누르거나 길게 누르면 보인다.
+// 다른 곳을 누르면 다시 숨는다. 초점이 들어가도 보인다(CSS 의 :focus-within).
+const touchOnly = matchMedia('(hover: none)');
+function touchRow(event) {
+  if (!touchOnly.matches) return;
+  const row = event.target.closest && event.target.closest('.msg, .thing, .memo-line');
+  for (const other of document.querySelectorAll('.touched')) if (other !== row) other.classList.remove('touched');
+  if (row && !row.classList.contains('first')) row.classList.add('touched');
+}
+document.addEventListener('click', touchRow, true);
+document.addEventListener('contextmenu', touchRow, true);
 document.addEventListener('click', () => {
   for (const menu of document.querySelectorAll('.menu')) menu.hidden = true;
   for (const button of document.querySelectorAll('[aria-expanded]')) button.setAttribute('aria-expanded', 'false');
@@ -1440,10 +1565,15 @@ function firstMeeting() {                                  // 아직 아무것�
   return info.started === false || (info.started === undefined && !info.tasks.length && state.agentEmpty);
 }
 
+function addedTopics() {                                   // 에이전트가 데일리 보고에 스스로 넣은 주제: 서버가 일마다 기억한다(added). 없으면 대화에서 모은 것
+  const daily = dailyTask();
+  return daily && Array.isArray(daily.added) ? new Set(daily.added) : state.added;
+}
+
 function deskCount() {                                     // 챙기는 것: 맡긴 일과, 에이전트가 데일리 보고에 스스로 넣은 주제
   if (!state.desk) return 0;
   const daily = dailyTask();
-  return state.desk.tasks.length + (daily ? (daily.topics || []).filter((topic) => state.added.has(topic)).length : 0);
+  return state.desk.tasks.length + (daily ? (daily.topics || []).filter((topic) => addedTopics().has(topic)).length : 0);
 }
 
 const progressOf = (plan) => { const items = (plan && plan.items) || []; return {done: items.filter((item) => item.done).length, total: items.length}; };
@@ -1468,18 +1598,37 @@ function deskChrome() {                                    // 에이전트에서
   else if (AGENT_HINTS.includes(input.placeholder)) input.placeholder = '무엇이든 물어보세요';
 }
 
+// 맡긴 일이 얼마나 걸리고 있는지: data-since(시작 시각, 초)가 붙은 곳을 1초마다 고친다
+let elapsedTimer = 0;
+function elapsedMark(since) {
+  const mark = el('span', {class: 'elapsed'});
+  mark.dataset.since = String(since);
+  mark.textContent = clockText(Date.now() / 1000 - since);
+  if (!elapsedTimer) {
+    elapsedTimer = setInterval(() => {
+      const marks = document.querySelectorAll('[data-since]');
+      if (!marks.length) { clearInterval(elapsedTimer); elapsedTimer = 0; return; }
+      for (const node of marks) node.textContent = clockText(Date.now() / 1000 - Number(node.dataset.since));
+    }, 1000);
+  }
+  return mark;
+}
+
 function paintWorking() {                                  // 맡긴 일을 하는 동안 대화 끝에 한 줄
   const old = $('working');
-  const busy = onDesk() && state.desk && !state.busy ? state.desk.tasks.filter((task) => task.running).map((task) => task.title) : [];
+  const running = onDesk() && state.desk && !state.busy ? state.desk.tasks.filter((task) => task.running) : [];
+  const busy = running.map((task) => task.title);
   if (!busy.length && !(onDesk() && state.desk && state.desk.running && !state.busy)) {
     if (old) { old.remove(); if (!$('thread').childElementCount) document.body.classList.add('empty'); }
     return;
   }
   const text = `${busy.length ? busy.join(', ') : '맡긴 일'} 하는 중`;
-  if (old && old.dataset.text === text && old === $('thread').lastElementChild) return;
+  const since = Math.min(...running.map((task) => Number(task.started) || Infinity));
+  if (old && old.dataset.text === text && old === $('thread').lastElementChild && old.dataset.started === String(since)) return;
   if (old) old.remove();
-  const line = el('div', {id: 'working', class: 'working'}, el('span', {class: 'spinner'}), el('span', {text}));
+  const line = el('div', {id: 'working', class: 'working'}, el('span', {class: 'spinner'}), el('span', {text}), Number.isFinite(since) ? elapsedMark(since) : null);
   line.dataset.text = text;
+  line.dataset.started = String(since);
   document.body.classList.remove('empty');
   const stick = nearBottom();
   $('thread').append(line);
@@ -1582,7 +1731,8 @@ function firstCard() {
   const fields = state.desk && Array.isArray(state.desk.fields) && state.desk.fields.length ? state.desk.fields : FIELDS;
   const pick = {region: now.region || null, open: false, fields: new Set(), extra: [], applicant: now.applicant || ''};
   const box = el('div', {class: 'ask'});
-  const intro = state.desk && state.desk.mail ? '어떤 공고를 챙길까요? 고르면 바로 찾아보고, 매일 아침 메일로 보내 드립니다.' : '어떤 공고를 챙길까요? 고르면 바로 찾아보고, 매일 아침 여기에 정리해 드립니다.';
+  const daily = state.desk && /^\d{1,2}:\d{2}$/.test(state.desk.time || '') ? `매일 ${state.desk.time}에` : '매일 아침';
+  const intro = `어떤 공고를 챙길까요? 고르면 바로 찾아보고, ${daily} ` + (state.desk && state.desk.mail ? '메일로 보내 드립니다.' : '여기에 정리해 드립니다.');
   const node = el('article', {class: 'msg assistant first'}, seal(), el('div', {class: 'content'}, el('div', {class: 'body'}, el('p', {text: intro})), box));
   const extra = el('input', {type: 'text', class: 'extra', placeholder: '직접 적기', 'aria-label': '분야 직접 적기', maxlength: '40', autocomplete: 'off'});
   const chip = (label, on, handler) => {
@@ -1632,10 +1782,15 @@ function firstCard() {
 }
 
 // ── 서랍: 챙기는 것 · 준비할 것 · 메모 · 메일 · 기록 ──
+function keepBottom(change) {                               // 서랍을 열고 닫으면 대화 폭이 바뀐다: 맨 아래를 보고 있었으면 그대로 맨 아래에 둔다
+  const stick = nearBottom();
+  change();
+  if (stick) scrollDown(true);
+}
+
 function openDrawer(kind = 'desk') {
   state.drawer = kind;
-  document.body.classList.add('drawer-open');
-  document.body.classList.toggle('plan-open', kind === 'plan');
+  keepBottom(() => { document.body.classList.add('drawer-open'); document.body.classList.toggle('plan-open', kind === 'plan'); });
   $('drawer').hidden = false;
   $('drawer').setAttribute('aria-label', kind === 'plan' ? '준비할 것' : '에이전트');
   if (kind === 'desk') {
@@ -1653,7 +1808,7 @@ function closeDrawer() {
   state.drawer = null;
   state.plan = null;
   state.planId = '';
-  document.body.classList.remove('drawer-open', 'plan-open');
+  keepBottom(() => document.body.classList.remove('drawer-open', 'plan-open'));
   $('drawer').hidden = true;
   $('drawer').replaceChildren();
   if ($('pop').done) $('pop').done(false);
@@ -1686,7 +1841,7 @@ function paintDrawer() {
   const count = deskCount(), parts = [drawerHead('에이전트'), el('h2', null, '챙기는 것', el('span', {class: 'count', text: count ? String(count) : ''}))];
   for (const task of info.tasks) {
     parts.push(taskRow(task));
-    if (task.kind === 'daily') for (const topic of (task.topics || []).filter((name) => state.added.has(name))) parts.push(topicRow(topic));
+    if (task.kind === 'daily') for (const topic of (task.topics || []).filter((name) => addedTopics().has(name))) parts.push(topicRow(topic));
   }
   if (!info.tasks.length) parts.push(el('p', {class: 'none', text: '챙기는 것이 없습니다.'}));
   if ((info.checklists || []).length) {
@@ -1695,20 +1850,31 @@ function paintDrawer() {
   }
   parts.push(el('h2', null, '메모', el('span', {class: 'count', text: info.notes.length ? String(info.notes.length) : ''})), ...info.notes.map(noteRow), noteForm(null));
   parts.push(el('h2', null, '메일'), mailRow(), el('h2', null, '기록'), wipeRows());
+  repaint(box, parts);
+}
+
+// 서랍을 다시 그려도 보던 자리와 초점(같은 줄의 같은 단추)을 지킨다. 줄은 data-key 로 알아본다
+function repaint(box, parts) {
+  const active = document.activeElement, row = active && box.contains(active) && active.closest('[data-key]');
+  const mark = row ? {key: row.dataset.key, at: [...row.querySelectorAll('button, input')].indexOf(active)} : null;
   const keep = box.scrollTop;
   box.replaceChildren(...parts);
   box.scrollTop = keep;
+  if (!mark) return;
+  const again = [...box.querySelectorAll('[data-key]')].find((node) => node.dataset.key === mark.key);
+  const target = again && (mark.at < 0 ? again : again.querySelectorAll('button, input')[mark.at] || again.querySelector('button, input'));
+  if (target) target.focus({preventScroll: true});        // 줄의 단추는 투명하게 숨어 있을 뿐이라 초점을 받으면 보인다
 }
 
 function taskRow(task) {
   const daily = task.kind === 'daily';
   let sub = task.when || '';
   if (daily) {
-    const own = (task.topics || []).filter((topic) => !state.added.has(topic));
+    const own = (task.topics || []).filter((topic) => !addedTopics().has(topic));
     sub = [task.when, state.conditions && state.conditions.region, own.join(', ')].filter(Boolean).join(' · ');
   }
   const last = task.last || {};
-  const status = task.running ? el('span', {class: 'state'}, el('span', {class: 'spinner'}), el('span', {text: '하는 중'}))
+  const status = task.running ? el('span', {class: 'state'}, el('span', {class: 'spinner'}), el('span', {text: '하는 중'}), task.started ? elapsedMark(Number(task.started)) : null)
     : task.paused ? el('span', {class: 'state', text: '멈춤'})
     : last.status === 'error' ? el('span', {class: 'state bad', text: '실패' + (last.note ? ` · ${last.note}` : '')}) : null;
   const actions = el('span', {class: 'row-actions'});
@@ -1724,8 +1890,10 @@ function taskRow(task) {
     if (await confirmPop(remove, {title: '이 일을 지울까요?', text: task.title, ok: '지우기'})) deskAction({id: task.id, action: 'delete'});
   });
   actions.append(remove);
-  return el('div', {class: 'thing' + (task.paused ? ' off' : '') + (task.running ? ' busy' : ''), title: task.what || ''},
-            kindIcon(daily ? 'mail' : task.date ? 'bell' : 'clock'), el('div', {class: 'what'}, el('b', {text: task.title}), sub ? el('span', {text: sub}) : null, status), actions);
+  const row = el('div', {class: 'thing' + (task.paused ? ' off' : '') + (task.running ? ' busy' : ''), title: task.what || ''},
+                 kindIcon(daily ? 'mail' : task.date ? 'bell' : 'clock'), el('div', {class: 'what'}, el('b', {text: task.title}), sub ? el('span', {text: sub}) : null, status), actions);
+  row.dataset.key = 'task:' + task.id;
+  return row;
 }
 
 function topicRow(topic) {                                  // 에이전트가 데일리 보고에 스스로 넣은 주제
@@ -1733,13 +1901,13 @@ function topicRow(topic) {                                  // 에이전트가 �
     remove.disabled = true;
     if (await deskAction({action: 'topic_remove', topic})) { state.added.delete(topic); paintDrawer(); deskChrome(); } else remove.disabled = false;
   });
-  return el('div', {class: 'thing sub'}, kindIcon('logo'), el('div', {class: 'what'}, el('b', {text: topic}), el('span', {class: 'self', text: '데일리 보고에 포함 · 에이전트가 추가'})),
+  return el('div', {class: 'thing sub', 'data-key': 'topic:' + topic}, kindIcon('logo'), el('div', {class: 'what'}, el('b', {text: topic}), el('span', {class: 'self', text: '데일리 보고에 포함 · 에이전트가 추가'})),
             el('span', {class: 'row-actions'}, remove));
 }
 
 function checklistRow(summary) {
   const due = dueInfo(summary.due);
-  const row = el('button', {type: 'button', class: 'thing plan-row'}, kindIcon('list'),
+  const row = el('button', {type: 'button', class: 'thing plan-row', 'data-key': 'plan:' + summary.id}, kindIcon('list'),
                  el('div', {class: 'what'}, el('b', {text: summary.title || '준비할 것'}),
                     el('span', {text: [`${summary.done || 0}/${summary.total || 0}`, due ? due.badge : ''].filter(Boolean).join(' · ')})));
   row.addEventListener('click', () => openPlan(summary.id));
@@ -1763,7 +1931,7 @@ function noteForm(note) {                                   // note 가 없으�
 }
 
 function noteRow(note) {
-  const row = el('div', {class: 'memo-line'}, el('span', {class: 'text', text: note.text, title: `${note.by === 'user' ? '직접 적음' : '에이전트가 적음'} · ${when(note.at)}`}),
+  const row = el('div', {class: 'memo-line', 'data-key': 'note:' + note.id}, el('span', {class: 'text', text: note.text, title: `${note.by === 'user' ? '직접 적음' : '에이전트가 적음'} · ${when(note.at)}`}),
                  el('span', {class: 'row-actions'},
                     iconButton('edit', '메모 고치기', () => { const form = noteForm(note); row.replaceWith(form); form.querySelector('input').focus(); }),
                     iconButton('trash', '메모 지우기', () => deskAction({id: note.id, action: 'note_delete'}))));
@@ -1795,7 +1963,9 @@ function mailRow() {
     label = el('button', {type: 'button', class: 'addr', text: account && !account.mail_ready ? '메일 발송 설정 없음' : '메일 주소 없음'});
     label.addEventListener('click', () => setView('settings'));
   }
-  return el('div', {class: 'mailrow'}, label, toggle);
+  const row = el('div', {class: 'mailrow'}, label, toggle);
+  row.dataset.key = 'mail';
+  return row;
 }
 
 function wipeRows() {
@@ -2023,7 +2193,9 @@ function checkRow(item) {
     go = el('button', {type: 'button', class: 'go' + (action.kind === 'link' ? '' : ' ai'), text: action.label || {file: '열기', link: '열기', draft: '초안 쓰기'}[action.kind] || '열기'});
     go.addEventListener('click', () => runAction(action));
   }
-  return el('div', {class: 'check' + (item.done ? ' done' : '')}, box, text, go);
+  const row = el('div', {class: 'check' + (item.done ? ' done' : '')}, box, text, go);
+  row.dataset.key = 'item:' + (item.id || item.text);
+  return row;
 }
 
 function paintPlan() {
@@ -2050,9 +2222,7 @@ function paintPlan() {
   if ((plan.schedule || []).length) parts.push(el('h2', {text: '일정'}), el('div', {class: 'sched'}, ...plan.schedule.flatMap((entry) => [el('span', {text: shortDate(entry.date)}), el('span', {text: entry.text})])));
   const href = plan.url && safeUrl(plan.url);
   if (href) parts.push(el('div', {class: 'foot'}, el('a', {class: 'pill keep', href, target: '_blank', rel: 'noopener noreferrer'}, icon('out'), el('span', {text: '공고문'}))));
-  const keep = box.scrollTop;
-  box.replaceChildren(...parts);
-  box.scrollTop = keep;
+  repaint(box, parts);
 }
 
 // ── 문서: 올린 문서와 모델이 만들거나 고친 문서를 대화와 상관없이 모아 본다 ──
@@ -2541,6 +2711,7 @@ async function openSettings(page) {
       button.disabled = true;
       const problem = await change(!on);
       if (problem && problem.error) alert(problem.error);
+      ui.focus = `.switch[aria-label="${label}"]`;           // 다시 그린 뒤에도 같은 스위치에 초점을 둔다
       paint();
     });
     return button;
@@ -2553,12 +2724,43 @@ async function openSettings(page) {
       remove.disabled = true;
       const problem = await act({action: 'passkey_remove', id: key.id});
       if (problem && problem.error) alert(problem.error);
+      ui.focus = '.pref-add';
       paint();
     });
-    return el('div', {class: 'pref key'}, icon('key'),
-              el('div', {class: 'pref-value'}, el('strong', {text: key.name || '패스키'}),
-                 el('span', {class: 'sub', text: `등록 ${new Date(key.created * 1000).toDateString() === new Date().toDateString() ? '오늘' : when(key.created)} · ` + (key.used ? `사용 ${ago(key.used)}` : '쓴 적 없음')})),
-              el('span', {class: 'pref-side'}, remove));
+    const name = el('strong', {text: key.name || '패스키'});
+    const rename = iconButton('edit', '이름 바꾸기', () => {          // 이름 자리에서 바로 고친다: Enter · 칸 밖을 누르면 저장, Esc 는 그대로
+      const field = el('input', {class: 'key-name', maxlength: '40', 'aria-label': '패스키 이름', autocomplete: 'off'});
+      field.value = key.name || '';
+      let finished = false;
+      const finish = async (save) => {
+        if (finished) return;
+        finished = true;
+        const value = field.value.trim();
+        ui.focus = `[data-key="${CSS.escape(key.id)}"] .rename`;
+        if (save && value && value !== key.name) {
+          field.disabled = true;
+          const problem = await act({action: 'passkey_rename', id: key.id, name: value});
+          if (problem && problem.error) ui.error.passkey = problem.error;
+        }
+        paint();
+      };
+      field.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); finish(true); }
+        else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false); }
+      });
+      field.addEventListener('blur', () => finish(true));
+      name.replaceWith(field);
+      rename.hidden = true;
+      field.focus();
+      field.select();
+    });
+    rename.classList.add('rename');
+    const node = el('div', {class: 'pref key'}, icon('key'),
+                    el('div', {class: 'pref-value'}, name,
+                       el('span', {class: 'sub', text: `등록 ${new Date(key.created * 1000).toDateString() === new Date().toDateString() ? '오늘' : when(key.created)} · ` + (key.used ? `사용 ${ago(key.used)}` : '쓴 적 없음')})),
+                    el('span', {class: 'pref-side'}, rename, remove));
+    node.dataset.key = key.id;
+    return node;
   };
 
   const paint = (focus) => {
@@ -2611,6 +2813,8 @@ async function openSettings(page) {
     ].filter(Boolean);
     sheet.replaceChildren(...parts);
     if (focus) { const first = sheet.querySelector('.pref-form input'); if (first) first.focus(); }
+    else if (ui.focus) { const back = sheet.querySelector(ui.focus); if (back) back.focus(); }
+    ui.focus = '';
   };
   paint();
 }

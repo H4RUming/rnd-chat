@@ -33,6 +33,11 @@ _MARKER = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
 _MARKUP = re.compile(r'</?(?:br|p|div|span|b|i|u|strong|em|li|ul|ol|table|tr|td|th|a|h[1-6])\b[^<>]{0,80}>|[|¦]|-{3,}|^#{1,6}\s|\*\*', re.M | re.I)      # 표·제목 기호와 태그(카드에는 글만 보인다)
 
 
+def _web_search(tool: str) -> bool:
+    """웹 검색 도구인가(이름이 겹쳐 '서버__도구' 로 바뀐 것도)."""
+    return tool == 'search_web' or tool.endswith('__search_web')
+
+
 def _site(url: str) -> str:
     host = (urlsplit(url).hostname or '').lower()
     return SITES.get(host) or (host[4:] if host.startswith('www.') else host)
@@ -149,6 +154,18 @@ class Sources:
             return text, summary
         found: list[dict[str, Any]] = []
         self._unnumbered = self._repeats = 0
+        if _web_search(tool) and isinstance(data, dict):
+            # 웹 검색 결과는 제목·짧은 소개뿐인 확인 안 된 자료다. 번호를 주면 모델이 열어 보지 않고 소개글로 인용한다.
+            # 번호는 open_link 로 연 원문에만 생긴다(같은 주소면 그때 번호를 받는다).
+            hits = [item for item in data.get('results') or [] if isinstance(item, dict) and _http(item.get('url'))]
+            data['cite_note'] = ('웹 검색 결과에는 cite 가 없습니다. 답에 쓸 결과는 open_link 로 열어 내용을 확인하세요. '
+                                 '연 원문에 cite 번호가 붙습니다. 열지 않은 결과는 출처로 쓰지 않습니다.')
+            summary['count'] = len(hits)
+            if hits:
+                summary['items'] = [{'n': 0, 'title': ' '.join(str(item.get('title') or item['url']).split())[:120]} for item in hits[:MAX_SUMMARY_ITEMS]]
+                summary['more'] = max(0, len(hits) - MAX_SUMMARY_ITEMS)
+            self.last_new = len(hits)
+            return json.dumps(data, ensure_ascii=False, separators=(',', ':')), summary
         self._walk(data, tool, found, depth=0)
         if isinstance(data, dict):
             if not found and _http(arguments.get('url')) and isinstance(data.get('title'), str):     # 링크를 연 결과

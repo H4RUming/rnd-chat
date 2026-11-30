@@ -334,6 +334,12 @@ class Database:
         self._connection.execute('UPDATE passkeys SET sign_count = ?, used = ? WHERE id = ?', (sign_count, now, credential_id))
         self._connection.commit()
 
+    def rename_passkey(self, user: str, credential_id: str, name: str) -> bool:
+        """그 계정의 패스키 하나의 이름을 바꾼다(남의 패스키는 id 를 알아도 바뀌지 않는다). 바꿨으면 참."""
+        done = self._connection.execute('UPDATE passkeys SET name = ? WHERE user = ? AND id = ?', (name, user, credential_id)).rowcount
+        self._connection.commit()
+        return bool(done)
+
     def delete_passkey(self, user: str, credential_id: str = '') -> int:
         """그 계정의 패스키 하나(credential_id 를 비우면 모두)를 지운다. 지운 수를 돌려준다."""
         done = self._connection.execute('DELETE FROM passkeys WHERE user = ? AND (id = ? OR ? = \'\')', (user, credential_id, credential_id)).rowcount

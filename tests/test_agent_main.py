@@ -109,9 +109,12 @@ class AgentMainTests(unittest.TestCase):
         self.assertEqual((daily['kind'], daily['title'], daily['date'], daily['topics'], daily['notify'], daily['mail'], daily['when']),
                          ('daily', '데일리 보고', '', ['AI·SW', '디지털헬스', '드론 실증', '수소'], 'always', True, '매일 10:00'))
         self.assertTrue(started['started'] and started['running'])
+        self.assertEqual((started['time'], daily['added']), ('10:00', []))
+        self.assertTrue(daily['running'] and abs(daily['started'] - time.time()) < 60, daily)       # 하는 중인 일은 시작한 때를 함께 준다
         self.assertEqual([note['text'] for note in started['notes']], ['관심 분야: AI·SW, 디지털헬스, 드론 실증, 수소 · 강원 · 개인사업자'])
         self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': '강원', 'nationwide': True, 'applicant': '개인사업자', 'closed': False})
         self.settle(kim)
+        self.assertEqual([(task['running'], task['started']) for task in self.state(kim)['tasks']], [(False, None)])
         order = self.calls[-1][0][-1]['content']
         self.assertTrue(order.startswith('[맡긴 일 실행]') and '데일리 보고' in order and '챙겨 보는 분야·주제: AI·SW, 디지털헬스, 드론 실증, 수소' in order, order)
         self.assertIn('검색 조건: 강원·전국 · 개인사업자 · 접수 중', order)
@@ -121,7 +124,7 @@ class AgentMainTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         to, subject, page, _ = self.sent[0]
         today = datetime.now()
-        self.assertEqual((to, subject), ('kim@example.org', f'데일리 보고 · {today.month}월 {today.day}일 — 이번 주 마감 2건 · 새 공고 3건'))
+        self.assertEqual((to, subject), ('kim@example.org', f'데일리 보고 · {today.month}월 {today.day}일 — 새 공고 1건'))
         self.assertIn('https://www.bizinfo.go.kr/a?id=1', page)
         # 다시 부르면 둘째 것을 만들지 않고 고친다(메모도 같은 줄을 고친다)
         again = self.post(kim, action='start', region='', fields=['바이오'], extra='', applicant='').json()
@@ -151,6 +154,63 @@ class AgentMainTests(unittest.TestCase):
         kim.post('/api/account', json={'action': 'mail', 'on': False}, headers=API)
         self.tick('2026-12-02T10:01')
         self.assertEqual((len(self.sent), self.thread(kim)[-1].get('mailed')), (sent + 1, None))
+
+    def test_the_first_report_from_start_counts_as_that_days_report_once_its_time_has_passed(self):
+        today = datetime.now().strftime('%Y-%m-%d')
+        self.make_app(time='00:00')                                                      # 정한 시각이 이미 지났다: 그날의 데일리 보고로 친다
+        kim = self.client()
+        self.post(kim, action='start', fields=['드론'])
+        self.settle(kim)
+        daily = self.state(kim)['tasks'][0]
+        self.assertEqual((daily['last']['day'], daily['last']['status'], daily['now']), (today, 'done', None))
+        self.assertEqual((self.tick(f'{today}T23:59'), len(self.sent)), ([], 1))           # 같은 날 또 보내지 않는다
+        self.make_app(time='23:59')                                                      # 아직 오지 않았다: 첫 보고는 따로 치고, 그 시각의 보고도 한다
+        lee = self.client('lee', 'plain-password')
+        self.post(lee, action='start', fields=['드론'])
+        self.settle(lee)
+        daily = self.state(lee)['tasks'][0]
+        self.assertEqual((daily['last'], daily['now']['day']), (None, today))
+        self.assertIn(('lee', '데일리 보고'), self.tick(f'{today}T23:59'))
+
+    # ── 진행 상황 ──
+    def test_the_chat_stream_reports_stages_and_step_times(self):
+        async def runner(messages, listener, local=None):
+            await listener({'type': 'delta', 'text': '찾아볼게요'})                       # 도구를 부르기 전에 한 말(곧 지운다)
+            await listener({'type': 'reset'})
+            for name in ('search_notices', 'get_notice'):                                 # 한 차례에 부른 도구 둘: 사이에 쉬지 않는다
+                await listener({'type': 'tool_call', 'name': name, 'arguments': {'query': '드론'}})
+                await listener({'type': 'tool_result', 'name': name, 'is_error': False, 'chars': 10, 'images': 0, 'summary': {'total': 3}})
+            await asyncio.sleep(0.05)                                                      # 모델을 다시 부르는 동안
+            await listener({'type': 'tool_call', 'name': 'review_all', 'arguments': {'tool': 'search_notices'}})
+            await asyncio.sleep(0.05)
+            await listener({'type': 'tool_result', 'name': 'review_all', 'is_error': False, 'chars': 10, 'images': 0, 'summary': {}})
+            await asyncio.sleep(0)
+            for piece in ('드론 ', '공고입니다'):
+                await listener({'type': 'delta', 'text': piece})
+            await listener({'type': 'answer', 'text': '드론 공고입니다', 'stopped': ''})
+            return agent.Outcome('드론 공고입니다', messages, 3)
+        self.runner = runner
+        self.make_app()
+        kim = self.client()
+        _, events = self.ask(kim, '드론 공고')
+        flow = [':'.join([event['type'], *([event['stage']] if event['type'] == 'stage' else [event['name']] if 'name' in event else [])]) for event in events]
+        self.assertEqual(flow, ['stage:writing', 'delta', 'reset', 'tool_call:search_notices', 'tool_result:search_notices', 'tool_call:get_notice',
+                                'tool_result:get_notice', 'stage:thinking', 'tool_call:review_all', 'stage:checking', 'tool_result:review_all', 'stage:thinking',
+                                'stage:writing', 'delta', 'delta', 'answer', 'done'])
+        stamped = [event for event in events if event['type'] in ('tool_call', 'tool_result')]
+        self.assertTrue(all(abs(event['at'] - time.time()) < 60 for event in stamped))
+        self.assertGreaterEqual(stamped[-1]['at'] - stamped[-2]['at'], 0.04)
+        steps = self.thread(kim, events[-1]['conversation_id'])[-1]['steps']
+        self.assertEqual([(step['name'], step['is_error'], step['summary']) for step in steps],
+                         [('search_notices', False, {'total': 3}), ('get_notice', False, {'total': 3}), ('review_all', False, {})])
+        self.assertTrue(steps[-1]['seconds'] >= 0.04 and all(isinstance(step['seconds'], float) for step in steps), steps)
+
+    def test_a_result_without_its_call_does_not_overwrite_the_previous_step(self):
+        log = web.StepLog()
+        log.on({'type': 'tool_call', 'name': 'a', 'arguments': {}})
+        log.on({'type': 'tool_result', 'name': 'a', 'is_error': False, 'summary': {'n': 1}})
+        log.on({'type': 'tool_result', 'name': 'b', 'is_error': True, 'summary': {'error': '인자'}})       # 인자를 읽지 못한 호출
+        self.assertEqual([(step['name'], step['is_error'], step['summary']) for step in log.steps], [('a', False, {'n': 1})])
 
     # ── 한 번만 하는 일 ──
     def test_a_one_off_task_runs_on_its_day_then_leaves_the_list(self):
@@ -257,6 +317,7 @@ class AgentMainTests(unittest.TestCase):
         self.assertEqual(len(self.asked), 1)
         state = self.state(kim)
         self.assertEqual(state['tasks'][0]['topics'], ['AI·SW', '드론 실증'])                    # 이미 있는 것(띄어쓰기·대소문자만 다른 것)·너무 긴 것은 빼고
+        self.assertEqual(state['tasks'][0]['added'], ['드론 실증'])                              # 스스로 더한 것은 따로 알려 준다
         added = self.thread(kim)[-1]
         self.assertEqual((added['role'], added['added_topic'], added['content']),
                          ('assistant', '드론 실증', '요즘 자주 물어보신 **드론 실증** 공고도 데일리 보고에 넣어 두었습니다.'))
@@ -269,10 +330,18 @@ class AgentMainTests(unittest.TestCase):
         history = self.calls[-1][0]
         self.assertTrue(all('데일리 보고에 넣어 두었습니다' not in str(message['content']) for message in history))
         self.assertEqual([message['role'] for message in history][-3:], ['user', 'assistant', 'user'])
+        # 모델은 added 를 고치지 못하고, 주제를 고쳐도 남은 것은 그대로다
+        model_desk = tasks.Desk(lambda: self.database().tasks('kim'), lambda task: self.database().save_task('kim', task), lambda task_id: None)
+        daily_id = state['tasks'][0]['id']
+        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['AI·SW', '드론 실증', '수소'], 'added': ['AI·SW', '수소']}))
+        self.assertEqual([(task['topics'], task['added']) for task in self.state(kim)['tasks']], [(['AI·SW', '드론 실증', '수소'], ['드론 실증'])])
+        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['AI·SW', '드론 실증']}))
+        self.assertEqual(self.post(kim, action='clear').json()['tasks'][0]['added'], ['드론 실증'])       # 대화를 비워도 남는다
         # 빼면 다시 더하지 않는다
         self.assertEqual(self.post(kim, action='topic_remove', topic='없는 주제').status_code, 404)
         removed = self.post(kim, action='topic_remove', topic='드론  실증').json()
-        self.assertEqual(removed['tasks'][0]['topics'], ['AI·SW'])
+        self.assertEqual((removed['tasks'][0]['topics'], removed['tasks'][0]['added']), (['AI·SW'], []))
+        self.assertEqual(self.database().tasks('kim')[0]['added'], [])
         self.ask(kim, '드론 실증 또 알려줘')
         self.tick('2026-12-02T10:01')
         self.assertTrue('드론 실증' in self.asked[-1][1] and self.state(kim)['tasks'][0]['topics'] == ['AI·SW'])
@@ -355,6 +424,18 @@ class HelperTests(unittest.TestCase):
         with self.assertRaises(tasks.TaskError):
             tasks.clean({'what': 'w', 'date': '1월 5일'})
         self.assertEqual(tasks.clean_topics('a, b\nb, ' + 'c' * 80), ['a', 'b', 'c' * tasks.TOPIC_CHARS])
+
+    def test_added_topics_and_start_time_in_task_shapes(self):
+        daily = tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily', 'topics': ['AI·SW', '드론'], 'added': ['드론']})
+        self.assertNotIn('added', daily)                                                  # 새로 만들 때도 받지 않는다(실행하며 붙는 값)
+        self.assertEqual(tasks.shown(daily)['added'], [])                                 # 예전에 저장된 일(값이 없는 것)은 빈 목록
+        known = {**daily, 'added': ['드론', '없어진 주제']}
+        self.assertEqual(tasks.shown(known)['added'], ['드론'])
+        self.assertEqual(tasks.clean({'topics': ['AI·SW']}, known)['added'], [])         # 주제를 빼면 함께 빠진다
+        self.assertEqual(tasks.clean({'topics': ['드 론', 'x']}, known)['added'], ['드 론'])
+        running = {**daily, 'last': {'status': 'done', 'at': 5.0}, 'last_now': {'status': 'running', 'at': 9.0}}
+        self.assertEqual((tasks.shown(running, True)['started'], tasks.shown(running)['started']), (9.0, None))
+        self.assertEqual(tasks.shown({**daily, 'last': {'status': 'running', 'at': 7.0}}, True)['started'], 7.0)
 
     def test_the_daily_report_does_not_count_against_the_task_limit(self):
         saved = [tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily'}), tasks.clean({'what': '하나'})]

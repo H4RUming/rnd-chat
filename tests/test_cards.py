@@ -68,6 +68,21 @@ class AskLoopTests(unittest.TestCase):
             result = cards.ask_result({'questions': questions})
             self.assertTrue(result.is_error and expected in result.text, (questions, result.text))
 
+    def test_an_undecided_verdict_without_a_card_is_sent_back_once(self):
+        verdict = '**확인 필요** — 업종\n\n- ✓ 강원 소재(답변)\n- ! 바이오·의료기기 업종인지[3]'
+        outcome, llm, events = self.run_agent([{'content': verdict}, {'tool_calls': [call('ask_user', {'questions': QUESTIONS[:1]})]}])
+        self.assertEqual((len(llm.requests), outcome.answer, events[-2]['type']), (2, '확인할 것이 하나 있습니다.', 'ask'))
+        self.assertIn('ask_user 로 묻고', llm.requests[1][0][-1]['content'])
+        # 사용자도 답할 수 없는 기준뿐이면 같은 판정이 그대로 답이 된다(한 번만 돌려보낸다)
+        outcome, llm, _ = self.run_agent([{'content': verdict}, {'content': verdict}])
+        self.assertEqual((len(llm.requests), outcome.answer), (2, verdict))
+        # 신청 가능 판정, 그리고 카드 도구가 없는 곳에서는 돌려보내지 않는다
+        outcome, llm, _ = self.run_agent([{'content': '**신청 가능**\n\n- ✓ 강원 소재'}])
+        self.assertEqual(len(llm.requests), 1)
+        llm, events = ScriptedLlm([{'content': verdict}]), []
+        asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'user', 'content': 'x'}], Limits(), events.append, None))
+        self.assertEqual(len(llm.requests), 1)
+
     def test_answers_are_read_into_text_for_the_model(self):
         ask = cards.clean_ask({'questions': QUESTIONS + [{'id': 'kind', 'question': '해당하는 것을 모두 고르세요', 'options': ['제조', '서비스', '유통'], 'multi': True}]})
         text, pairs = cards.read_answers(ask, [{'id': 'place', 'answer': '예, 횡성군에 있음'}, {'id': 'kind', 'answer': ['제조', '유통']}], '  참고로 법인입니다 ')
@@ -114,8 +129,8 @@ class CardWebTests(unittest.TestCase):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
         response, events = self.post(kim, [{'content': '공고문 기준으로 두 가지를 확인할게요.', 'tool_calls': [call('ask_user', {'questions': QUESTIONS})]}],
                                      message='횡성 스타트업 공고 신청할 수 있어?')
-        self.assertEqual([event['type'] for event in events], ['delta', 'reset', 'tool_call', 'tool_result', 'ask', 'answer', 'done'])
-        ask, done = events[4]['ask'], events[-1]
+        self.assertEqual([event['type'] for event in events], ['stage', 'delta', 'reset', 'tool_call', 'tool_result', 'ask', 'answer', 'done'])
+        ask, done = events[5]['ask'], events[-1]
         self.assertEqual((len(self.llm.requests), {'ask_user', 'save_checklist'} <= {spec['function']['name'] for spec in self.locals[-1].specs()}), (1, True))
         thread = kim.get('/api/conversations/' + done['conversation_id']).json()
         self.assertEqual((thread['messages'][-1]['content'], thread['messages'][-1]['ask']), ('공고문 기준으로 두 가지를 확인할게요.', ask))
@@ -167,7 +182,7 @@ class CardWebTests(unittest.TestCase):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
         response, events = self.post(kim, [{'tool_calls': [call('save_checklist', self.checklist_arguments())]}, {'content': '준비할 것 3가지를 정리했습니다.'}],
                                      message='서류 준비 도와줘')
-        self.assertEqual([event['type'] for event in events], ['tool_call', 'tool_result', 'checklist', 'delta', 'answer', 'done'])
+        self.assertEqual([event['type'] for event in events], ['tool_call', 'tool_result', 'checklist', 'stage', 'delta', 'answer', 'done'])
         shown = events[2]['checklist']
         self.assertEqual({key: shown[key] for key in ('title', 'due', 'done', 'total')}, {'title': '횡성 스타트업 지원', 'due': '2026-12-10T18:00', 'done': 1, 'total': 3})
         conversation = events[-1]['conversation_id']
