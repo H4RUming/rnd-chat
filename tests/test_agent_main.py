@@ -11,7 +11,7 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
-from chat import agent, auth, cards, conditions, mailer, storage, tasks, web
+from chat import agent, auth, cards, conditions, interests, mailer, storage, tasks, web
 from chat.settings import Agent, Briefing, Llm, Mail, Settings, Web
 
 ORIGIN = {'origin': 'http://localhost'}
@@ -100,24 +100,30 @@ class AgentMainTests(unittest.TestCase):
     def test_first_meeting_creates_the_daily_report_and_its_first_result_is_mailed(self):
         kim = self.client()
         first = self.state(kim)
-        self.assertEqual((first['started'], first['fields'], first['tasks'], first['checklists']), (False, list(conditions.FIELDS), [], []))
+        self.assertEqual((first['started'], first['fields'], first['tasks'], first['checklists']), (False, interests.names(), [], []))
         self.answer = '이번 주 마감 2건 · 새 공고 3건[1]\n\n**새 공고**\n\n| 공고 | 마감 |\n|---|---|\n| 강원 AI 바우처 | 12-05 |'
         self.found = {'total': 1, 'items': [{'title': '강원 AI 바우처', 'url': 'https://www.bizinfo.go.kr/a?id=1'}]}
-        started = self.post(kim, action='start', region='강원', nationwide=True, fields=['AI·SW', '디지털헬스', '없는 분야'], extra='드론 실증, 수소',
+        # 관심 분야는 태그로 온다(정해 둔 분야는 그 이름으로, 목록에 없는 것도 그대로). 기업 형태는 내 정보로 간다
+        started = self.post(kim, action='start', region='강원', nationwide=True, tags=['ai', '디지털 헬스', '드론 실증', '수소', '드론 실증'],
                             applicant='개인사업자').json()
         daily = started['tasks'][0]
         self.assertEqual((daily['kind'], daily['title'], daily['date'], daily['topics'], daily['notify'], daily['mail'], daily['when']),
-                         ('daily', '데일리 보고', '', ['AI·SW', '디지털헬스', '드론 실증', '수소'], 'always', True, '매일 10:00'))
+                         ('daily', '데일리 보고', '', ['인공지능', '디지털헬스', '드론 실증', '수소'], 'always', True, '매일 10:00'))
         self.assertTrue(started['started'] and started['running'])
         self.assertEqual((started['time'], daily['added']), ('10:00', []))
         self.assertTrue(daily['running'] and abs(daily['started'] - time.time()) < 60, daily)       # 하는 중인 일은 시작한 때를 함께 준다
-        self.assertEqual([note['text'] for note in started['notes']], ['관심 분야: AI·SW, 디지털헬스, 드론 실증, 수소 · 강원 · 개인사업자'])
-        self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': '강원', 'nationwide': True, 'applicant': '개인사업자', 'closed': False})
+        self.assertEqual(started['notes'], [])                                           # 고른 것은 내 정보·검색 조건으로 가므로 메모로 따로 적지 않는다
+        me = kim.get('/api/me').json()
+        self.assertEqual((me['conditions'], me['tags']), ({'region': ['강원'], 'nationwide': True, 'fields': [], 'period': {'kind': 'open', 'from': '', 'to': ''}},
+                                                          ['인공지능', '디지털헬스', '드론 실증', '수소']))
+        self.assertEqual(kim.get('/api/profile').json()['company']['applicant'], '개인사업자')
         self.settle(kim)
         self.assertEqual([(task['running'], task['started']) for task in self.state(kim)['tasks']], [(False, None)])
         order = self.calls[-1][0][-1]['content']
-        self.assertTrue(order.startswith('[맡긴 일 실행]') and '데일리 보고' in order and '챙겨 보는 분야·주제: AI·SW, 디지털헬스, 드론 실증, 수소' in order, order)
-        self.assertIn('검색 조건: 강원·전국 · 개인사업자 · 접수 중', order)
+        self.assertTrue(order.startswith('[맡긴 일 실행]') and '데일리 보고' in order and '챙겨 보는 분야·주제: 인공지능, 디지털헬스, 드론 실증, 수소' in order, order)
+        self.assertIn('검색 조건: 강원 · 전국 포함\n', order)                             # 데일리 보고는 기간·분야를 따로 정한다(지역만)
+        self.assertIn('기업 형태: 개인사업자', self.calls[-1][1].system_note)             # 내 정보도 함께 간다
+        self.assertNotIn('- 기간:', self.calls[-1][1].system_note)
         self.assertIn('"강원,전국"', self.calls[-1][1].system_note)                    # 검색 조건을 공고 검색에 쓰는 법도 함께 간다
         messages = self.thread(kim)
         self.assertEqual((messages[-2]['auto']['title'], messages[-1]['mailed'], messages[-1]['content']), ('데일리 보고', True, self.answer))
@@ -126,11 +132,18 @@ class AgentMainTests(unittest.TestCase):
         today = datetime.now()
         self.assertEqual((to, subject), ('kim@example.org', f'데일리 보고 · {today.month}월 {today.day}일 — 새 공고 1건'))
         self.assertIn('https://www.bizinfo.go.kr/a?id=1', page)
-        # 다시 부르면 둘째 것을 만들지 않고 고친다(메모도 같은 줄을 고친다)
-        again = self.post(kim, action='start', region='', fields=['바이오'], extra='', applicant='').json()
+        # 다시 부르면 둘째 것을 만들지 않고 고친다. 예전 화면의 fields·extra 도 받는다
+        again = self.post(kim, action='start', region='', fields=['AI·SW'], extra='바이오, 수소', applicant='').json()
         self.settle(kim)
-        self.assertEqual(([task['topics'] for task in again['tasks']], [note['text'] for note in again['notes']], again['tasks'][0]['id']),
-                         ([['바이오']], ['관심 분야: 바이오'], daily['id']))
+        self.assertEqual(([task['topics'] for task in again['tasks']], again['notes'], again['tasks'][0]['id']), ([['인공지능', '바이오', '수소']], [], daily['id']))
+        self.assertEqual(kim.get('/api/profile').json()['company']['applicant'], '')
+        # 지금 화면은 여러 시도를 목록(regions)으로 보낸다. 전국 공고를 빼면 고른 지역 공고만 찾는다
+        many = self.post(kim, action='start', regions=['충북', '강원', '없는 곳'], nationwide=False, tags=['드론']).json()
+        self.settle(kim)
+        self.assertEqual((many['notes'], many['tasks'][0]['what'].endswith('관심: 드론 · 강원·충북.')), ([], True))
+        self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': ['강원', '충북'], 'nationwide': False, 'fields': [], 'period': {'kind': 'open', 'from': '', 'to': ''}})
+        self.assertIn('검색 조건: 강원·충북\n', self.calls[-1][0][-1]['content'])
+        self.assertIn('"강원,충북"을 넣습니다', self.calls[-1][1].system_note)
 
     def test_the_daily_report_is_sent_every_day_even_when_nothing_is_new(self):
         kim = self.client()
@@ -144,15 +157,16 @@ class AgentMainTests(unittest.TestCase):
                                                None, lambda file_id: False))
         self.answer = '새 소식 없음'
         sent = len(self.sent)
-        made = self.tick('2026-12-01T10:01')
+        # 날짜는 오늘과 겹치지 않게 둔다(첫 만남의 첫 보고가 그날 몫이 되어, 오늘 날짜로 돌리면 정해진 보고를 다시 하지 않는다)
+        made = self.tick('2027-01-11T10:01')
         self.assertIn(('kim', '데일리 보고'), made)
         order = next(messages[-1]['content'] for messages, _ in reversed(self.calls) if '데일리 보고를 쓸 차례' in messages[-1]['content'])
         self.assertTrue('양자 과제 · 매일 10:00' in order and '강원 드론 실증 사업 · 마감 2026-12-12 · 1/2 준비함' in order and '"새 소식 없음"으로 끝내지 말고' in order, order)
-        self.assertEqual(self.sent[sent][1], '데일리 보고 · 12월 1일 — 새 소식 없음')         # 알릴 것이 없어도 메일은 간다
+        self.assertEqual(self.sent[sent][1], '데일리 보고 · 1월 11일 — 새 소식 없음')         # 알릴 것이 없어도 메일은 간다
         self.assertEqual(self.thread(kim)[-1]['content'], '새 소식 없음')
         # 메일 받기를 끄면 대화에만 올린다
         kim.post('/api/account', json={'action': 'mail', 'on': False}, headers=API)
-        self.tick('2026-12-02T10:01')
+        self.tick('2027-01-12T10:01')
         self.assertEqual((len(self.sent), self.thread(kim)[-1].get('mailed')), (sent + 1, None))
 
     def test_the_first_report_from_start_counts_as_that_days_report_once_its_time_has_passed(self):
@@ -194,7 +208,7 @@ class AgentMainTests(unittest.TestCase):
         kim = self.client()
         _, events = self.ask(kim, '드론 공고')
         flow = [':'.join([event['type'], *([event['stage']] if event['type'] == 'stage' else [event['name']] if 'name' in event else [])]) for event in events]
-        self.assertEqual(flow, ['stage:writing', 'delta', 'reset', 'tool_call:search_notices', 'tool_result:search_notices', 'tool_call:get_notice',
+        self.assertEqual(flow, ['conversation', 'stage:writing', 'delta', 'reset', 'tool_call:search_notices', 'tool_result:search_notices', 'tool_call:get_notice',
                                 'tool_result:get_notice', 'stage:thinking', 'tool_call:review_all', 'stage:checking', 'tool_result:review_all', 'stage:thinking',
                                 'stage:writing', 'delta', 'delta', 'answer', 'done'])
         stamped = [event for event in events if event['type'] in ('tool_call', 'tool_result')]
@@ -276,7 +290,7 @@ class AgentMainTests(unittest.TestCase):
         self.make = [('send_mail', {'subject': '수소 공고 정리', 'body': '**수소 실증** 공고가 있습니다[1].', 'to': 'evil@example.org'})]
         self.ask(kim, '수소 공고 정리해서 메일로 줘')                                 # 보통 대화
         self.assertFalse(self.result.is_error, self.result.text)
-        self.assertNotIn('save_task', [spec['function']['name'] for spec in self.calls[-1][1].specs()])
+        self.assertIn('save_task', [spec['function']['name'] for spec in self.calls[-1][1].specs()])      # 모든 대화가 에이전트 대화처럼 일을 맡는다
         to, subject, page, plain = self.sent[-1]
         self.assertEqual((to, subject), ('kim@example.org', '수소 공고 정리'))
         self.assertTrue('https://www.bizinfo.go.kr/a?id=9' in page and '<strong>수소 실증</strong>' in page and '출처' in plain)
@@ -311,12 +325,13 @@ class AgentMainTests(unittest.TestCase):
         self.settle(kim)
         self.ask(kim, '드론 실증 사업 알려줘')
         self.ask(kim, '드론 실증 과제는?')
-        self.topics = [{'topic': '드론 실증', 'kind': '공고', 'conditions': ''}, {'topic': 'ai · sw', 'kind': '공고', 'conditions': ''},
+        self.topics = [{'topic': '드론 실증', 'kind': '공고', 'conditions': ''}, {'topic': '인공 지능', 'kind': '공고', 'conditions': ''},
                        {'topic': '아주 긴 주제 ' * 10, 'kind': '공고', 'conditions': ''}]
         self.tick('2026-12-01T10:01')
         self.assertEqual(len(self.asked), 1)
         state = self.state(kim)
-        self.assertEqual(state['tasks'][0]['topics'], ['AI·SW', '드론 실증'])                    # 이미 있는 것(띄어쓰기·대소문자만 다른 것)·너무 긴 것은 빼고
+        self.assertEqual(state['tasks'][0]['topics'], ['인공지능', '드론 실증'])                  # 이미 있는 것(같은 분야의 다른 표기)·너무 긴 것은 빼고
+        self.assertEqual(kim.get('/api/me').json()['tags'], ['인공지능', '드론 실증'])             # 관심 분야 태그에도 더해진다
         self.assertEqual(state['tasks'][0]['added'], ['드론 실증'])                              # 스스로 더한 것은 따로 알려 준다
         added = self.thread(kim)[-1]
         self.assertEqual((added['role'], added['added_topic'], added['content']),
@@ -333,24 +348,25 @@ class AgentMainTests(unittest.TestCase):
         # 모델은 added 를 고치지 못하고, 주제를 고쳐도 남은 것은 그대로다
         model_desk = tasks.Desk(lambda: self.database().tasks('kim'), lambda task: self.database().save_task('kim', task), lambda task_id: None)
         daily_id = state['tasks'][0]['id']
-        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['AI·SW', '드론 실증', '수소'], 'added': ['AI·SW', '수소']}))
-        self.assertEqual([(task['topics'], task['added']) for task in self.state(kim)['tasks']], [(['AI·SW', '드론 실증', '수소'], ['드론 실증'])])
-        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['AI·SW', '드론 실증']}))
+        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['인공지능', '드론 실증', '수소'], 'added': ['인공지능', '수소']}))
+        self.assertEqual([(task['topics'], task['added']) for task in self.state(kim)['tasks']], [(['인공지능', '드론 실증', '수소'], ['드론 실증'])])
+        asyncio.run(model_desk.call('save_task', {'task_id': daily_id, 'topics': ['인공지능', '드론 실증']}))
         self.assertEqual(self.post(kim, action='clear').json()['tasks'][0]['added'], ['드론 실증'])       # 대화를 비워도 남는다
         # 빼면 다시 더하지 않는다
         self.assertEqual(self.post(kim, action='topic_remove', topic='없는 주제').status_code, 404)
         removed = self.post(kim, action='topic_remove', topic='드론  실증').json()
-        self.assertEqual((removed['tasks'][0]['topics'], removed['tasks'][0]['added']), (['AI·SW'], []))
+        self.assertEqual((removed['tasks'][0]['topics'], removed['tasks'][0]['added'], kim.get('/api/me').json()['tags']), (['인공지능'], [], ['인공지능']))
         self.assertEqual(self.database().tasks('kim')[0]['added'], [])
         self.ask(kim, '드론 실증 또 알려줘')
         self.tick('2026-12-02T10:01')
-        self.assertTrue('드론 실증' in self.asked[-1][1] and self.state(kim)['tasks'][0]['topics'] == ['AI·SW'])
+        self.assertTrue('드론 실증' in self.asked[-1][1] and self.state(kim)['tasks'][0]['topics'] == ['인공지능'])
 
     # ── 지우기 ──
     def test_agent_history_can_be_deleted_one_message_all_messages_or_everything(self):
         kim = self.client()
-        self.post(kim, action='start', fields=['드론'], region='강원')
+        self.post(kim, action='start', tags=['드론'], region='강원', applicant='법인 중소기업')
         self.settle(kim)
+        self.post(kim, action='note_save', text='마감 지난 공고는 빼 줘')
         desk = self.state(kim)['conversation_id']
         self.ask(kim, '첫 질문', desk)
         plain = self.ask(kim, '보통 대화')[1][-1]['conversation_id']
@@ -378,8 +394,10 @@ class AgentMainTests(unittest.TestCase):
         self.assertEqual((reset['started'], reset['tasks'], reset['notes'], reset['checklists'], reset['mail']), (False, [], [], [], False))
         self.assertNotEqual(reset['conversation_id'], desk)
         self.assertEqual([entry['id'] for entry in kim.get('/api/conversations').json()['conversations']], [reset['conversation_id']])
-        self.assertEqual((kim.get(f'/api/files/{uploaded["id"]}').status_code, kim.get('/api/me').json()['conditions']['region']), (404, ''))
+        self.assertEqual((kim.get(f'/api/files/{uploaded["id"]}').status_code, kim.get('/api/me').json()['conditions']['region']), (404, []))
         self.assertEqual((database.profile('kim').get('mail_off'), kim.get('/api/account').json()['mail'], kim.get('/api/me').status_code), (True, False, 200))
+        profile = kim.get('/api/profile').json()                                          # 내 정보(관심 분야·기업 정보)도 지워진다
+        self.assertEqual((profile['tags'], profile['company']['applicant']), ([], ''))
         # 서버를 다시 띄워도 지운 것은 돌아오지 않는다
         self.make_app()
         kim = self.client()
@@ -411,8 +429,8 @@ class HelperTests(unittest.TestCase):
                           tasks.subject({'title': '양자'}, '2026-12-01', '첫 줄')), ('데일리 보고 · 12월 1일 — 새 소식 없음', '데일리 보고 · 12월 1일', '양자 · 12월 1일'))
 
     def test_task_shapes(self):
-        daily = tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily', 'topics': ['AI·SW', ' AI·SW ', '', '드론'], 'notify': 'new', 'date': '2027-01-01'})
-        self.assertEqual((daily['kind'], daily['topics'], daily['notify'], daily['date']), ('daily', ['AI·SW', '드론'], 'always', ''))
+        daily = tasks.clean({'title': '데일리 보고', 'what': 'w', 'kind': 'daily', 'topics': ['AI·SW', ' 인공지능 ', '', '드론'], 'notify': 'new', 'date': '2027-01-01'})
+        self.assertEqual((daily['kind'], daily['topics'], daily['notify'], daily['date']), ('daily', ['인공지능', '드론'], 'always', ''))
         self.assertEqual(tasks.clean({'topics': ['x']}, daily)['topics'], ['x'])
         self.assertEqual(tasks.clean({'what': 'w', 'kind': 'daily'}, {**daily, 'kind': ''})['kind'], '')        # 고칠 때는 종류가 바뀌지 않는다
         plain = tasks.clean({'what': 'w', 'topics': ['x'], 'kind': 'weird'})
@@ -432,7 +450,7 @@ class HelperTests(unittest.TestCase):
         known = {**daily, 'added': ['드론', '없어진 주제']}
         self.assertEqual(tasks.shown(known)['added'], ['드론'])
         self.assertEqual(tasks.clean({'topics': ['AI·SW']}, known)['added'], [])         # 주제를 빼면 함께 빠진다
-        self.assertEqual(tasks.clean({'topics': ['드 론', 'x']}, known)['added'], ['드 론'])
+        self.assertEqual(tasks.clean({'topics': ['드 론', 'x']}, known)['added'], ['드론'])     # 정해 둔 분야는 그 이름으로
         running = {**daily, 'last': {'status': 'done', 'at': 5.0}, 'last_now': {'status': 'running', 'at': 9.0}}
         self.assertEqual((tasks.shown(running, True)['started'], tasks.shown(running)['started']), (9.0, None))
         self.assertEqual(tasks.shown({**daily, 'last': {'status': 'running', 'at': 7.0}}, True)['started'], 7.0)

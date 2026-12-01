@@ -301,9 +301,11 @@ def build_xlsx(sheets: Any) -> bytes:
             cell.font, cell.fill = Font(name=FONT, bold=True), PatternFill('solid', fgColor='EDEDED')
             cell.alignment, cell.border = Alignment(horizontal='center', vertical='center', wrap_text=True), Border(bottom=edge, top=edge, left=edge, right=edge)
         widths = [len(str(column)) for column in columns]
+        # text_columns: 숫자처럼 보여도 글로 둘 열의 번호(0 부터). 과제 번호 같은 식별 번호가 숫자(쉼표 붙은 금액 모양)로 바뀌지 않게
+        keep = {index for index in sheet.get('text_columns') or [] if isinstance(index, int) and not isinstance(index, bool)}
         for r, row in enumerate(rows, 2):
             for c, raw in enumerate(row[:len(columns)], 1):
-                value = _value(raw)
+                value = ('' if raw is None else _text(raw, 4000).strip()) if c - 1 in keep else _value(raw)
                 cell = page.cell(row=r, column=c)
                 cell.value = value
                 if isinstance(value, str):
@@ -317,8 +319,10 @@ def build_xlsx(sheets: Any) -> bytes:
                     cell.font, cell.number_format = Font(name=FONT), '#,##0' if isinstance(value, int) and abs(value) >= 10000 else 'General'
                 cell.border = Border(bottom=edge, top=edge, left=edge, right=edge)
                 widths[c - 1] = max(widths[c - 1], min(len(str(value)), 60))
+        fixed = sheet.get('widths') if isinstance(sheet.get('widths'), list) else []     # 열마다 정해 둔 너비(글자 수, 없으면 내용으로 잡는다)
         for c, width in enumerate(widths, 1):                         # 한글은 폭이 넓어 넉넉히 잡는다
-            page.column_dimensions[get_column_letter(c)].width = min(max(width * 1.7 + 2, 8), 70)
+            chosen = fixed[c - 1] if c <= len(fixed) and isinstance(fixed[c - 1], (int, float)) and not isinstance(fixed[c - 1], bool) and fixed[c - 1] > 0 else None
+            page.column_dimensions[get_column_letter(c)].width = min(chosen, 100) if chosen else min(max(width * 1.7 + 2, 8), 70)
         page.freeze_panes = 'A2'
         if rows:
             page.auto_filter.ref = f'A1:{get_column_letter(len(columns))}{len(rows) + 1}'

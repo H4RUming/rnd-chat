@@ -1,4 +1,4 @@
-// 회원가입 신청 화면: 세 칸을 확인해 보내고, 받았으면 "검토 뒤 등록된다"는 안내로 바꾼다. 바로 가입되지 않는다.
+// 회원가입 신청 화면: 세 칸을 확인해 보내고, 메일로 받은 확인 코드를 넣으면 "검토 뒤 등록된다"는 안내로 바꾼다. 바로 가입되지 않는다.
 (function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -21,6 +21,43 @@
 
   for (const field of Object.keys(inputs)) inputs[field].addEventListener('input', () => { mark(field, ''); whole(''); });
 
+  // ── 메일 주소 확인: 받은 코드를 넣어야 신청이 접수된다 ──
+  const code = $('code');
+  let applied = '';
+  const finished = (from) => {
+    from.hidden = true;
+    $('done').hidden = false;
+    $('done').querySelector('a').focus();
+  };
+  const tell = (message) => {
+    code.closest('.field').classList.toggle('bad', Boolean(message));
+    code.setAttribute('aria-invalid', message ? 'true' : 'false');
+    $('codehelp').textContent = message || '';
+    $('codehelp').hidden = !message;
+  };
+  code.addEventListener('input', () => tell(''));
+  $('verify').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const value = code.value.trim();
+    if (!value) { tell('확인 코드를 입력하세요.'); return code.focus(); }
+    $('verifygo').disabled = true;
+    $('verifylabel').textContent = '확인하는 중';
+    $('progress').hidden = false;
+    let status = 0, reply = {};
+    try {
+      const response = await fetch('/api/signup', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Requested-With': 'rnd-chat'},
+                                                   body: JSON.stringify({username: applied, code: value}), credentials: 'same-origin'});
+      status = response.status;
+      reply = await response.json();
+    } catch (error) { /* 아래에서 알린다 */ }
+    $('verifygo').disabled = false;
+    $('verifylabel').textContent = '확인';
+    $('progress').hidden = true;
+    if (status === 200 && reply.ok) return finished($('verify'));
+    tell(reply.error || '확인하지 못했습니다. 잠시 뒤 다시 해 보세요.');
+    code.focus();
+  });
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     whole('');
@@ -37,12 +74,15 @@
       reply = await response.json();
     } catch (error) { /* 아래에서 알린다 */ }
     busy(false);
-    if (status === 200 && reply.ok) {
+    if (status === 200 && reply.ok && reply.verify) {       // 메일로 확인 코드를 보냈다: 코드를 받는 칸으로 바꾼다
+      applied = values.username;
+      $('sentto').textContent = values.email + ' 로 보낸 코드';
       form.hidden = true;
-      $('done').hidden = false;
-      $('done').querySelector('a').focus();
+      $('verify').hidden = false;
+      code.focus();
       return;
     }
+    if (status === 200 && reply.ok) return finished(form);
     const message = reply.error || '신청을 보내지 못했습니다. 잠시 뒤 다시 해 보세요.';
     if (reply.field && inputs[reply.field]) { mark(reply.field, message); inputs[reply.field].focus(); } else whole(message);
   });

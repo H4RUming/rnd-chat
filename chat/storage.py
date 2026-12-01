@@ -229,9 +229,10 @@ class Database:
                                         'ORDER BY created, name', (status, status)).fetchall()
         return [dict(zip(self._ACCOUNT, row)) for row in rows]
 
-    def add_account(self, name: str, email: str, password_hash: str, now: float) -> None:
-        self._connection.execute("INSERT INTO accounts (name, email, password_hash, status, created) VALUES (?, ?, ?, 'pending', ?)",
-                                 (name, email, password_hash, now))
+    def add_account(self, name: str, email: str, password_hash: str, now: float, verified: float = 0) -> None:
+        """verified: 신청할 때 메일 주소를 확인한 때(확인하지 않았으면 0)."""
+        self._connection.execute("INSERT INTO accounts (name, email, password_hash, status, created, verified) VALUES (?, ?, ?, 'pending', ?, ?)",
+                                 (name, email, password_hash, now, verified))
         self._connection.commit()
 
     def activate_account(self, name: str, now: float) -> bool:

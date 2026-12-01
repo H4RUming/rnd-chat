@@ -55,6 +55,18 @@
     <a class="alt" href="/login">로그인</a>
   </form>
 
+  <form id="verify" class="pane" autocomplete="off" novalidate hidden>
+    <svg class="logo" aria-hidden="true"><use href="#i-logo"/></svg>
+    <h1 class="sr-only">메일 주소 확인</h1>
+    <div class="field">
+      <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder=" " maxlength="6" spellcheck="false" aria-describedby="sentto codehelp" required>
+      <label for="code">확인 코드</label>
+    </div>
+    <p id="codehelp" class="help" hidden></p>
+    <p id="sentto" class="review"></p>
+    <button id="verifygo" class="go" type="submit"><span class="spinner" aria-hidden="true"></span><span id="verifylabel">확인</span></button>
+    <a class="alt" href="/signup">다시 신청</a>
+  </form>
   <section id="done" class="pane done" hidden>
     <span class="done-mark" aria-hidden="true"><svg><use href="#i-check"/></svg></span>
     <h2>신청을 받았습니다</h2>

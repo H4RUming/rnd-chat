@@ -5,7 +5,7 @@ const API_HEADERS = {'Content-Type': 'application/json', 'X-Requested-With': 'rn
 const SVG = 'http://www.w3.org/2000/svg';
 const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
-const state = {conversation: null, conversations: [], busy: false, controller: null, limit: 4000, name: '', attachments: [], uploading: 0,
+const state = {conversation: null, conversations: [], fresh: null, limit: 4000, name: '', attachments: [], uploading: 0,      // fresh: 새 대화에서 보낸 답(번호를 받기 전). busy 는 아래 streams 에서
                sources: new Map(),           // sources: 이 대화에서 도구가 찾은 자료(번호 → 자료). 답의 [번호] 가 가리킨다.
                view: null, title: '', kind: '', desk: null,      // view: 메뉴에서 연 화면(search | docs | tools …). 없으면 대화를 보고 있다. desk: 에이전트의 상태
                drawer: null, plan: null, planId: '',         // drawer: 오른쪽에 연 것(desk = 챙기는 것 | plan = 준비할 것), plan: 열어 둔 준비할 것
@@ -21,7 +21,7 @@ const TOOLS = {
   save_task: '맡긴 일 저장', delete_task: '맡긴 일 지우기', save_note: '메모 적기', delete_note: '메모 지우기', lookup_class_code: 'NTIS 분류코드 조회', ntis_status: 'NTIS 연결 확인', create_document: '워드 문서 만들기', create_spreadsheet: '엑셀 파일 만들기',
   edit_document: '문서 고치기', inspect_document: '문서 들여다보기', review_all: '전체 결과 확인', related_terms: 'NTIS 가까운 검색어',
   send_mail: '메일 보내기', run_task_now: '지금 해 보기', ask_user: '물어보기', save_checklist: '준비할 것 정리', search_web: '웹 검색',
-  get_history_requirements: '이력 공고 자격 확인',
+  get_history_requirements: '이력 공고 자격 확인', update_profile: '내 정보 저장',
 };
 // 답을 기다리는 동안의 진행 줄: 도구 → 지금 하는 일
 const STAGES = {
@@ -32,10 +32,9 @@ const STAGES = {
   search_projects: 'NTIS 과제 찾는 중', count_projects: 'NTIS 과제 세는 중', get_project: 'NTIS 과제 읽는 중', search_results: 'NTIS 성과 찾는 중',
   count_results: 'NTIS 성과 세는 중', search_reports: 'NTIS 보고서 찾는 중', lookup_term: '용어 찾는 중', related_terms: '검색어 넓히는 중',
   review_all: '전체 결과 확인하는 중', ask_user: '물어볼 것 정리하는 중', save_checklist: '준비할 것 정리하는 중', send_mail: '메일 보내는 중',
-  run_task_now: '맡긴 일 시작하는 중', save_task: '맡긴 일 저장하는 중', delete_task: '맡긴 일 지우는 중', save_note: '메모 적는 중', delete_note: '메모 지우는 중',
+  run_task_now: '맡긴 일 시작하는 중', save_task: '맡긴 일 저장하는 중', delete_task: '맡긴 일 지우는 중', save_note: '메모 적는 중', delete_note: '메모 지우는 중', update_profile: '내 정보 저장하는 중',
   create_document: '문서 만드는 중', create_spreadsheet: '엑셀 만드는 중', edit_document: '문서 고치는 중', inspect_document: '문서 살펴보는 중',
 };
-const FIELDS = ['AI·SW', '디지털헬스', '제조·소부장', '드론', '에너지', '바이오', '콘텐츠', '농식품'];
 const SERVERS = {bizinfo: '진행 중 공고', history: '공고 이력', ntis: 'NTIS 과제·성과', linkreader: '링크·첨부 읽기'};
 const ARGS = {
   query: '검색어', query_text: '검색어', limit: '개수', offset: '건너뛰기', year_from: '시작 연도', year_to: '끝 연도', ministry: '부처', organization: '기관',
@@ -385,7 +384,7 @@ function renderList() {
           const reply = await response.json().catch(() => ({}));
           const plain = state.conversation && state.kind !== 'assistant';
           if (reply.conversations) { state.conversations = reply.conversations; forgetDrafts(new Set(reply.conversations.map((entry) => entry.id))); renderList(); } else loadList();
-          if (plain && !state.busy) openDesk().catch(() => {});
+          if (plain) openDesk().catch(() => {});
         });
         head.append(wipe);
       }
@@ -398,12 +397,23 @@ function renderList() {
     button.classList.toggle('current', button.dataset.view === state.view);
   }
   $('nav-desk').classList.toggle('current', onDesk());
+  paintDeskMark();
+}
+
+function paintDeskMark() {                                  // 메뉴의 에이전트 옆 표시: 맡긴 일을 하는 중이거나 그 대화가 답하는 중이면 돌고, 새 결과가 있으면 점
+  const info = state.desk;
+  if (!info) return;
+  const answering = streams.has(info.conversation_id) && !onDesk();
+  $('deskmark').hidden = !(info.running || answering || state.deskFresh);
+  $('deskmark').classList.toggle('busy', Boolean(info.running || answering));
 }
 
 function conversationRow(item) {
   const open = el('button', {type: 'button', class: 'open', title: item.title, text: item.title || '대화'});
   open.addEventListener('click', () => openConversation(item.id));
   const row = el('div', {class: 'item' + (item.id === state.conversation && !state.view ? ' current' : '')}, open);
+  if (streams.has(item.id)) row.append(el('span', {class: 'live', 'aria-hidden': 'true'}));            // 답하는 중(돌아가는 표시)
+  else if (unread.has(item.id)) row.append(el('span', {class: 'unread', 'aria-hidden': 'true'}));      // 보지 않는 사이에 답이 끝났다
   const rename = iconButton('edit', '제목 바꾸기', () => {
     const input = el('input', {class: 'rename', maxlength: '80', 'aria-label': '대화 제목'});
     input.value = item.title;
@@ -463,6 +473,8 @@ function forgetDrafts(keep) {                               // keep: 남길 대�
 async function loadList() {
   state.conversations = (await (await api('/api/conversations')).json()).conversations;
   forgetDrafts(new Set(state.conversations.map((item) => item.id)));      // 지운 대화의 초안은 남기지 않는다
+  for (const item of state.conversations) if (item.running && !streams.has(item.id)) resumeStream(item.id);      // 새로고침 전·다른 창에서 시작한 답
+  for (const id of unread) if (!state.conversations.some((item) => item.id === id)) unread.delete(id);
   renderList();
 }
 
@@ -485,6 +497,9 @@ function scrollDown(force) {
 }
 
 function clearThread() {
+  for (const rec of [...streams.values(), state.fresh]) {   // 그리던 답은 화면에서만 뗀다(받기는 뒤에서 이어진다)
+    if (rec && rec.ui) { rec.ui.close(); rec.ui = null; }
+  }
   $('thread').replaceChildren();
   document.body.classList.add('empty');
   hideCard(true);
@@ -584,7 +599,7 @@ function addAssistant(message, index, auto) {
   for (const step of message.steps || []) { addStep(view, step); finishStep(view, step); }
   if (message.steps && message.steps.length) finishSteps(view, false);
   for (const file of message.files || []) made.append(fileCard(file));
-  if (message.seconds) meta.textContent = metaText(message.seconds, (message.steps || []).length);
+  if (message.seconds) meta.textContent = [metaText(message.seconds, (message.steps || []).length), contextText(message.context)].filter(Boolean).join(' · ');
   if (view.text) { body.append(markdown(view.text)); renderSources(view); addActions(view); }
   paintNext(view);
   return view;
@@ -618,6 +633,8 @@ function paintNext(view) {
   view.next.replaceChildren(...chips);
 }
 
+const kilo = (tokens) => (tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens));      // 152k
+const contextText = (context) => (context && context.tokens > 0 ? `문맥 ${kilo(context.tokens)}` : '');
 const metaText = (seconds, steps) => (Number(seconds) < 60 ? `${Number(seconds).toFixed(1)}초` : tookText(Number(seconds))) + (steps ? ` · 작업 ${steps}단계` : '');      // 1분이 넘으면 "6분 2초"
 
 function exportLink(view, format, name, label) {
@@ -715,7 +732,7 @@ function ensureSteps(view, live) {                          // 작업 단계 묶
   caret.classList.add('caret');
   view.steps = el('details', {class: 'steps' + (live ? ' live empty' : '')},
                   el('summary', null, el('span', {class: 'spinner'}), el('span', {class: 'steps-label', text: live ? '생각하는 중' : '작업 중'}),
-                     el('span', {class: 'steps-detail'}), el('span', {class: 'steps-clock'}), caret), view.stepList);
+                     el('span', {class: 'steps-detail'}), el('span', {class: 'steps-clock'}), el('span', {class: 'steps-context'}), caret), view.stepList);
   if (!live) view.steps.open = true;
   view.steps.firstElementChild.addEventListener('click', (event) => { if (view.steps && view.steps.classList.contains('empty')) event.preventDefault(); });
   view.body.before(view.steps);
@@ -775,21 +792,38 @@ function finishSteps(view, stopped) {                       // 답이 오면 진
   if (mark) mark.replaceWith(icon(stopped ? 'alert' : 'check'));
   setStage(view, `작업 ${count}단계` + (stopped ? ' (중단)' : ''), '');
   view.steps.querySelector('.steps-clock').textContent = '';
+  view.steps.querySelector('.steps-context').textContent = '';
   view.steps.removeAttribute('open');
 }
 
 let opening = 0;
 async function openConversation(id) {
-  if (state.busy) { if (id === state.conversation) setView(null); return; }
+  const showing = currentStream();
+  if (id === state.conversation && showing && showing.ui) {        // 답을 받으며 보고 있는 대화: 다시 그리지 않는다
+    if (state.view) setView(null);
+    closeSidebarOnMobile();
+    return;
+  }
   const ticket = ++opening;                                  // 연달아 열면 마지막 것만 그린다
   const response = await api('/api/conversations/' + encodeURIComponent(id));
   if (ticket !== opening) return;
   if (!response.ok) return loadList();
   const item = await response.json();
-  if (ticket !== opening || state.busy) return;
+  if (ticket !== opening) return;
+  // 답을 받는 중인 대화(다른 창·새로고침 전에 시작한 것 포함): 저장된 글을 그린 뒤 받는 중인 답을 이어 그린다
+  const rec = streams.get(item.id) || (item.running ? resumeStream(item.id) : null);
+  if (rec && !rec.info && !rec.done) {
+    await Promise.race([rec.ready, sleep(5000)]);
+    if (ticket !== opening) return;
+  }
+  if (rec && rec.done) return openConversation(id);         // 기다리는 사이에 끝났다: 저장된 것을 다시 받는다
+  const regenerating = Boolean(rec && rec.info && rec.info.regenerate);
   const same = state.conversation === item.id && !state.view, keep = same ? $('scroll').scrollTop : null, stick = !same || nearBottom();
   if (!same) closeDrawer();
   state.conversation = item.id;
+  state.fresh = null;
+  unread.delete(item.id);
+  remember(item.id);
   loadDraft();
   state.kind = item.kind || '';
   state.view = null;
@@ -801,6 +835,7 @@ async function openConversation(id) {
   if (item.kind === 'assistant') state.added = new Set();
   item.messages.forEach((message, index) => {
     if (item.kind === 'brief' && index === 0) return;          // 브리핑의 머리 글은 사용자가 쓴 것이 아니다
+    if (regenerating && index === item.messages.length - 1) return;      // 다시 만드는 중인 답은 새 답이 대신한다
     if (message.role === 'user') {
       auto = message.auto || null;
       if (auto) last = addAuto(auto, index, item.messages[index + 1]);
@@ -814,15 +849,17 @@ async function openConversation(id) {
   });
   if (last && last.node) addActions(last);
   if (item.kind === 'assistant') {
-    state.agentEmpty = !item.messages.length;
+    state.agentEmpty = !item.messages.length && !rec;
     if (state.desk) {                                                    // 어디까지 그렸고 어디까지 봤는지
       state.deskShown = state.desk.delivered;
       deskSeen(state.desk.delivered);
-      $('deskmark').hidden = !state.desk.running;
+      state.deskFresh = false;
     }
     if (firstMeeting()) { $('thread').append(firstCard()); document.body.classList.remove('empty'); }
   }
+  if (rec) { attach(rec); pending = null; }
   if (pending) showQuestion(pending); else hideQuestion();
+  setBusy();
   deskChrome();
   paintWorking();
   closeSidebarOnMobile();
@@ -831,11 +868,13 @@ async function openConversation(id) {
   if (state.drawer === 'desk') paintDrawer();
 }
 
-function newConversation() {
-  if (state.busy) return;
+function newConversation() {                               // 답을 받는 중인 대화가 있어도 새 대화를 연다(그 답은 뒤에서 이어진다)
+  opening++;                                                // 열던 대화가 늦게 와서 덮어 그리지 않게
   closeDrawer();
   hideQuestion();
   state.conversation = null;
+  state.fresh = null;
+  remember('');
   loadDraft();
   state.kind = '';
   state.view = null;
@@ -844,13 +883,14 @@ function newConversation() {
   setTitle('');
   clearThread();
   deskChrome();
+  setBusy();
   closeSidebarOnMobile();
   renderList();
   $('input').focus();
 }
 
-function setBusy(busy) {
-  state.busy = busy;
+function setBusy() {                                        // 입력창의 보내기/중단: 지금 보는 대화가 답을 받는 중일 때만 중단
+  const busy = state.busy;
   $('sendicon').setAttribute('href', busy ? '#i-stop' : '#i-up');
   $('send').setAttribute('aria-label', busy ? '중단' : '보내기');
   $('send').title = busy ? '중단' : '보내기';
@@ -866,31 +906,91 @@ function propose(question) {                               // 예시를 누르�
   input.setSelectionRange(question.length, question.length);
 }
 
-// ── 검색 조건(지역·신청 주체·접수 상태): 입력창 아래 한 줄. 계정에 저장되고 공고를 찾는 질문마다 적용된다 ──
-function renderFilters(open) {                             // open: 다시 그린 뒤에도 열어 둘 창(지역은 전국과 시도를 이어서 고른다)
+// ── 검색 조건(지역·분야·기간): 입력창 아래 한 줄. 계정에 저장되고 공고를 찾는 질문마다 적용된다 ──
+const fieldsLabel = (fields) => (fields.length <= 2 ? fields.join('·') : `${fields[0]} 외 ${fields.length - 1}`);
+const PERIOD_NAMES = {open: '접수 중', '1m': '최근 1개월', '3m': '최근 3개월', '1y': '최근 1년', year: '올해'};
+const periodLabel = (period) => {                           // 서버의 conditions.period_label 과 같다
+  if (period.kind !== 'custom') return PERIOD_NAMES[period.kind] || '접수 중';
+  return period.from && period.to ? `${period.from}~${period.to}` : period.from ? `${period.from}부터` : `${period.to}까지`;
+};
+
+function periodRange(period) {                              // 직접 지정: 시작일 ~ 끝일(공고 등록일) + 적용
+  const today = dayKey(new Date());
+  const start = el('input', {type: 'date', 'aria-label': '시작일', max: today}), end = el('input', {type: 'date', 'aria-label': '끝일', max: today});
+  start.value = period.kind === 'custom' ? period.from || '' : '';
+  end.value = period.kind === 'custom' ? period.to || '' : '';
+  const apply = el('button', {type: 'button', class: 'pill keep solid'}, el('span', {text: '적용'}));
+  const check = () => { apply.disabled = !(start.value || end.value) || Boolean(start.value && end.value && start.value > end.value); };
+  for (const input of [start, end]) input.addEventListener('input', check);
+  check();
+  apply.addEventListener('click', () => { state.periodDraft = false; setCondition({period: {kind: 'custom', from: start.value, to: end.value}}, 'period'); });
+  return el('div', {class: 'period-range'}, start, el('span', {class: 'dash', text: '~'}), end, apply);
+}
+const regionsOf = (now) => (Array.isArray(now && now.region) ? now.region : now && now.region ? [now.region] : []);      // 예전 모양(한 지역)도 받는다
+const regionLabel = (now) => {                              // 검색 조건 줄의 지역: 전국 | 강원·충북 · 전국 포함 | 서울·부산 외 3
+  const list = regionsOf(now);
+  if (!list.length) return '전국';
+  return (list.length > 3 ? `${list.slice(0, 2).join('·')} 외 ${list.length - 2}` : list.join('·')) + (now.nationwide ? ' · 전국 포함' : '');
+};
+
+// 켜고 끄는 줄(글 + 스위치). 줄 전체가 하나의 스위치다
+function switchRow(text, on, disabled, change) {
+  const row = el('button', {type: 'button', class: 'switchrow', role: 'switch', 'aria-checked': String(Boolean(on))}, el('span', {text}), el('span', {class: 'switch', 'aria-hidden': 'true'}));
+  row.disabled = Boolean(disabled);
+  row.addEventListener('click', () => change(!on));
+  return row;
+}
+
+function renderFilters(open) {                             // open: 다시 그린 뒤에도 열어 둘 창(지역은 여러 시도를 이어서 고른다)
   const box = $('filters'), now = state.conditions, choices = state.choices;
   if (!now || !choices) return box.replaceChildren();
-  const one = (key) => (value, name) => ({name, on: now[key] === value, pick: () => setCondition({[key]: value})});
+  if (open === undefined) open = (box.querySelector('.filter-menu:not([hidden])') || {dataset: {}}).dataset.key;      // 상태를 다시 받아 그려도 열어 둔 창은 그대로
+  if (open !== 'period') state.periodDraft = false;        // 직접 지정을 열어 두고 적용하지 않은 채 닫았으면 버린다
+  const picked = regionsOf(now);
+  const buttons = () => [...box.querySelectorAll('button')];
+  const focused = box.contains(document.activeElement) ? buttons().indexOf(document.activeElement) : -1;      // 다시 그려도 누른 단추에 초점을 둔다
+  // 시도는 여럿 고를 수 있다. 전국(지역 제한이 없는 공고)은 시도 목록과 따로 둔 스위치로, 처음부터 켜져 있고 시도를 고른 뒤에만 끌 수 있다
+  const flip = (name) => {
+    const region = choices.regions.filter((other) => (other === name ? !picked.includes(name) : picked.includes(other)));
+    setCondition(region.length ? {region} : {region, nationwide: true}, 'region');
+  };
+  // 분야: 내 정보의 관심 분야 가운데 여럿. 관심 분야가 없으면 내 정보로 가는 단추만
+  const tags = state.tags || [], fields = (now.fields || []).filter((field) => tags.includes(field));
+  const toggleField = (tag) => setCondition({fields: tags.filter((other) => (other === tag ? !fields.includes(tag) : fields.includes(other)))}, 'fields');
+  const toProfile = (text) => {
+    const go = el('button', {type: 'button', class: 'menu-link'}, icon(tags.length ? 'edit' : 'plus'), el('span', {text}));
+    go.addEventListener('click', () => { for (const menu of document.querySelectorAll('.menu')) menu.hidden = true; setView('profile'); });
+    return go;
+  };
+  // 기간: 접수 중(기본) | 최근 1개월·3개월·1년 | 올해(등록일 기준, 마감 포함) | 직접 지정(시작일~끝일)
+  const period = now.period || {kind: 'open'};
+  const periods = choices.periods || [];
+  const custom = period.kind === 'custom' || state.periodDraft;
   const groups = [
-    // 전국(지역 제한이 없는 공고)은 처음부터 켜져 있다. 시도를 고르면 그 지역 공고와 전국 공고를 함께 찾고, 전국은 그때 끌 수 있다
-    {key: 'region', title: '지역', label: now.region ? now.region + (now.nationwide ? '·전국' : '') : '전국', set: true, options: [
-      {name: '전국', on: now.nationwide, pick: () => { if (now.region) setCondition({nationwide: !now.nationwide}, 'region'); }},
-      ...choices.regions.map((name) => ({name, on: now.region === name,
-                                         pick: () => setCondition(now.region === name ? {region: '', nationwide: true} : {region: name}, 'region')}))]},
-    {key: 'applicant', title: '신청 주체', label: now.applicant || '신청 주체', set: Boolean(now.applicant),
-     options: [one('applicant')('', '전체'), ...choices.applicants.map((name) => one('applicant')(name, name))]},
-    {key: 'closed', title: '접수 상태', label: now.closed ? '마감 포함' : '접수 중', set: true, options: [one('closed')(false, '접수 중'), one('closed')(true, '마감 포함')]},
+    {key: 'region', title: '지역', label: regionLabel(now), set: true, options: choices.regions.map((name) => ({name, on: picked.includes(name), pick: () => flip(name)})),
+     extra: () => switchRow('전국 공고도 포함', now.nationwide || !picked.length, !picked.length, (on) => setCondition({nationwide: on}, 'region'))},
+    {key: 'fields', title: '분야', label: fields.length ? fieldsLabel(fields) : '분야', set: Boolean(fields.length),
+     options: tags.map((tag) => ({name: tag, on: fields.includes(tag), pick: () => toggleField(tag)})),
+     extra: () => toProfile(tags.length ? '관심 분야 고치기' : '관심 분야 추가')},
+    {key: 'period', title: '기간', label: periodLabel(period), set: true,
+     options: periods.map((entry) => ({name: entry.name, on: entry.kind === 'custom' ? custom : period.kind === entry.kind && !state.periodDraft,
+                                       pick: () => {
+                                         if (entry.kind === 'custom') { state.periodDraft = true; renderFilters('period'); return; }
+                                         state.periodDraft = false;
+                                         setCondition({period: {kind: entry.kind, from: '', to: ''}}, 'period');
+                                       }})),
+     extra: () => (custom ? periodRange(period) : '')},
   ];
   box.replaceChildren();
   for (const group of groups) {
     const button = el('button', {type: 'button', class: 'filter' + (group.set ? ' set' : ''), 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-label': `${group.title}: ${group.label}`},
                       el('span', {text: group.label}), icon('chevron'));
-    const menu = el('div', {class: 'menu filter-menu', role: 'menu'}, el('p', {class: 'menu-title', text: group.title}),
+    const menu = el('div', {class: 'menu filter-menu', role: 'menu', 'data-key': group.key}, el('p', {class: 'menu-title', text: group.title}),
                     el('div', {class: 'choices'}, ...group.options.map((choice) => {
-                      const option = el('button', {type: 'button', 'aria-pressed': String(choice.on)}, choice.on ? icon('check') : '', el('span', {text: choice.name}));
+                      const option = el('button', {type: 'button', 'aria-pressed': String(choice.on)}, el('span', {text: choice.name}));
                       option.addEventListener('click', choice.pick);
                       return option;
-                    })));
+                    })), group.extra ? group.extra() : '');
     menu.hidden = true;
     bindMenu(button, menu);
     const place = () => {                                  // 단추 아래(첫 화면) 또는 입력창 위(대화 중)에, 줄 밖으로 나가지 않게
@@ -901,6 +1001,7 @@ function renderFilters(open) {                             // open: 다시 그�
     box.append(button, menu);
     if (open === group.key) { menu.hidden = false; button.setAttribute('aria-expanded', 'true'); place(); }
   }
+  if (focused >= 0 && buttons()[focused] && !buttons()[focused].closest('[hidden]')) buttons()[focused].focus({preventScroll: true});
 }
 
 async function setCondition(changes, open) {
@@ -928,7 +1029,7 @@ function updateSend() {
 async function regenerate(view) {
   if (state.busy || !state.conversation) return;
   view.node.remove();
-  await run({conversation_id: state.conversation, regenerate: true});
+  await run({conversation_id: state.conversation, regenerate: true}, {regenerate: true});
 }
 
 async function ask(question) {
@@ -939,21 +1040,177 @@ async function ask(question) {
   renderAttachments();
   const first = $('thread').querySelector('.first');          // 첫 만남 카드 대신 말로 시작했다
   if (first) first.remove();
-  const sent = addUser(question, attached);
-  await run({message: question, conversation_id: state.conversation, attachments: attached.map((file) => file.id)}, sent);
+  await run({message: question, conversation_id: state.conversation, attachments: attached.map((file) => file.id)}, {question, files: attached});
 }
 
-async function run(payload, sent) {                          // sent: 이 질문의 말풍선(번호가 붙으면 지우기 단추를 단다)
-  setBusy(true);
+// ── 답 받기: 대화마다 따로 받는다. 다른 대화로 옮겨도 서버는 답을 계속 만들고, 돌아오거나 새로고침하면 처음부터 다시 받아 이어 그린다 ──
+// 받는 중인 답(rec): {id, payload, info(질문·첨부·카드 답·다시 생성), events(받은 것 전부), ui(지금 화면에 그리는 중이면), done, ...}
+const streams = new Map();                                  // 대화 id → 받는 중인 답
+const unread = new Set();                                   // 보지 않는 사이에 끝난 대화(목록 줄에 점)
+const ENDS = ['done', 'error', 'stopped'];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function currentStream() { return (state.conversation ? streams.get(state.conversation) : state.fresh) || null; }
+function remember(id) {                                     // 이 창에서 보던 대화(새로고침하면 답을 받던 그 대화로 돌아간다)
+  try { if (id) sessionStorage.setItem('open', id); else sessionStorage.removeItem('open'); } catch { /* 무시 */ }
+}
+Object.defineProperty(state, 'busy', {get: () => Boolean(currentStream())});      // 지금 보는 대화가 답을 받는 중인지(다른 대화는 상관없다)
+
+function makeStream(payload, info, resumed) {
+  const rec = {id: null, payload, info: info || null, events: [], ui: null, done: false, resumed: Boolean(resumed), startedAt: performance.now(),
+               stopWanted: false, kind: '', checklist: ''};
+  rec.ready = new Promise((resolve) => { rec.resolveReady = resolve; });     // 첫 이벤트(대화 id·질문)를 받으면
+  return rec;
+}
+
+async function run(payload, info) {                         // info: 화면에 먼저 그릴 질문 {question, files} | {answers} | {regenerate}
+  const rec = makeStream(payload, info);
+  rec.kind = state.kind;
+  if (payload.conversation_id) { rec.id = payload.conversation_id; streams.set(rec.id, rec); } else state.fresh = rec;
+  attach(rec);
+  setBusy();
+  renderList();
   if (state.saving) await state.saving;                     // 방금 바꾼 조건이 저장된 뒤에 보낸다
+  await follow(rec, () => api('/api/chat', {method: 'POST', headers: API_HEADERS, body: JSON.stringify(payload)}));
+}
+
+function resumeStream(id) {                                 // 다른 창이나 새로고침 전에 시작한 답: 처음부터 다시 받는다
+  if (streams.has(id)) return streams.get(id);
+  const rec = makeStream(null, null, true);
+  rec.id = id;
+  streams.set(id, rec);
+  follow(rec, () => api('/api/chat/stream?conversation_id=' + encodeURIComponent(id)));
+  return rec;
+}
+
+async function follow(rec, request, tries = 0) {             // 이벤트를 받아 모은다. 연결만 끊겼으면 다시 붙는다(서버는 답을 계속 만든다)
+  let ended = false;
+  try {
+    const response = await request();
+    if (!response.ok) {
+      if (rec.resumed && response.status === 404) return settle(rec, null, true);      // 그사이 끝났다: 저장된 대화를 보면 된다
+      return settle(rec, {type: 'error', message: (await response.json().catch(() => ({}))).error || '요청이 실패했습니다.', refused: true});
+    }
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let pending = '';
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, {stream: true});
+      let cut;
+      while ((cut = pending.indexOf('\n\n')) >= 0) {
+        const chunk = pending.slice(0, cut);
+        pending = pending.slice(cut + 2);
+        if (!chunk.startsWith('data: ')) continue;
+        const event = JSON.parse(chunk.slice(6));
+        receive(rec, event);
+        if (ENDS.includes(event.type)) ended = true;
+      }
+    }
+  } catch (error) {
+    if (error.message === 'login') return;
+  }
+  if (ended || rec.done) return settle(rec);
+  if (rec.id && tries < 5) {
+    await sleep(1000 * (tries + 1));
+    if (rec.done) return;
+    restart(rec);
+    return follow(rec, () => api('/api/chat/stream?conversation_id=' + encodeURIComponent(rec.id)), tries + 1);
+  }
+  settle(rec, {type: 'error', message: '연결이 끊겼습니다. 다시 시도해 주세요.'});
+}
+
+function restart(rec) {                                     // 다시 붙으면 서버가 처음부터 다시 보낸다: 받은 것과 그린 것을 비운다
+  rec.events = [];
+  rec.resumed = true;
+  if (rec.ui) { rec.ui.remove(); rec.ui = null; attach(rec); }
+}
+
+function receive(rec, event) {
+  if (event.type === 'conversation') {
+    rec.info = {...(rec.info || {}), ...event};
+    rec.kind = event.kind || '';
+    if (rec.resumed && typeof event.elapsed === 'number') rec.startedAt = performance.now() - event.elapsed * 1000;
+    if (!rec.id) {                                           // 새 대화에 번호가 붙었다
+      rec.id = event.id;
+      streams.set(rec.id, rec);
+      if (state.fresh === rec) {
+        state.fresh = null;
+        if (rec.ui) {                                        // 아직 보고 있다: 답을 기다리며 쓰던 글을 그 대화의 초안으로 옮긴다
+          try { localStorage.removeItem(draftKey()); } catch { /* 무시 */ }
+          state.conversation = rec.id;
+          remember(rec.id);
+          saveDraft();
+          setTitle(event.title);
+        }
+      }
+      if (!state.conversations.some((item) => item.id === rec.id)) state.conversations.unshift({id: rec.id, title: event.title, updated: Date.now() / 1000, kind: rec.kind});
+      if (rec.stopWanted) stopStream(rec);
+      renderList();
+    }
+    rec.resolveReady();
+  } else if (event.type === 'checklist' && event.checklist && event.checklist.id) {
+    rec.checklist = event.checklist.id;
+    noteChecklist(event.checklist);
+  }
+  rec.events.push(event);
+  if (rec.ui) rec.ui.apply(event);
+}
+
+function settle(rec, event, quiet) {                         // 답이 끝났다(다 받음 · 실패 · 멈춤)
+  if (rec.done) return;
+  if (event) { rec.events.push(event); if (rec.ui) rec.ui.apply(event); }
+  const last = rec.events[rec.events.length - 1] || {};
+  rec.done = true;
+  rec.resolveReady();
+  if (rec.id && streams.get(rec.id) === rec) streams.delete(rec.id);
+  if (state.fresh === rec) state.fresh = null;
+  const shown = Boolean(rec.ui);
+  if (rec.ui) rec.ui.close();
+  rec.ui = null;
+  if (last.dropped) {                                        // 새 대화가 답을 못 얻어 서버가 자리를 거뒀다
+    state.conversations = state.conversations.filter((item) => item.id !== rec.id);
+    if (state.conversation === rec.id) { state.conversation = null; remember(''); }      // 다시 보내면 새 대화로 간다
+  } else if (!shown && rec.id && state.conversation === rec.id && !state.view) {
+    openConversation(rec.id).catch(() => {});                // 열던 중에 끝났다: 저장된 것을 다시 그린다
+  } else if (!shown && rec.id && !quiet) {
+    unread.add(rec.id);
+    if (rec.id === (state.desk && state.desk.conversation_id)) state.deskFresh = true;
+  }
+  setBusy();
+  renderList();
+  loadList().catch(() => {});
+  if (rec.kind === 'assistant' || rec.checklist) watchDesk().catch(() => {});     // 일·메모·준비할 것이 바뀌었을 수 있다
+  if (shown && rec.id === state.conversation && !state.view) { if (document.body.classList.contains('asking')) focusQuestion(); else $('input').focus(); }
+}
+
+async function stopStream(rec) {                             // 이 대화의 답만 멈춘다(서버가 "멈춤"을 보내면 화면이 접힌다)
+  if (!rec || rec.done) return;
+  if (!rec.id) { rec.stopWanted = true; return; }          // 번호를 받으면 바로 멈춘다
+  await postJson('/api/chat/stop', {conversation_id: rec.id});
+}
+
+function retryPayload(rec) {                                 // 저장되지 않은 질문을 같은 내용으로 다시 보낼 요청
+  if (rec.payload) return rec.payload;
+  const info = rec.info || {};
+  if (info.regenerate) return {conversation_id: rec.id, regenerate: true};
+  if (info.answers || !info.question) return null;           // 카드의 답은 카드에서 다시 고른다
+  return {message: info.question, conversation_id: info.fresh ? null : rec.id, attachments: (info.files || []).map((file) => file.id)};
+}
+
+function attach(rec) {                                      // 이 대화를 보고 있다: 질문과 답 자리를 그리고, 받은 이벤트를 모두 그린 뒤 앞으로 오는 것도 그린다
+  const info = rec.info || {};
   const working = $('working');
   if (working) working.remove();
+  const sent = info.regenerate ? null : info.answers ? addAnswers(info.answers) : addUser(info.question || '', info.files || []);
   const view = addAssistant();
   view.node.classList.add('pending');
-  const started = performance.now(), clock = el('span', {class: 'clock'});
-  let buffer = '', scheduled = false, calls = 0, finished = false;
+  for (const old of $('thread').querySelectorAll('.regenerate')) old.remove();      // 답을 받는 동안은 앞선 답을 다시 만들지 않는다
+  const clock = el('span', {class: 'clock'});
+  let buffer = '', scheduled = false, calls = 0, finished = false, replaying = true;
   // 진행 줄: 지금 하는 일 · 대상 · 전체 시간 · 단계 수. 한 단계가 1분을 넘기면 한 번만 짧게 알린다
-  const live = {kind: 'thinking', label: '생각하는 중', since: performance.now(), hinted: false, queued: false, step: null, stepAt: null, stepClient: 0};
+  const live = {kind: 'thinking', label: '생각하는 중', since: performance.now(), hinted: false, queued: false, step: null, stepAt: null, stepClient: 0, context: null, seconds: null};
+  // 답이 끝난 뒤의 머리 줄: 걸린 시간 · 작업 단계 · 마지막 모델 호출이 읽은 문맥
+  const showMeta = () => { view.meta.textContent = [metaText(live.seconds, calls), contextText(live.context)].filter(Boolean).join(' · '); };
   ensureSteps(view, true);
   const stage = (kind, label, detail) => {
     Object.assign(live, {kind, label, since: performance.now()});
@@ -961,7 +1218,7 @@ async function run(payload, sent) {                          // sent: 이 질문
     if (view.hint) { view.hint.remove(); view.hint = null; }
   };
   const tick = () => {
-    const seconds = (performance.now() - started) / 1000;
+    const seconds = (performance.now() - rec.startedAt) / 1000;
     if (clock.isConnected) clock.textContent = `${Math.floor(seconds)}초`;
     if (!view.steps || !view.steps.classList.contains('live') || live.queued) return;
     view.steps.querySelector('.steps-clock').textContent = clockText(seconds) + (calls ? ` · ${calls}단계` : '');
@@ -991,8 +1248,15 @@ async function run(payload, sent) {                          // sent: 이 질문
     if (stick) scrollDown(true);
   };
   const again = () => {                                     // 저장되지 않은 질문을 같은 내용으로 다시 보낸다
+    const payload = retryPayload(rec);
+    if (!payload) return '';
     const button = el('button', {type: 'button', class: 'pill retry'}, icon('refresh'), el('span', {text: '다시 시도'}));
-    button.addEventListener('click', () => { if (state.busy) return; view.node.remove(); run(payload); });
+    button.addEventListener('click', () => {
+      if (state.busy) return;
+      view.node.remove();
+      if (sent) sent.remove();
+      run(payload, rec.info);
+    });
     return button;
   };
   const fail = (message) => {
@@ -1002,127 +1266,115 @@ async function run(payload, sent) {                          // sent: 이 질문
     view.node.classList.add('failed');
     view.body.replaceChildren(buffer ? markdown(buffer) : '', el('p', {class: 'error'}, icon('alert'), message), again());
   };
-  state.controller = new AbortController();
-  try {
-    const response = await api('/api/chat', {method: 'POST', headers: API_HEADERS, body: JSON.stringify(payload), signal: state.controller.signal});
-    if (!response.ok) return fail((await response.json().catch(() => ({}))).error || '요청이 실패했습니다.');
-    const reader = response.body.getReader(), decoder = new TextDecoder();
-    let pending = '';
-    for (;;) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      pending += decoder.decode(value, {stream: true});
-      let cut;
-      while ((cut = pending.indexOf('\n\n')) >= 0) {
-        const chunk = pending.slice(0, cut);
-        pending = pending.slice(cut + 2);
-        if (!chunk.startsWith('data: ')) continue;
-        const event = JSON.parse(chunk.slice(6));
-        if (live.queued && event.type !== 'queued') {          // 차례가 왔다: 기다림 안내를 거두고 진행 줄을 다시 보인다
-          live.queued = false;
-          if (view.steps) view.steps.hidden = false;
-          if (!buffer) view.body.replaceChildren();
-        }
-        if (event.type === 'queued') {
-          live.queued = true;
-          if (view.steps) view.steps.hidden = true;
-          const cancel = el('button', {type: 'button', class: 'pill retry'}, icon('x'), el('span', {text: '취소'}));
-          cancel.addEventListener('click', () => { if (state.controller) state.controller.abort(); });
-          view.body.replaceChildren(el('p', {class: 'thinking'}, el('span', {class: 'spinner'}), '다른 질문을 처리하고 있어 차례를 기다립니다', clock), cancel);
-        }
-        else if (event.type === 'delta') {
-          buffer += event.text;
-          if (live.kind !== 'writing') stage('writing', '답 쓰는 중');
-          if (!scheduled) { scheduled = true; requestAnimationFrame(paint); }
-        } else if (event.type === 'reset') {
-          buffer = '';
-          view.body.replaceChildren();
-          stage('thinking', '생각하는 중');
-        } else if (event.type === 'stage') {                // 서버가 알려 주는 단계(있으면): 생각 · 답 쓰기 · 전체 확인 · 답 확인
-          if (event.stage === 'writing' && live.kind !== 'writing') stage('writing', '답 쓰는 중');
-          else if (event.stage === 'reviewing' && live.kind !== 'reviewing') stage('reviewing', '답 확인하는 중');     // 쓴 답을 다시 맞춰 보는 중(글은 그대로 보인다)
-          else if (event.stage === 'checking' && live.label !== STAGES.review_all) stage('tool', STAGES.review_all, event.detail ? clip(event.detail) : '');
-          else if (event.stage === 'thinking' && (event.detail || !['result', 'thinking'].includes(live.kind))) stage('thinking', '생각하는 중', event.detail ? clip(event.detail) : '');
-        } else if (event.type === 'sources') {
-          for (const source of event.sources) state.sources.set(source.n, source);
-        } else if (event.type === 'tool_call') {
-          calls++;
-          const stick = nearBottom();
-          live.step = addStep(view, event);
-          live.stepAt = typeof event.at === 'number' ? event.at : null;
-          live.stepClient = performance.now();
-          stage('tool', STAGES[event.name] || `${TOOLS[event.name] || event.name} 중`, stageSubject(event.name, event.arguments));
-          tick();
-          if (!buffer) view.body.replaceChildren();
-          if (stick) scrollDown(true);
-        } else if (event.type === 'file') {
-          const stick = nearBottom();
-          addFile(view, event.file);
-          if (stick) scrollDown(true);
-        } else if (event.type === 'tool_progress') {
-          const running = view.stepList && view.stepList.lastElementChild && view.stepList.lastElementChild.querySelector('.step.running .step-result');
-          const counted = `${event.checked.toLocaleString()} / ${event.total.toLocaleString()}건`;
-          if (running) running.textContent = counted;
-          setStage(view, live.label, counted);
-        } else if (event.type === 'tool_result') {
-          // 단계마다 걸린 시간: 서버 시각(at)이 양쪽에 있으면 그것으로, 아니면 이 화면이 받은 시각으로 잰다
-          event.seconds = typeof event.at === 'number' && live.stepAt !== null ? event.at - live.stepAt : (performance.now() - live.stepClient) / 1000;
-          finishStep(view, event);
-          stage('result', afterResult(event));
-        } else if (event.type === 'ask') {                   // 모델이 물어본다: 답이 끝나면 입력창 자리에 질문 카드를 띄운다
-          view.ask = event.ask || null;
-        } else if (event.type === 'checklist') {             // 준비할 것을 만들거나 고쳤다
-          const summary = event.checklist || {};
-          if (summary.id) {
-            view.checklist = summary.id;
-            paintNext(view);
-            noteChecklist(summary);
-          }
-        } else if (event.type === 'answer') {
-          finished = true;
-          const stick = nearBottom();
-          view.text = event.text || '';
-          finishSteps(view, false);
-          view.node.classList.add('fresh');
-          view.body.replaceChildren(markdown(view.text || '(빈 답)'));
-          renderSources(view);
-          if (event.stopped === 'max_steps') view.body.append(el('p', {class: 'note', text: '조회 횟수 상한에 걸려 여기까지 찾은 내용으로 답했습니다.'}));
-          if (event.stopped === 'length') view.body.append(el('p', {class: 'note', text: '답이 길이 상한에서 끊겼습니다.'}));
-          view.node.classList.remove('pending');
-          view.meta.textContent = metaText((performance.now() - started) / 1000, calls);
-          if (stick) scrollDown(true);
-        } else if (event.type === 'done') {
-          if (state.conversation !== event.conversation_id) {      // 새 대화에 번호가 붙었다: 답을 기다리며 쓰던 글을 그 대화의 초안으로 옮긴다
-            try { localStorage.removeItem(draftKey()); } catch { /* 무시 */ }
-            state.conversation = event.conversation_id;
-            saveDraft();
-          }
-          view.index = event.index;
-          setTitle(state.kind === 'assistant' ? '에이전트' : event.title);
-          addActions(view);
-          paintNext(view);
-          if (sent && typeof event.index === 'number') userActions(sent, event.index - 1);
-          if (state.kind === 'assistant') state.agentEmpty = false;
-          if (view.ask && !view.ask.answered) showQuestion(view.ask);
-        } else if (event.type === 'error') fail(event.message);
-      }
+  const apply = (event) => {
+    if (live.queued && event.type !== 'queued') {           // 차례가 왔다: 기다림 안내를 거두고 진행 줄을 다시 보인다
+      live.queued = false;
+      if (view.steps) view.steps.hidden = false;
+      if (!buffer) view.body.replaceChildren();
     }
-    if (!finished) fail('답을 끝까지 받지 못했습니다. 다시 시도해 주세요.');
-  } catch (error) {
-    if (error.name === 'AbortError') {
+    if (event.type === 'queued') {
+      live.queued = true;
+      if (view.steps) view.steps.hidden = true;
+      const cancel = el('button', {type: 'button', class: 'pill retry'}, icon('x'), el('span', {text: '취소'}));
+      cancel.addEventListener('click', () => stopStream(rec));
+      view.body.replaceChildren(el('p', {class: 'thinking'}, el('span', {class: 'spinner'}), '다른 질문을 처리하고 있어 차례를 기다립니다', clock), cancel);
+    } else if (event.type === 'delta') {
+      buffer += event.text;
+      if (live.kind !== 'writing') stage('writing', '답 쓰는 중');
+      if (!scheduled && !replaying) { scheduled = true; requestAnimationFrame(paint); }
+    } else if (event.type === 'reset') {
+      buffer = '';
+      view.body.replaceChildren();
+      stage('thinking', '생각하는 중');
+    } else if (event.type === 'stage') {                     // 서버가 알려 주는 단계(있으면): 생각 · 답 쓰기 · 전체 확인 · 답 확인
+      if (event.stage === 'writing' && live.kind !== 'writing') stage('writing', '답 쓰는 중');
+      else if (event.stage === 'reviewing' && live.kind !== 'reviewing') stage('reviewing', '답 확인하는 중');     // 쓴 답을 다시 맞춰 보는 중(글은 그대로 보인다)
+      else if (event.stage === 'checking' && live.label !== STAGES.review_all) stage('tool', STAGES.review_all, event.detail ? clip(event.detail) : '');
+      else if (event.stage === 'thinking' && (event.detail || !['result', 'thinking'].includes(live.kind))) stage('thinking', '생각하는 중', event.detail ? clip(event.detail) : '');
+      else if (event.stage === 'compressing' && live.kind !== 'compressing') stage('compressing', '대화 정리하는 중');      // 문맥이 차서 앞선 자료를 줄이는 중
+    } else if (event.type === 'context') {                   // 방금 모델 호출이 읽은 문맥(토큰)과 한도: 진행 줄 끝에, 답이 끝나면 머리 줄에
+      const tokens = Number(event.tokens) || 0, limit = Number(event.limit) || 0;
+      if (tokens > 0) {
+        live.context = {tokens, limit};
+        const meter = view.steps && view.steps.querySelector('.steps-context');
+        if (meter && view.steps.classList.contains('live')) {
+          meter.replaceChildren(contextText(live.context), limit ? el('span', {class: 'of', text: ` / ${kilo(limit)}`}) : '');      // 좁은 화면에서는 한도를 뺀다
+          meter.classList.toggle('hot', Boolean(limit) && tokens / limit > 0.7);
+        }
+        if (live.seconds !== null) showMeta();
+      }
+    } else if (event.type === 'sources') {
+      for (const source of event.sources) state.sources.set(source.n, source);
+    } else if (event.type === 'tool_call') {
+      calls++;
+      const stick = nearBottom();
+      live.step = addStep(view, event);
+      live.stepAt = typeof event.at === 'number' ? event.at : null;
+      // 다시 그릴 때는 서버 시각으로 그 단계가 시작된 때를 맞춘다
+      live.stepClient = replaying && live.stepAt !== null && info.started ? rec.startedAt + (live.stepAt - info.started) * 1000 : performance.now();
+      stage('tool', STAGES[event.name] || `${TOOLS[event.name] || event.name} 중`, stageSubject(event.name, event.arguments));
+      tick();
+      if (!buffer) view.body.replaceChildren();
+      if (stick && !replaying) scrollDown(true);
+    } else if (event.type === 'file') {
+      const stick = nearBottom();
+      addFile(view, event.file);
+      if (stick && !replaying) scrollDown(true);
+    } else if (event.type === 'tool_progress') {
+      const running = view.stepList && view.stepList.lastElementChild && view.stepList.lastElementChild.querySelector('.step.running .step-result');
+      const counted = `${event.checked.toLocaleString()} / ${event.total.toLocaleString()}건`;
+      if (running) running.textContent = counted;
+      setStage(view, live.label, counted);
+    } else if (event.type === 'tool_result') {
+      // 단계마다 걸린 시간: 서버 시각(at)이 양쪽에 있으면 그것으로, 아니면 이 화면이 받은 시각으로 잰다
+      event.seconds = typeof event.at === 'number' && live.stepAt !== null ? event.at - live.stepAt : (performance.now() - live.stepClient) / 1000;
+      finishStep(view, event);
+      stage('result', afterResult(event));
+    } else if (event.type === 'ask') {                       // 모델이 물어본다: 답이 끝나면 입력창 자리에 질문 카드를 띄운다
+      view.ask = event.ask || null;
+    } else if (event.type === 'checklist') {                 // 준비할 것을 만들거나 고쳤다
+      const summary = event.checklist || {};
+      if (summary.id) { view.checklist = summary.id; paintNext(view); }
+    } else if (event.type === 'answer') {
+      finished = true;
+      const stick = nearBottom();
+      view.text = event.text || '';
+      finishSteps(view, false);
+      if (!replaying) view.node.classList.add('fresh');
+      view.body.replaceChildren(markdown(view.text || '(빈 답)'));
+      renderSources(view);
+      if (event.stopped === 'max_steps') view.body.append(el('p', {class: 'note', text: '조회 횟수 상한에 걸려 여기까지 찾은 내용으로 답했습니다.'}));
+      if (event.stopped === 'length') view.body.append(el('p', {class: 'note', text: '답이 길이 상한에서 끊겼습니다.'}));
+      view.node.classList.remove('pending');
+      live.seconds = (performance.now() - rec.startedAt) / 1000;
+      showMeta();
+      if (stick && !replaying) scrollDown(true);
+    } else if (event.type === 'done') {
+      view.index = event.index;
+      setTitle(state.kind === 'assistant' ? '에이전트' : event.title);
+      addActions(view);
+      paintNext(view);
+      if (sent && typeof event.index === 'number') userActions(sent, event.index - 1);
+      if (state.kind === 'assistant') state.agentEmpty = false;
+      if (view.ask && !view.ask.answered) showQuestion(view.ask);
+    } else if (event.type === 'stopped') {                   // 멈추기: 이 질문은 저장되지 않았다
       finished = true;
       finishSteps(view, true);
       view.node.classList.remove('pending');
       view.body.replaceChildren(buffer ? markdown(buffer) : '', el('p', {class: 'note', text: '답을 중단했습니다. 이 질문은 대화에 저장되지 않았습니다.'}), again());
-    } else if (error.message !== 'login') fail('연결이 끊겼습니다. 다시 시도해 주세요.');
-  } finally {
-    clearInterval(ticking);
-    state.controller = null;
-    setBusy(false);
-    loadList().catch(() => {});
-    if (state.kind === 'assistant' || view.checklist) watchDesk().catch(() => {});     // 일·메모·준비할 것이 바뀌었을 수 있다
-    if (document.body.classList.contains('asking')) focusQuestion(); else $('input').focus();
-  }
+    } else if (event.type === 'error') fail(event.message);
+  };
+  for (const event of rec.events) apply(event);             // 지금까지 받은 것(다른 대화를 보던 사이에 온 것까지)
+  replaying = false;
+  if (buffer && !finished) paint();
+  tick();
+  scrollDown(true);
+  rec.ui = {
+    apply,
+    close: () => clearInterval(ticking),
+    remove: () => { clearInterval(ticking); view.node.remove(); if (sent) sent.remove(); },
+  };
+  return rec.ui;
 }
 
 // ── 첨부 ────────────────────────────────────────────────────────────────
@@ -1364,7 +1616,7 @@ function applyTheme(theme) {
 // ── 시작 ────────────────────────────────────────────────────────────────
 $('composer').addEventListener('submit', (event) => {
   event.preventDefault();
-  if (state.busy) { if (state.controller) state.controller.abort(); return; }
+  if (state.busy) { stopStream(currentStream()); return; }      // 이 대화의 답만 멈춘다
   const input = $('input'), question = input.value;
   if (!question.trim() || question.trim().length > state.limit) return;
   input.value = '';
@@ -1467,6 +1719,7 @@ async function loadStatus() {
   state.limit = me.max_question_chars;
   state.conditions = me.conditions || null;
   state.choices = me.choices || null;
+  state.tags = Array.isArray(me.tags) ? me.tags : [];       // 관심 분야(내 정보): 입력창 아래 "분야"에서 고른다
   renderFilters();
   $('who').textContent = me.name;
   $('initial').textContent = me.name.slice(0, 1).toUpperCase();
@@ -1646,9 +1899,8 @@ async function watchDesk() {                                // 일을 하는 중
   if (onDesk() && state.deskShown !== undefined && info.delivered !== state.deskShown && !state.busy && !document.body.classList.contains('asking')) {
     await openConversation(info.conversation_id);           // 화면에 그린 뒤에 새 결과가 올라왔다
   }
-  const fresh = info.delivered > deskSeen(onDesk() ? info.delivered : 0);
-  $('deskmark').hidden = !(info.running || fresh);
-  $('deskmark').classList.toggle('busy', Boolean(info.running));
+  state.deskFresh = info.delivered > deskSeen(onDesk() ? info.delivered : 0);
+  paintDeskMark();
   if (onDesk() && !state.busy) { const card = $('thread').querySelector('.first'); if (card && !firstMeeting() && !card.contains(document.activeElement)) card.remove(); }
   deskChrome();
   paintWorking();
@@ -1725,56 +1977,56 @@ function confirmPop(anchor, {title, text, ok, typed}) {
   });
 }
 
-// ── 첫 만남: 지역 · 분야 · 신청 주체를 고르고 시작 ──
+// ── 첫 만남: 지역 · 관심 분야(태그) · 기업 형태를 고르고 시작 ──
+const APPLICANTS = ['예비창업자', '개인사업자', '법인 중소기업', '중견기업', '대학·연구기관'];
 function firstCard() {
-  const choices = state.choices || {regions: [], applicants: []}, now = state.conditions || {};
-  const fields = state.desk && Array.isArray(state.desk.fields) && state.desk.fields.length ? state.desk.fields : FIELDS;
-  const pick = {region: now.region || null, open: false, fields: new Set(), extra: [], applicant: now.applicant || ''};
+  const choices = state.choices || {regions: []}, now = state.conditions || {};
+  const pick = {regions: new Set(regionsOf(now)), nationwide: now.nationwide !== false, open: false, applicant: '', touched: false};
   const box = el('div', {class: 'ask'});
   const daily = state.desk && /^\d{1,2}:\d{2}$/.test(state.desk.time || '') ? `매일 ${state.desk.time}에` : '매일 아침';
   const intro = `어떤 공고를 챙길까요? 고르면 바로 찾아보고, ${daily} ` + (state.desk && state.desk.mail ? '메일로 보내 드립니다.' : '여기에 정리해 드립니다.');
   const node = el('article', {class: 'msg assistant first'}, seal(), el('div', {class: 'content'}, el('div', {class: 'body'}, el('p', {text: intro})), box));
-  const extra = el('input', {type: 'text', class: 'extra', placeholder: '직접 적기', 'aria-label': '분야 직접 적기', maxlength: '40', autocomplete: 'off'});
+  // 관심 분야는 비워 둔 채로 시작한다. 적으면 정해 둔 분야가 뜬다(내 정보의 관심 분야와 같은 것)
+  const taxonomy = () => (profileCache.data ? profileCache.data.choices.taxonomy : ((state.desk && state.desk.fields) || []).map((name) => ({name, words: []})));
+  const tagBox = tagInput({tags: [], taxonomy, label: '분야'});
+  loadProfile().then((data) => {                           // 내 정보에 적어 둔 기업 형태를 미리 고른다
+    if (data && !pick.touched && data.company.applicant) { pick.applicant = data.company.applicant; paint(); }
+  });
   const chip = (label, on, handler) => {
-    const button = el('button', {type: 'button', 'aria-pressed': String(on)}, on ? icon('check') : '', el('span', {text: label}));
+    const button = el('button', {type: 'button', 'aria-pressed': String(on)}, el('span', {text: label}));
     button.addEventListener('click', () => { handler(); paint(); });
     return button;
   };
-  const group = (label, row) => el('div', {role: 'group', 'aria-label': label}, el('div', {class: 'label', text: label}), row);
-  const add = () => {
-    const text = extra.value.trim();
-    if (fields.includes(text)) pick.fields.add(text); else if (text && !pick.extra.includes(text)) pick.extra.push(text);
-    extra.value = '';
-    paint();
-    extra.focus();
-  };
-  extra.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); add(); } });
+  const group = (label, ...rows) => el('div', {role: 'group', 'aria-label': label}, el('div', {class: 'label', text: label}), ...rows);
   const go = el('button', {type: 'button', class: 'pill keep solid go'}, el('span', {text: '시작'}));
   const paint = () => {
-    const shown = ['서울', '경기', '강원', '충북'].filter((name) => choices.regions.includes(name));
-    if (pick.region && !shown.includes(pick.region)) shown.push(pick.region);
-    const regions = pick.open ? choices.regions : shown;
-    const regionRow = el('div', {class: 'choices'}, chip('전국만', pick.region === '', () => { pick.region = pick.region === '' ? null : ''; }),
-                         ...regions.map((name) => chip(name, pick.region === name, () => { pick.region = pick.region === name ? null : name; })));
+    const focused = box.contains(document.activeElement) ? [...box.querySelectorAll('button, input')].indexOf(document.activeElement) : -1;      // 다시 그려도 누른 단추에 초점을 둔다
+    const regions = pick.open ? choices.regions : choices.regions.filter((name) => ['서울', '경기', '강원', '충북'].includes(name) || pick.regions.has(name));
+    const regionRow = el('div', {class: 'choices'}, ...regions.map((name) => chip(name, pick.regions.has(name), () => {
+      if (pick.regions.has(name)) pick.regions.delete(name); else pick.regions.add(name);
+    })));
     if (!pick.open && choices.regions.length > regions.length) {
       const more = el('button', {type: 'button', class: 'more'}, el('span', {text: '그 밖의 지역'}));
       more.addEventListener('click', () => { pick.open = true; paint(); });
       regionRow.append(more);
     }
-    const fieldRow = el('div', {class: 'choices'}, ...fields.map((name) => chip(name, pick.fields.has(name), () => { if (pick.fields.has(name)) pick.fields.delete(name); else pick.fields.add(name); })),
-                        ...pick.extra.map((name) => chip(name, true, () => { pick.extra = pick.extra.filter((other) => other !== name); })), extra);
-    const applicantRow = el('div', {class: 'choices'}, ...choices.applicants.map((name) => chip(name, pick.applicant === name, () => { pick.applicant = pick.applicant === name ? '' : name; })));
-    box.replaceChildren(group('지역', regionRow), group('분야', fieldRow), group('신청 주체', applicantRow), go);
+    const applicants = (profileCache.data && profileCache.data.choices.applicants) || APPLICANTS;
+    const applicantRow = el('div', {class: 'choices'}, ...applicants.map((name) => chip(name, pick.applicant === name, () => { pick.applicant = pick.applicant === name ? '' : name; pick.touched = true; })));
+    // 전국 공고는 시도 목록과 따로: 시도를 고르지 않으면 지역을 가리지 않으므로 끌 수 없다
+    const nationwide = switchRow('전국 공고도 포함', pick.nationwide || !pick.regions.size, !pick.regions.size, (on) => { pick.nationwide = on; paint(); });
+    box.replaceChildren(group('지역', regionRow, nationwide), group('분야', tagBox), group('기업 형태', applicantRow), go);
+    if (focused >= 0) { const again = box.querySelectorAll('button, input')[focused]; if (again) again.focus({preventScroll: true}); }
   };
   go.addEventListener('click', async () => {
     if (go.disabled || state.busy) return;
     go.disabled = true;
     go.replaceChildren(el('span', {class: 'spinner'}), el('span', {text: '시작'}));
-    const ok = await deskAction({action: 'start', region: pick.region || '', nationwide: true, fields: [...pick.fields],
-                                 extra: [...pick.extra, extra.value.trim()].filter(Boolean).join(', '), applicant: pick.applicant});
+    const ok = await deskAction({action: 'start', regions: choices.regions.filter((name) => pick.regions.has(name)), nationwide: pick.nationwide,
+                                 tags: [...tagBox.tags(), tagBox.pending()].filter(Boolean), applicant: pick.applicant});
     if (!ok) { go.disabled = false; go.replaceChildren(el('span', {text: '시작'})); return; }
     state.agentEmpty = false;
-    loadStatus().catch(() => {});                            // 고른 지역·신청 주체가 검색 조건이 됐다
+    profileCache.data = null;                                // 관심 분야·기업 형태가 내 정보에 들어갔다
+    loadStatus().catch(() => {});                            // 고른 지역이 검색 조건이, 고른 분야가 관심 분야가 됐다
     await openConversation(state.desk.conversation_id);
   });
   paint();
@@ -1871,7 +2123,7 @@ function taskRow(task) {
   let sub = task.when || '';
   if (daily) {
     const own = (task.topics || []).filter((topic) => !addedTopics().has(topic));
-    sub = [task.when, state.conditions && state.conditions.region, own.join(', ')].filter(Boolean).join(' · ');
+    sub = [task.when, regionsOf(state.conditions).join('·'), own.join(', ')].filter(Boolean).join(' · ');
   }
   const last = task.last || {};
   const status = task.running ? el('span', {class: 'state'}, el('span', {class: 'spinner'}), el('span', {text: '하는 중'}), task.started ? elapsedMark(Number(task.started)) : null)
@@ -1980,7 +2232,7 @@ function wipeRows() {
   });
   const reset = el('button', {type: 'button', class: 'danger'}, icon('refresh'), el('span', {text: '처음부터 다시'}));
   reset.addEventListener('click', async () => {
-    if (!await confirmPop(reset, {title: '처음부터 다시 할까요?', text: '대화 · 문서 · 챙기는 것 · 메모 · 준비할 것이 모두 지워집니다. 계정과 메일 설정만 남습니다.', ok: '모두 지우기', typed: '처음부터'})) return;
+    if (!await confirmPop(reset, {title: '처음부터 다시 할까요?', text: '대화 · 문서 · 챙기는 것 · 메모 · 준비할 것 · 내 정보가 모두 지워집니다. 계정과 메일 설정만 남습니다.', ok: '모두 지우기', typed: '처음부터'})) return;
     if (!await deskAction({action: 'reset'})) return;
     forgetDrafts();
     closeDrawer();
@@ -2081,9 +2333,8 @@ async function submitAnswers() {                            // ✕ 는 남은 �
   ask.answered = true;
   for (const old of $('thread').querySelectorAll('.regenerate')) old.remove();
   for (const entry of answers) if (Array.isArray(entry.answer) && !entry.answer.length) entry.answer = '';
-  addAnswers(ask.questions.map((question, index) => ({question: question.question, answer: answerText(answers[index].answer)})));
-  scrollDown(true);
-  await run({conversation_id: state.conversation, ask_id: ask.id, answers, message: ''});
+  const shown = ask.questions.map((question, index) => ({question: question.question, answer: answerText(answers[index].answer)}));
+  await run({conversation_id: state.conversation, ask_id: ask.id, answers, message: ''}, {answers: shown});
 }
 
 function questionKey(event) {                                // 질문 카드가 떠 있을 때의 글쇠: 1–9 고르기, Enter 다음
@@ -2830,7 +3081,11 @@ async function openSettings(page) {
     }
     await loadList();
     await desk;
-    if (!opened && state.desk && state.desk.available) await openDesk();              // 들어오면 에이전트 대화부터
+    let reopen = '';
+    try { reopen = sessionStorage.getItem('open') || ''; } catch { /* 무시 */ }
+    const answering = state.conversations.find((item) => item.id === reopen && item.running);
+    if (!opened && answering) await openConversation(answering.id);                  // 답을 받던 대화에서 새로고침했으면 그 대화로 돌아가 이어 받는다
+    else if (!opened && state.desk && state.desk.available) await openDesk();         // 들어오면 에이전트 대화부터
     else if (!opened) { loadDraft(); $('input').focus(); }
   } catch { /* 로그인 화면으로 넘어가는 중 */ }
 })();

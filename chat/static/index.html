@@ -7,6 +7,7 @@
 <script src="/static/theme.js"></script>
 <link rel="stylesheet" href="/static/base.css">
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/profile.css">
 </head>
 <body class="app empty">
 <svg class="sprite" aria-hidden="true">
@@ -72,6 +73,7 @@
   <nav id="list" aria-label="대화 목록"></nav>
   <div class="side-foot">
     <div id="usermenu" class="menu up" role="menu" hidden>
+      <button id="profile-open" type="button" role="menuitem"><svg><use href="#i-user"/></svg><span>내 정보</span></button>
       <button id="settings" type="button" role="menuitem"><svg><use href="#i-sliders"/></svg><span>계정 설정</span></button>
       <button id="theme" type="button" role="menuitem"><svg><use id="themeicon" href="#i-monitor"/></svg><span id="themelabel">화면: 시스템 설정</span></button>
       <form method="post" action="/logout"><button type="submit" role="menuitem"><svg><use href="#i-logout"/></svg><span>로그아웃</span></button></form>
@@ -149,5 +151,6 @@
   </div>
 </dialog>
 <script src="/static/app.js"></script>
+<script src="/static/profile.js"></script>
 </body>
 </html>

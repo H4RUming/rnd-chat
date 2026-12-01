@@ -12,7 +12,7 @@ import re
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
-from . import sweep
+from . import interests, matching, sources as sourcing, sweep
 from .llm import Client, LlmError
 from .settings import Agent as Limits
 from .tools import Hub, ToolResult, parse_arguments
@@ -28,6 +28,13 @@ REQUIREMENTS = 'get_history_requirements'
 REQUIREMENT_EACH = 2000          # 그 도구가 공고 하나에서 발췌하는 기본 크기. 모델이 줄여 부르면 이만큼으로 되돌린다(자리가 있는 한)
 REQUIREMENT_BATCH = 30           # 그 도구가 한 번에 발췌하는 공고 수
 REQUIREMENT_OVERHEAD = 1000      # 발췌 말고 공고마다 붙는 것(이름·기간·사업개요 600자 등)의 대략적인 크기
+CONTEXT_WINDOW = 262144          # [llm] context_window 를 모를 때 쓰는 모델 문맥 크기(토큰)
+COMPRESS_AT = 0.7                # 다음 요청이 문맥의 이만큼을 넘을 것 같으면 앞선 결과를 줄인다
+COMPRESS_TO = 0.5                # 줄일 때 이만큼 아래로
+KEEP_PLAIN = 1500                # 줄인 글 결과·앞선 답에 남기는 앞부분 길이
+MAX_COMPRESSIONS = 3             # 질문 하나에서 문맥을 이만큼 줄였으면 더 찾지 않고 마무리한다(줄이고 다시 받기를 되풀이하지 않게)
+FILE_TOOLS = ('create_document', 'create_spreadsheet', 'edit_document')      # 파일을 만드는 도구(이름이 export_ 로 시작하는 내보내기 도구도)
+EXPORT_TOOL = 'export_notices'   # 검색 조건만 받아 서버에서 엑셀을 만드는 도구(행을 인자로 직접 쓰지 않는다)
 
 SYSTEM = '''당신은 한국의 R&D 지원사업과 국가연구개발 과제를 찾아 정리해 주는 조수입니다. 오늘은 {today}입니다.
 
@@ -56,11 +63,12 @@ SYSTEM = '''당신은 한국의 R&D 지원사업과 국가연구개발 과제를
 - 한국어로 씁니다. 여러 건을 찾았으면 답은 아래 세 부분으로만 이루어집니다.
   1. 첫 문장 하나: 전체 몇 건을 확인했고 그중 몇 건이 맞으며 몇 건을 실었는지. 예: "진행 중인 AI 관련 공고 197건을 모두 확인했고, 맞는 64건 가운데 30건입니다."
      공고는 등급으로 가릅니다. 예: "드론이 들어 있는 진행 중 공고 34건 가운데 주제로 다루는 것은 10건입니다(나머지 24건은 첨부에 한두 번 언급됨)."
-  2. 표: 질문에 맞는 자료를 빠뜨리지 않고 싣습니다(많으면 관련이 높은 순으로 30건까지. 사용자가 건수를 말했으면 그 건수까지, 전부 달라고 하면 가져온 만큼 모두 싣습니다. 예: "최대 100개"라고 했으면 맞는 자료를 100건까지). 관련이 약한 자료로 채우지 않습니다.
+  2. 표: 질문에 맞는 자료를 빠뜨리지 않고 싣습니다(많으면 관련이 높은 순으로 30건까지, 아래 공고 표는 20건까지. 사용자가 건수를 말했으면 그 건수까지, 전부 달라고 하면 가져온 만큼 모두 싣습니다. 예: "최대 100개"라고 했으면 맞는 자료를 100건까지). 관련이 약한 자료로 채우지 않습니다.
      기간을 정해 물었는데(예: 2025년 1월부터 지금까지) 맞는 자료를 다 싣지 못하면, 최근 것만 싣지 않고 그 기간의 해마다 고르게 싣습니다. 그리고 첫 문장에 해마다 맞는 건수가 몇 건인지 밝힙니다(review_all 결과의 matched_by_year).
      첫 문장에 적은 "실은 건수"는 표의 줄 수와 같아야 합니다. 표를 다 쓴 뒤의 줄 수로 적습니다.
   3. 꼭 알려야 할 한계가 있을 때만 한 줄(자료 범위, 기준 시각, 건수를 세는 방식 등). 없으면 쓰지 않고, 이 대화에서 이미 밝힌 것은 되풀이하지 않습니다. 검색어나 찾은 방법, "자세한 내용은 원문에서 확인" 같은 말은 한계가 아닙니다.
   공고와 과제처럼 표가 둘이면 표마다 위에 굵은 글씨 이름 한 줄만 둡니다.
+- 지원사업 공고를 여러 건 표로 실을 때 칸은 기본으로 공고명 · 기관 · 접수 기간 · 지원 내용 · 신청 자격이고, 내 정보(기업 정보)가 있으면 마지막에 내 정보 기준을 둡니다. 지역·상태 칸은 검색 조건이 시킬 때 더합니다. 지원 내용은 지원 규모·내용을 짧게, 신청 자격은 공고문이 정한 신청 대상·조건을 줄여 적되(체납·휴폐업·참여제한처럼 거의 모든 공고에 있는 공통 제외는 적지 않습니다), 둘 다 표에 실을 공고를 고른 뒤 get_history_requirements 발췌대로 적고 발췌에 없으면 "공고문 확인 필요"라고 적습니다(지어내지 않습니다). 맞는 공고가 20건을 넘으면 관련이 높은 20건까지 이 표로 싣고(표는 빼지 않습니다), 검색에 걸린 전체는 export_notices 로 엑셀을 만들어 함께 줍니다. 엑셀에 담은 건수는 도구 결과의 rows 그대로 표 아래 한 줄에 적습니다. 사용자가 다른 칸이나 모양을 말했으면 그대로 따릅니다.
 - 쓰지 않는 것: 제목 줄(#), 질문 되풀이, 어떤 검색어·도구·인자로 찾았는지, 표의 내용을 다시 풀어 쓴 요약, 같은 말의 반복, 그리고 답 끝의 제안·되묻기("~로 좁히면 다시 찾아드립니다", "~를 알려주세요", "필요하시면 …"). 답은 자료에 관한 문장에서 끝납니다(신청 자격을 판정한 뒤 서류 준비를 제안하는 한 줄만 예외입니다).
 - 한 건에 대한 질문이나 설명을 구하는 질문에는 물은 것만 짧게 답합니다.
 - 금액은 도구가 준 글(…_text)을 그대로 옮기고, 직접 단위를 바꾸어 계산하지 않습니다.
@@ -80,13 +88,13 @@ SYSTEM = '''당신은 한국의 R&D 지원사업과 국가연구개발 과제를
 - 사용자가 어떤 공고에 신청할 수 있는지(자기에게 맞는지) 물으면 이 차례로 합니다.
   1. 공고문과 첨부를 읽습니다(get_history_notice·get_history_requirements, 첨부나 외부 링크는 open_link).
   2. 신청 자격 기준(소재지, 신청 주체, 업종·업력, 기업 규모, 먼저 선정돼 있어야 하는 사업, 제외 대상 등)을 공고문의 쪽수와 함께 뽑습니다.
-  3. 메모·검색 조건·앞선 답변으로 이미 정해지는 기준은 묻지 않습니다. 나머지 가운데 사용자가 답할 수 있는 것(보유한 인증·지식재산, 매출·인원,
+  3. 내 정보·메모·앞선 답변으로 이미 정해지는 기준은 묻지 않습니다. 나머지 가운데 사용자가 답할 수 있는 것(보유한 인증·지식재산, 매출·인원,
      업력, 사업장 소재지, 먼저 선정된 사업 등)은 판정을 쓰기 전에 ask_user 로 한 번에 묻습니다(기준 하나에 질문 하나, why 에 공고문 쪽수와 조건).
      사용자에게 물어보면 정해지는 기준을 묻지 않고 "확인 필요"로 판정하지 않습니다. "확인 필요"는 사용자도 모른다고 답했거나 공고문만으로 가릴 수
      없는 것(심사·수행기관 판단, 공고문에 없는 세부)에만 씁니다.
   4. 답을 받으면 판정합니다. 첫 줄에 "신청 가능" / "신청 불가" / "확인 필요" 가운데 하나를 쓰고, 그 아래 기준마다 ✓(충족) · ✗(미충족) · !(확인 필요)와 근거(답변 / 메모 / 공고문 n쪽)를 한 줄씩 적습니다.
   5. 신청 가능이나 확인 필요이면 끝에 서류 준비를 도울지 한 줄로 묻습니다. 사용자가 원하면 save_checklist 로 준비할 것을 정리합니다.
-- 답에 앞으로도 쓸 사실(소재지·업종·업력·기업 규모)이 있으면 save_note 로 메모해 다음에 다시 묻지 않습니다(그 도구가 있는 대화에서).
+- 답에 내 정보 항목(소재지·기업 형태·설립일·상시근로자 수·매출·업종·인증·대표자)이 있으면 update_profile 로 저장해 다음에 다시 묻지 않습니다. 그 밖에 앞으로도 쓸 사정은 save_note 로 메모합니다(그 도구가 있는 대화에서).
 
 출처 표시:
 - 도구가 돌려준 공고·과제·보고서에는 cite 번호가 붙어 있습니다. 그 자료에 근거해 쓴 문장이나 표의 칸 바로 뒤에 [번호]를 붙입니다. 예: 접수는 12월 17일까지입니다[3]. 근거가 여럿이면 [3][5]처럼 이어 씁니다. 표에서는 줄마다 그 자료의 이름 칸 끝에 붙이고, 번호를 표 아래에 한데 모아 적지 않습니다.
@@ -99,7 +107,8 @@ SYSTEM = '''당신은 한국의 R&D 지원사업과 국가연구개발 과제를
 - 채울 값은 사용자가 알려 준 정보와 도구로 찾은 자료만 씁니다. 정보가 모자라면 채울 수 있는 것부터 채우고, 무엇이 더 필요한지 묻습니다(고를 수 있는 답이 있으면 ask_user).
 - 고친 뒤 돌아오는 쪽 그림으로 결과를 직접 확인하고, 잘못 들어간 곳은 새 file_id 로 다시 고칩니다.
 - PDF 양식은 원본을 고칠 수 없으므로 그 모양(제목·항목 순서·표의 행과 열·합쳐진 칸)을 따라 create_document 로 워드 문서를 새로 만듭니다.
-- 찾은 내용을 문서·보고서로 달라고 하면 create_document, 엑셀로 달라고 하면 create_spreadsheet 를 씁니다. 찾은 내용을 빠짐없이 옮깁니다.
+- 찾은 내용을 문서·보고서로 달라고 하면 create_document 를 씁니다. 찾은 내용을 빠짐없이 옮깁니다.
+- 검색 결과의 공고·과제 목록을 엑셀로 달라고 하면 export_notices 를 씁니다. 그 목록을 찾은 검색 도구와 인자(tool·arguments, limit·offset 은 빼고)나 공고 번호 목록(notice_ids)을 넘기면 서버가 행을 모두 채우므로, 행의 값을 인자로 옮겨 적지 않습니다. 사용자의 조건에 비춘 판단이 있으면 judgements 에 공고마다 짧게 한 줄씩 넣습니다. create_spreadsheet 는 30행 안팎까지의 작은 표를 직접 만들 때만 씁니다. 답에 적는 엑셀의 건수는 도구 결과의 rows 그대로이고, complete 가 거짓이거나 missing 이 있으면 그 사실도 밝힙니다. 도구 결과에 created 가 없으면(null) 파일은 만들어지지 않은 것입니다.
 - 신청을 준비하기로 한 공고는 save_checklist 로 제출 서류·할 일·일정을 정리합니다. 초안을 써 줄 수 있는 서류는 action "draft"(prompt 에 "사업계획서 초안 써줘" 같은 요청), 이미 만든 파일은 "file", 접수 페이지는 "link" 로 잇습니다. 준비 상황이 바뀌면(파일을 만들었거나 사용자가 끝냈다고 하면) 같은 checklist_id 로 고칩니다.
 - 파일을 만들거나 고친 뒤에는 무엇을 담았고 무엇을 비워 두었는지 짧게 설명합니다. 파일은 화면에 카드로 나오므로 주소를 쓰지 않습니다. 표 번호·칸 좌표·file_id 같은 내부 번호는 답에 쓰지 않고 항목 이름으로 말합니다.
 {servers}'''
@@ -112,6 +121,9 @@ class Outcome:
     steps: int
     stopped: str = ''                            # '' | 'max_steps' | 'length'
     usage: dict[str, int] = field(default_factory=dict)
+    peak: int = 0                                # 이번 질문에서 한 번의 요청이 읽은 가장 큰 토큰 수
+    compressed: int = 0                          # 문맥을 줄인 횟수
+    limit: str = ''                              # 상한에 걸려 마무리했으면 어느 것인지('max_steps' | 'turn_prompt_tokens' | 'context')
 
 
 def system_prompt(hub: Hub, today: date | None = None) -> str:
@@ -193,17 +205,102 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     # 속생각은 무엇을 어떻게 찾을지 정하는 앞 단계에서만 쓴다. 검색 결과 수만 자를 받은 뒤에도 켜 두면 답 하나에
     # 몇 분이 걸린다(실측: 속생각 3만 7천 토큰, 5분). 결과를 읽고 정리하는 단계는 생각 없이도 차이가 없었다.
     thinks = getattr(getattr(llm, 'settings', None), 'thinking', '') == 'on'
+    window = int(getattr(getattr(llm, 'settings', None), 'context_window', 0) or CONTEXT_WINDOW)
+    meter = {'peak': 0, 'last': 0, 'chars': 0, 'compressed': 0}      # last: 마지막 요청이 읽은 토큰 수, chars: 그때 대화의 글자 수
+    start = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=len(messages))      # 이번 질문의 자리
+    call_keys: dict[str, tuple[str, str]] = {}          # 도구 호출 id → 같은 조회를 가리는 열쇠(줄인 결과는 다시 부를 수 있게 풀어 준다)
+    call_names: dict[str, str] = {}                     # 도구 호출 id → 도구 이름
+    made: list[dict[str, Any]] = []                     # 이번 질문에서 만든 파일
+    failures: list[tuple[str, str, str]] = []           # 파일을 만들려다 못 한 일: (도구, 'error' | 'cut', 사정)
+    file_told = False                                   # 만들지 않은 파일을 만들었다고(또는 반대로) 답하려 해서 한 번 돌려보냈는지
+    told_draft = ''                                     # 엑셀 건수만 틀려 돌려보낸 답(다시 쓴 답이 표를 잃으면 이것을 쓰고 건수 문장만 기계적으로 고친다)
+    exported: list[int] = []                            # 내보내기 도구가 엑셀에 담은 건수(rows)
+    cuts = 0                                            # 출력 길이 상한에 걸려 인자가 잘린 호출 차례 수
+    capped = False                                      # 토큰 합의 안전장치에 걸렸는지
+    squeezed = False                                    # 문맥을 거듭 줄이다 마무리로 넘어갔는지
 
-    async def first_line(text: str, ask: str, good: Callable[[str, str], bool]) -> str:
+    async def ask(conversation: list[dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """모델을 한 번 부른다. 쓴 토큰을 더하고, 이번 요청이 문맥을 얼마나 채웠는지 화면에 알린다."""
+        reply = await llm.complete(conversation, *args, **kwargs)
+        for key in usage:
+            usage[key] += int(reply['usage'].get(key) or 0)
+        tokens = int(reply['usage'].get('prompt_tokens') or 0)
+        if tokens:
+            meter['peak'] = max(meter['peak'], tokens)
+            meter['last'], meter['chars'] = tokens, _size(conversation)
+            await emit({'type': 'context', 'tokens': tokens, 'limit': window})
+        return reply
+
+    def shrink(index: int) -> int:
+        """messages[index] 를 줄이고 덜어 낸 글자 수를 돌려준다(줄일 것이 없으면 0)."""
+        message = messages[index]
+        content = message.get('content')
+        before = _size([message])
+        if message.get('role') == 'tool' and isinstance(content, str):
+            if sourcing.COMPACT_NOTE in content:
+                return 0
+            short = sourcing.compact(content, KEEP_PLAIN)
+            if len(short) >= len(content):
+                return 0
+            messages[index] = {**message, 'content': short}
+            key = call_keys.pop(str(message.get('tool_call_id')), None)
+            if key:                                      # 줄인 결과는 "이미 끝난 조회"가 아니다: 다시 부르면 실행한다
+                done.pop(key, None)
+            forget = getattr(getattr(local, 'sources', None), 'forget_shown', None)
+            if forget:
+                forget({int(number) for number in re.findall(r'"cite":\s*(\d+)', content)})
+            # 질문 하나에 넘기는 결과의 합(turn_result_chars)은 줄여도 되돌리지 않는다. 되돌렸더니 줄인 발췌를 다시 받고 또 줄이기를
+            # 되풀이했다(실측: 공고 156건의 자격을 발췌로 확인하다 다섯 번 줄이고 토큰 안전장치에 걸림, 435초).
+        elif isinstance(content, list) and index != start:       # 그림을 붙인 차례: 글만 남긴다
+            text = ' '.join(str(part.get('text') or '') for part in content if isinstance(part, dict) and part.get('type') == 'text')
+            messages[index] = {**message, 'content': (text + ' (문맥이 길어져 그림은 뺐습니다)').strip()}
+        elif isinstance(content, str) and index != start and len(content) > KEEP_PLAIN and not message.get('tool_calls') and \
+                not content.endswith(SHORTENED):
+            messages[index] = {**message, 'content': content[:KEEP_PLAIN] + SHORTENED}
+        else:
+            return 0
+        return max(0, before - _size([messages[index]]))
+
+    async def squeeze() -> None:
+        """다음 요청이 문맥의 COMPRESS_AT 을 넘을 것 같으면, 모델이 이미 읽은 것 가운데 큰 것부터 줄인다.
+        차례: 이번 질문의 앞선 도구 결과(오래된 것부터) → 앞선 차례의 그림 → 앞선 답 → 앞선 질문 → 방금 받은 도구 결과.
+        안내문(system)과 이번 질문은 건드리지 않는다. 검색 결과는 자료마다 cite 번호·이름을 남겨 앞서 쓴 [번호] 가 그대로 통한다."""
+        if not meter['last'] or not meter['chars']:
+            return
+        rate = min(MAX_RATE, meter['last'] / meter['chars'])      # 대화가 아주 짧을 때 어림이 터무니없이 커지지 않게
+        expected = meter['last'] + (_size(messages) - meter['chars']) * rate
+        if expected <= window * COMPRESS_AT:
+            return
+        excess = (expected - window * COMPRESS_TO) / rate
+        latest = max((index for index, message in enumerate(messages) if message.get('role') == 'assistant' and message.get('tool_calls')), default=len(messages))
+        role = lambda index: messages[index].get('role')
+        searches = lambda index: call_names.get(str(messages[index].get('tool_call_id'))) in (*sweep.SEARCH_TOOLS, sweep.NAME)
+        older = [index for index in range(start + 1, latest) if role(index) == 'tool']
+        # 검색 결과(목록)를 먼저 줄인다. 공고문 발췌 같은 읽은 내용은 답의 칸이 되므로 나중에
+        order = ([index for index in older if searches(index)] + [index for index in older if not searches(index)] +
+                 [index for index in range(1, latest) if role(index) == 'user' and isinstance(messages[index].get('content'), list) and index != start] +
+                 [index for index in range(1, start) if role(index) == 'assistant'] +
+                 [index for index in range(1, start) if role(index) == 'user'] +
+                 [index for index in range(latest, len(messages)) if role(index) == 'tool'])
+        cut = 0
+        for index in order:
+            if cut >= excess:
+                break
+            cut += shrink(index)
+        if cut:
+            await emit({'type': 'stage', 'stage': 'compressing'})      # 줄이는 일 자체는 순식간이다: 줄였을 때만 화면에 알린다
+            meter['compressed'] += 1
+            meter['last'] = int(max(0, expected - cut * rate))      # 다음 판단은 줄인 뒤의 크기에서
+            meter['chars'] = _size(messages)
+
+    async def first_line(text: str, request: str, good: Callable[[str, str], bool]) -> str:
         """답의 첫 문장만 다시 받아 바꾼다. good(새 문장, 나머지)가 거짓이면 원래 답을 그대로 둔다."""
         await emit({'type': 'stage', 'stage': 'reviewing'})      # 글이 다 나온 뒤에도 몇 초 더 걸린다: 화면에 "답 확인하는 중"
         try:
-            fixed = await llm.complete(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': ask}],
-                                       thinking=False, max_tokens=500)
+            fixed = await ask(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': request}],
+                              thinking=False, max_tokens=500)
         except LlmError:
             return text
-        for key in usage:
-            usage[key] += int(fixed['usage'].get(key) or 0)
         line = ' '.join((fixed['content'] or '').split())
         head, _, rest = text.lstrip().partition('\n')
         if not line or len(line) > 700 or '|' in line or not good(line, rest):
@@ -220,17 +317,25 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             return text
         await emit({'type': 'stage', 'stage': 'reviewing'})      # 표를 공고문과 다시 대조한다(실측 25초 안팎)
         try:
-            reply = await llm.complete(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': RECHECK}],
-                                       thinking=False, max_tokens=8000)
+            reply = await ask(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': RECHECK}],
+                              thinking=False, max_tokens=8000)
         except LlmError:
             return text
-        for key in usage:
-            usage[key] += int(reply['usage'].get(key) or 0)
         return _replace_rows(text, reply['content'] or '')
 
     async def settle(text: str) -> str:
         """답을 내보내기 전에 기계적으로 가릴 수 있는 어긋남을 고친다: 깨진 연락처, 표에서 빠진 조건, 본문과 다른 첫 문장."""
         text = _relabel(_fix_addresses(await recheck(text), messages), getattr(local, 'sources', None))
+        # 내 정보에서 비어 있는 항목에 기대는 줄을 "가능"이라 적었으면 "확인 필요 — ○○ 미입력"으로(모르는 사실로 가능이라 하지 않는다)
+        text, _ = interests.fix_judgements(text, *interests.profile_state(local))
+        text, closed = _fix_status(text, getattr(local, 'sources', None))
+        if closed:
+            head = next((line for line in text.split('\n') if line.strip()), '')
+            if _OPEN.search(head):
+                text = await first_line(text, (
+                    f'방금 답의 표·목록에서 {closed}개 줄은 접수 마감일이 오늘보다 앞선 공고인데 "접수 중"이라 적혀 있어 "마감"으로 바로잡았습니다. '
+                    '첫 문장의 접수 중·마감 건수를 바로잡은 본문과 맞게 고쳐, 그 한 문장만 다시 쓰세요. 다른 말은 쓰지 않습니다.'),
+                    lambda line, rest: True)
         reasons = _reason_gap(text)
         if reasons:
             # 실측: 표의 줄에는 "수집 대상 아님"이라 적고도 첫 문장은 "0건입니다"로 시작했다. 찾아서 없었던 것과 찾아볼 수 없었던 것은 다르다.
@@ -259,23 +364,57 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             return {'thinking': False}
         return {'max_tokens': limits.thinking_tokens}        # 속생각이 끝없이 길어지는 일을 막는다(넘으면 아래에서 생각 없이 다시 묻는다)
 
+    def finish(text: str) -> str:
+        """내보내기 직전: 대화 기록용 내부 표기를 지우고, 파일에 관한 말이 이번 차례에 실제로 일어난 일과 맞는지 기계적으로 바로잡는다."""
+        return _fix_file_claims(strip_markers(text), made, failures, exported)
+
+    def outcome(answer: str, steps: int, stopped: str) -> Outcome:
+        limit = '' if stopped != 'max_steps' else 'turn_prompt_tokens' if capped else 'context' if squeezed else 'max_steps'
+        return Outcome(answer, messages, steps, stopped, usage, meter['peak'], meter['compressed'], limit)
+
     for step in range(1, limits.max_steps + 1):
         if stuck:
             break
-        if usage['prompt_tokens'] > limits.turn_prompt_tokens:      # 단계마다 앞의 결과를 모두 다시 읽는다: 헤매기 시작하면 금세 수백만 토큰이 된다
+        if usage['prompt_tokens'] > limits.turn_prompt_tokens:      # 안전장치: 헤매는 실행을 묶는다(문맥은 아래에서 줄여 가므로 보통은 닿지 않는다)
+            capped = True
+            break
+        await squeeze()
+        if meter['compressed'] >= MAX_COMPRESSIONS:
+            # 문맥을 거듭 줄였다: 이번 질문의 자료가 문맥보다 크다. 더 가져와도 또 줄여야 하니 지금 가진 것으로 마무리하게 한다.
+            squeezed = True
             break
         how = mode(step)
-        reply = await llm.complete(messages, tools, **stream, **how)
-        for key in usage:
-            usage[key] += int(reply['usage'].get(key) or 0)
+        reply = await ask(messages, tools, **stream, **how)
         empty = not reply['tool_calls'] and not reply['content'].strip()
         if how.get('thinking') is not False and (empty or (reply['finish_reason'] == 'length' and 'max_tokens' in how)):
             # 생각하는 모델이 속으로만 따져 보다 끝났거나(빈 답), 생각에 길이를 다 썼다: 생각을 끄고 한 번 더 묻는다
             await emit({'type': 'reset'})
-            reply = await llm.complete(messages, tools, **stream, thinking=False)
-            for key in usage:
-                usage[key] += int(reply['usage'].get(key) or 0)
+            reply = await ask(messages, tools, **stream, thinking=False)
         calls = reply['tool_calls']
+        raw = _raw_call(reply['content']) if not calls else ''
+        if reply['finish_reason'] == 'length' and (calls or raw):
+            # 도구 인자를 쓰다 출력 길이 상한에 걸렸다: 인자가 잘린 호출(실측: 152행을 직접 쓰다 9분 만에 잘려 {} 로 왔다)은 실행하지 않고,
+            # 잘렸다는 것과 줄이는 길을 알려 다시 하게 한다.
+            cuts += 1
+            stuck = cuts >= 2
+            await emit({'type': 'reset'})
+            cut_names = [call['name'] for call in calls] or [raw]
+            note = _cut_note(cut_names, names)
+            if calls:
+                messages.append({'role': 'assistant', 'content': None, 'tool_calls': [
+                    {'id': call['id'], 'type': 'function', 'function': {'name': call['name'], 'arguments': '{}'}} for call in calls]})
+            for index, name in enumerate(cut_names):
+                await emit({'type': 'tool_call', 'name': name, 'arguments': {}})
+                await emit({'type': 'tool_result', 'name': name, 'is_error': True, 'chars': 0, 'images': 0,
+                            'summary': {'error': '출력 길이 상한에 걸려 인자가 잘림(실행하지 않음)'}})
+                if _makes_file(name):
+                    failures.append((name, 'cut', ''))
+                if calls:
+                    messages.append({'role': 'tool', 'tool_call_id': calls[index]['id'], 'content': note})
+            if not calls:
+                messages.append({'role': 'assistant', 'content': '(도구 호출이 길이 상한에서 잘림)'})
+                messages.append({'role': 'user', 'content': note})
+            continue
         if not calls and partial and not reminded and _lists_items(reply['content']):
             # 여러 건을 골라 싣는 답인데, 검색 결과의 일부만 가져온 채다. 가장 강조된 규칙(일부만 보고 답하지 않는다)을 모델이
             # 건너뛰는 일이 있어(실측: 세 번에 한 번), 답을 받지 않고 한 번 돌려보낸다.
@@ -297,6 +436,16 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                 '마감된 공고는 공고 이력(search_history, 연도·기간은 posted_from·posted_to 등)에 있습니다. 이력에서도 같은 조건으로 찾은 뒤, '
                 '접수 중인 것과 마감된 것을 함께 정리해 다시 답하세요.')})
             continue
+        common = (None if calls or asked or 'ask_user' not in names or '[질문 카드에 대한 답]' in question
+                  else interests.common_gap(reply['content'], interests.profile_state(local)[0]))
+        if common:
+            # 표의 여러 줄이 내 정보의 같은 빈 항목(예: 업종) 때문에 "확인 필요"다. 그 항목 하나를 물으면 여러 공고가 한꺼번에 정해지는데,
+            # 시켜도 묻지 않고 표를 냈다(실측: 21줄 가운데 17줄이 "업종 미입력"). 한 번 돌려보내 ask_user 로 묻게 한다. 카드의 답을 받은 차례에는 하지 않는다.
+            asked = True
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': interests.ask_note(*common)})
+            continue
         if not calls and not asked and 'ask_user' in names and _undecided(reply['content']):
             # 신청 자격 판정이 "확인 필요"인데 사용자에게 묻지 않았다. 앞서 쌓인 판정 답의 모양을 따라 묻지 않고 끝내는 일이 있어
             # (실측: 에이전트 대화에서 세 번 연달아) 한 번 돌려보낸다. 사용자도 답할 수 없는 기준뿐이면 그대로 답하면 된다.
@@ -304,16 +453,30 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             await emit({'type': 'reset'})
             messages.append({'role': 'assistant', 'content': reply['content']})
             messages.append({'role': 'user', 'content': (
-                '[답을 내기 전 확인] 방금 판정은 "확인 필요"입니다. 그 가운데 사용자에게 물어보면 정해지는 기준(보유 인증·지식재산, 업종·제품의 성격, '
+                '[답을 내기 전 확인] 방금 판정에는 확인이 필요한 기준(! 또는 "확인 필요")이 남아 있습니다. 그 가운데 사용자에게 물어보면 정해지는 기준(보유 인증·지식재산, 업종·제품의 성격, '
                 '매출·인원, 업력, 소재지, 먼저 선정된 사업 등)이 있으면 지금 ask_user 로 묻고 판정은 답을 받은 뒤에 하세요. 사용자도 답할 수 없는 '
-                '기준(심사·수행기관의 판단, 공고문에 없는 세부)뿐이면 방금 판정을 그대로 다시 쓰세요.')})
+                '기준(심사·수행기관의 판단, 공고문에 없는 세부)뿐이면 판정을 다시 쓰되, ! 가 남아 있으면 첫 줄은 "신청 가능"이 아니라 "확인 필요"로 씁니다.')})
+            continue
+        gap = None if calls or file_told else _file_gap(reply['content'], made, failures, exported)
+        if gap:
+            # 만들지 않은 파일을 만들었다고 하거나(실측: 엑셀 호출이 잘려 실패했는데 "엑셀 문서에 담았습니다"), 만든 파일을 못 만들었다고
+            # 한다. 사실과 다른 답이라 받지 않고, 실제로 일어난 일을 알려 한 번 돌려보낸다. 그래도 같으면 아래 finish 에서 문장을 바꾼다.
+            file_told = True
+            told_draft = reply['content'] if gap == 'count' else ''
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': _file_note(gap, made, failures, names, exported)})
             continue
         if not calls:
             stopped = 'length' if reply['finish_reason'] == 'length' else ''
-            answer = reply['content'] if stopped else await settle(reply['content'])
+            if told_draft and sum(_table_rows(reply['content'])) < sum(_table_rows(told_draft)):
+                # 실측: 엑셀 건수만 바로잡으라고 돌려보냈더니 표를 빼고 "엑셀에 470건을 담았습니다" 한 문장만 다시 썼다. 표를 잃은 답은 받지 않고
+                # 앞선 답을 쓴다(틀린 건수 문장은 finish 의 _fix_file_claims 가 지우고 실제 건수를 적는다).
+                reply = {**reply, 'content': told_draft}
+            answer = finish(reply['content'] if stopped else await settle(reply['content']))
             messages.append({'role': 'assistant', 'content': answer})
             await emit({'type': 'answer', 'text': answer, 'stopped': stopped})
-            return Outcome(answer, messages, step, stopped, usage)
+            return outcome(answer, step, stopped)
         messages.append({'role': 'assistant', 'content': reply['content'] or None,
                          'tool_calls': [{'id': call['id'], 'type': 'function',
                                          'function': {'name': call['name'], 'arguments': call['arguments'] or '{}'}} for call in calls]})
@@ -325,6 +488,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
         for call in calls:
             repeated = False
             called.add(call['name'])
+            call_names[call['id']] = call['name']
             try:
                 arguments = parse_arguments(call['arguments'])
                 called.add(str(arguments.get('tool') or ''))
@@ -395,8 +559,12 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                         fresh = local.sources.take_fresh()
                         if fresh:
                             await emit({'type': 'sources', 'sources': fresh})
+                    if _bare(call['name']) == REQUIREMENTS and not result.is_error and local is not None:
+                        # 공고마다 코드가 자격 글을 내 정보와 맞춰 본 결과(my_info_check)를 붙인다: 아는 사실까지 "확인 필요"로 미루지 않게
+                        result.text = matching.annotate(result.text, interests.profile_state(local)[1])
                 if not result.is_error and not repeated:
                     done[same] = 1
+                    call_keys[call['id']] = same
                     seen[same] = result.summary or {}
                     excerpted = excerpted or _bare(call['name']) == REQUIREMENTS
                     if call['name'] in sweep.SEARCH_TOOLS:
@@ -436,11 +604,28 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                     dead[where] = (why, dead.get(where, ('', 0))[1] + 1)
                 if failed[key] >= 2:
                     text += '\n(같은 호출이 같은 이유로 다시 실패했습니다. 인자를 고치거나 다른 방법을 쓰세요.)'
+                if _makes_file(call['name']):
+                    failures.append((call['name'], 'error', why))
+                    # 실측: 엑셀 만들기가 같은 오류로 실패하는데 인자(행)만 바꿔 다섯 번 더 부르다 왕복 상한에 걸렸다(409초).
+                    # 인자가 달라 위의 같은 호출 세기로는 잡히지 않는다: 파일 도구의 실패는 도구 이름으로 센다.
+                    tries = sum(1 for name, kind, _ in failures if name == call['name'] and kind == 'error')
+                    if tries >= 2:
+                        text += (f'\n({call["name"]} 가 이번 질문에서 {tries}번 실패했습니다. 다시 부르지 말고, 파일을 만들지 못했다는 것과 '
+                                 '그 이유를 사실대로 적어 답하세요.)')
+                    stuck = stuck or tries >= 3
                 stuck = stuck or failed[key] >= 3
             await emit({'type': 'tool_result', 'name': call['name'], 'is_error': result.is_error, 'chars': len(result.text),
                         'images': len(result.images), 'summary': result.summary or ({'error': _clip(result.text, 300)} if result.is_error else {})})
             for created in result.files:
+                made.append(created)
                 await emit({'type': 'file', 'file': created})
+            if _makes_file(call['name']) and not result.is_error and not result.files and not repeated:
+                # 오류는 아니지만 파일이 생기지 않았다(실측 대비: 내보낼 자료가 0건이면 export_notices 는 created 없이 돌아온다)
+                failures.append((call['name'], 'empty', _json_value(result.text, 'note')))
+            if _bare(call['name']).startswith('export_') and result.files:
+                rows = _json_value(result.text, 'rows')
+                if isinstance(rows, int):
+                    exported.append(rows)
             if getattr(result, 'event', None) and not result.is_error:      # 화면에 카드로 나가는 결과(질문 카드, 체크리스트)
                 await emit(result.event)
             if getattr(result, 'end_turn', False) and not result.is_error:
@@ -454,10 +639,10 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             images += [(call['name'], mime, data) for mime, data in result.images]
         if waiting is not None:
             # 질문 카드를 띄웠다: 사용자의 답이 다음 메시지로 올 때까지 이 차례를 끝낸다. 카드 앞에 쓴 글이 답이 된다.
-            answer = (reply['content'] or '').strip() or getattr(waiting, 'lead', '') or '확인할 것이 있습니다.'
+            answer = finish((reply['content'] or '').strip()) or getattr(waiting, 'lead', '') or '확인할 것이 있습니다.'
             messages.append({'role': 'assistant', 'content': answer})
             await emit({'type': 'answer', 'text': answer, 'stopped': ''})
-            return Outcome(answer, messages, step, '', usage)
+            return outcome(answer, step, '')
         if not new_calls:
             # 이 차례에 부른 것이 모두 이미 한 조회였다: 모델이 같은 차례를 되풀이하는 고리에 빠진 것이다(실측: 알림을 줘도 똑같이
             # 다시 부른다). 한 번 더 돌려 봐야 그동안 받은 결과 전체를 다시 읽는 값만 치르므로, 바로 마무리하게 한다.
@@ -472,26 +657,218 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             messages.append({'role': 'user', 'content': [{'type': 'text', 'text': note}] + [
                 {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}} for _, mime, data in shown]})
     # 왕복 상한에 걸렸다: 도구 없이 지금까지 찾은 것으로 마무리하게 한다
-    messages.append({'role': 'user', 'content': ('필요한 조회는 이미 다 했습니다. 도구를 더 부르지 말고, 위에서 찾은 자료로 답을 쓰세요. 답의 모양은 평소대로입니다(첫 문장에 확인한 건수와 맞는 건수, 그 아래 표).' if repeating else
+    if squeezed:
+        messages.append({'role': 'user', 'content': ('대화가 길어져 앞선 결과를 여러 번 줄였습니다. 도구를 더 부르지 말고 지금 남아 있는 자료로 답을 마무리하세요. '
+                                                     '확인하지 못한 부분(줄어들어 볼 수 없게 된 내용 포함)은 그렇다고 밝히세요.')})
+    else:
+        messages.append({'role': 'user', 'content': ('필요한 조회는 이미 다 했습니다. 도구를 더 부르지 말고, 위에서 찾은 자료로 답을 쓰세요. 답의 모양은 평소대로입니다(첫 문장에 확인한 건수와 맞는 건수, 그 아래 표).' if repeating else
                                                  '도구를 더 부르지 말고, 지금까지 찾은 내용만으로 답을 마무리하세요. 확인하지 못한 부분은 그렇다고 밝히세요.')})
     quiet = {'thinking': False} if thinks and limits.thinking_steps else {}
-    reply = await llm.complete(messages, **stream, **quiet)
-    for key in usage:
-        usage[key] += int(reply['usage'].get(key) or 0)
+    await squeeze()
+    reply = await ask(messages, **stream, **quiet)
     if not (reply['content'] or '').strip():
         # 빈 답으로 끝나는 일이 있다(실측). 같은 말로 다시 물으면 또 비므로, 비었다고 알리고 이번에는 생각하고 쓰게 한다.
         # 그래도 비면 빈 화면 대신 사정을 알린다.
-        reply = await llm.complete(messages + [{'role': 'user', 'content': '답이 비어 있습니다. 위에서 찾은 자료로 답을 지금 써 주세요.'}], **stream)
-        for key in usage:
-            usage[key] += int(reply['usage'].get(key) or 0)
+        reply = await ask(messages + [{'role': 'user', 'content': '답이 비어 있습니다. 위에서 찾은 자료로 답을 지금 써 주세요.'}], **stream)
         if not (reply['content'] or '').strip():
             reply['content'] = '찾은 자료로 답을 마무리하지 못했습니다. 질문을 조금 좁혀 다시 물어봐 주세요.'
-    reply['content'] = await settle(reply['content'])
-    messages.append({'role': 'assistant', 'content': reply['content']})
+    gap = None if file_told else _file_gap(reply['content'], made, failures, exported)
+    if gap:                                              # 도구 없이 마무리하는 자리에서도 파일에 관한 말은 사실과 맞게(위와 같은 까닭)
+        file_told = True
+        retry = await ask(messages + [{'role': 'assistant', 'content': reply['content']},
+                                      {'role': 'user', 'content': _file_note(gap, made, failures, set(), exported)}], **quiet)
+        if (retry['content'] or '').strip():
+            reply = retry
+    answer = finish(await settle(reply['content']))
+    messages.append({'role': 'assistant', 'content': answer})
     # 되풀이로 넘어온 것은 상한에 걸린 것이 아니다: 찾을 것을 다 찾고 마무리한 보통의 답이다
     stopped = '' if repeating else 'max_steps'
-    await emit({'type': 'answer', 'text': reply['content'], 'stopped': stopped})
-    return Outcome(reply['content'], messages, step if repeating else limits.max_steps, stopped, usage)
+    await emit({'type': 'answer', 'text': answer, 'stopped': stopped})
+    return outcome(answer, step if repeating or squeezed or capped else limits.max_steps, stopped)
+
+
+SHORTENED = '\n… (문맥이 길어져 앞부분만 남겼습니다)'
+IMAGE_CHARS = 2000               # 그림 한 장을 글자 수로 치면(문맥 크기를 어림할 때)
+MAX_RATE = 1.5                   # 글자 하나를 토큰으로 칠 때의 상한(한국어는 보통 1 안팎). 도구 정의처럼 글자 수에 들지 않는 몫이 큰 첫 요청 때문에 어림이 부풀지 않게
+
+
+def _size(messages: list[dict[str, Any]]) -> int:
+    """대화의 대략적인 글자 수(문맥 크기를 어림하는 데 쓴다). 그림은 장마다 IMAGE_CHARS 로 친다."""
+    total = 0
+    for message in messages:
+        content = message.get('content')
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            total += sum(len(str(part.get('text') or '')) if part.get('type') == 'text' else IMAGE_CHARS for part in content if isinstance(part, dict))
+        for call in message.get('tool_calls') or []:
+            total += len(str((call.get('function') or {}).get('arguments') or '')) + 20
+    return total
+
+
+def _makes_file(name: str) -> bool:
+    """파일을 만드는 도구인가(문서·엑셀 만들기, 원본 고치기, 서버에서 내보내기)."""
+    bare = _bare(name)
+    return bare in FILE_TOOLS or bare.startswith('export_')
+
+
+_RAW_CALL = re.compile(r'<tool_call>\s*\{?\s*"?name"?\s*[:=]\s*"?([A-Za-z_][\w]*)|"name"\s*:\s*"([A-Za-z_][\w]*)"\s*,\s*"arguments"')
+
+
+def _raw_call(content: str) -> str:
+    """도구 호출이 해석되지 못하고 글로 남았으면(길이 상한에서 잘린 호출) 그 도구 이름, 아니면 빈 글."""
+    found = _RAW_CALL.search(content or '')
+    return (found.group(1) or found.group(2)) if found else ''
+
+
+def _cut_note(cut: list[str], names: set[str]) -> str:
+    """출력 길이 상한에서 인자가 잘린 호출에 돌려주는 글."""
+    note = (f'이 호출({", ".join(dict.fromkeys(cut))})은 출력 길이 상한(한 번에 쓸 수 있는 글의 양)에 걸려 인자가 중간에 잘렸습니다. '
+            '실행하지 않았습니다. 수십 건이 넘는 목록이나 긴 글을 도구 인자에 직접 써 넣지 마세요.')
+    if EXPORT_TOOL in names:
+        note += f' 공고 목록을 엑셀로 줄 때는 {EXPORT_TOOL} 에 검색 조건만 넘기면 서버가 전체 목록으로 파일을 만듭니다.'
+    return note + ' 그 밖의 문서는 행 수·내용을 줄이거나 여러 번에 나눠 부르세요.'
+
+
+_FILE_WORD = re.compile(r'엑셀|워드|스프레드\s*시트|xlsx|docx|hwpx|(?<![A-Za-z])hwp(?![A-Za-z])|한글\s*(?:파일|문서)|파일|문서(?=[로에를는은이가도]|\s|$)', re.I)
+_MADE_WORD = re.compile(r'담았|담아\s*(?:두었|드렸|놓았|드립니다)|만들었|만들어\s*(?:두었|드렸|놓았|졌|드립니다)|생성(?:했|하였|되었|됐)|저장(?:했|하였|되었|됐)|'
+                        r'첨부(?:했|하였|되었|됐)|작성(?:했|하였|되었|됐)|내보냈|옮겼|넣었|고쳤|수정(?:했|하였|되었|됐)|준비(?:했|하였|되었|됐)|'
+                        r'정리(?:해\s*(?:두었|드렸|놓았|드립니다)|하였|했)|뽑았|추출(?:했|하였)|올렸|드렸|카드로\s*(?:표시|띄|보여|나)|파일\s*카드|카드에서\s*(?:내려|열|미리)')
+_NOT_DONE = re.compile(r'못\s*했|못했|못\s*하|못하|못\s*만|못\s*담|않았|않습니다|않고|없었|없습니다|실패|만들지|저장하지|담지|생성하지|아닙니다|어렵|끊겼|잘렸')
+_DENY_WORD = re.compile(r'만들|생성|저장|담|작성|첨부|내보내|옮기|넣')
+_ASKING = re.compile(r'\?|까요|원하시면|필요하시면|드릴게요|드리겠습니다|하겠습니다|할게요|주시면|주세요')
+_EARLIER = re.compile(r'앞서|이전|아까|앞선|지난번|먼저\s*만든|전에\s*만든|올려\s*주신|첨부하신|보내\s*주신')
+
+
+def _sentences(text: str) -> list[tuple[int, str]]:
+    """표가 아닌 줄의 문장들: (줄 번호, 문장)."""
+    found = []
+    for number, line in enumerate((text or '').split('\n')):
+        if _ROW.match(line):
+            continue
+        for sentence in re.split(r'(?<=[.!。])\s+', line):
+            if sentence.strip():
+                found.append((number, sentence))
+    return found
+
+
+def _claims_file(sentence: str) -> bool:
+    """이번 답에서 파일을 만들었다(담았다·첨부했다)고 말하는 문장인가."""
+    return bool(_FILE_WORD.search(sentence) and _MADE_WORD.search(sentence)) and not _NOT_DONE.search(sentence) \
+        and not _ASKING.search(sentence) and not _EARLIER.search(sentence)
+
+
+def _denies_file(sentence: str) -> bool:
+    """파일을 만들지 못했다고 말하는 문장인가."""
+    return bool(_FILE_WORD.search(sentence) and _NOT_DONE.search(sentence) and _DENY_WORD.search(sentence)) and not _EARLIER.search(sentence)
+
+
+def _json_value(text: str, key: str) -> Any:
+    """JSON 결과 글의 맨 위 값 하나(읽지 못하면 None)."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return data.get(key) if isinstance(data, dict) else None
+
+
+def _miscounted(sentence: str, exported: list[int]) -> bool:
+    """파일에 담았다는 문장의 건수가 내보내기 도구가 실제로 담은 건수(rows)와 하나도 맞지 않는가."""
+    counts = _stated_counts(sentence)
+    return bool(exported and counts and _claims_file(sentence) and not counts & set(exported))
+
+
+def _file_gap(answer: str, made: list[dict[str, Any]], failures: list[tuple[str, str, str]], exported: list[int] | None = None) -> str | None:
+    """답이 파일에 관해 이번 차례에 일어난 일과 다른 말을 하는가. 'claim' = 만들지 않은 파일을 만들었다고 함,
+    'deny' = 만든 파일을 못 만들었다고 함(만들다 실패한 것이 함께 있으면 어느 파일 이야기인지 가릴 수 없어 보지 않는다),
+    'count' = 엑셀에 담았다는 건수가 내보내기 도구의 rows 와 다름."""
+    sentences = [sentence for _, sentence in _sentences(strip_markers(answer))]
+    if not made and any(_claims_file(sentence) for sentence in sentences):
+        return 'claim'
+    if made and not failures and any(_denies_file(sentence) for sentence in sentences):
+        return 'deny'
+    if made and any(_miscounted(sentence, exported or []) for sentence in sentences):
+        return 'count'
+    return None
+
+
+def _failure_text(failures: list[tuple[str, str, str]]) -> str:
+    """파일을 못 만든 사정을 사용자에게 보일 말로(도구 이름 없이)."""
+    if not failures:
+        return ''
+    name, kind, detail = failures[-1]
+    if kind == 'cut':
+        return '파일에 넣을 내용이 한 번에 쓸 수 있는 길이를 넘어 만드는 요청이 중간에 끊겼습니다'
+    if kind == 'empty':
+        return '담을 자료가 없어 파일을 만들지 않았습니다'
+    detail = ' '.join(str(detail).split())[:120]
+    return '파일을 만드는 중 오류가 났습니다' + (f'({detail})' if detail else '')
+
+
+def _file_note(gap: str, made: list[dict[str, Any]], failures: list[tuple[str, str, str]], names: set[str], exported: list[int] | None = None) -> str:
+    """파일에 관해 사실과 다른 답을 돌려보낼 때 붙이는 글."""
+    if gap == 'count':
+        rows = ', '.join(f'{count:,}건' for count in exported or [])
+        return (f'[답을 내기 전 확인] 엑셀 파일에 실제로 담긴 것은 {rows}입니다(내보내기 도구의 rows). 그런데 방금 답은 파일에 담은 건수를 다르게 적었습니다. '
+                '파일의 건수는 rows 그대로 적어 답을 다시 쓰세요(검색에 걸린 전체 건수와 다르면 둘을 나눠 밝힙니다). 표와 나머지 내용은 그대로 두고 '
+                '답 전체를 다시 씁니다(바꾸는 것은 파일의 건수를 적은 문장뿐입니다).')
+    if gap == 'deny':
+        listed = ', '.join(str(meta.get('name') or '') for meta in made)
+        return (f'[답을 내기 전 확인] 이번 차례에 파일({listed})이 실제로 만들어져 사용자 화면에 카드로 표시되었습니다. 그런데 방금 답은 '
+                '파일을 만들지 못했다고 말합니다. 만든 파일과 거기에 담은 내용을 사실대로 적어 답을 다시 쓰세요.')
+    what = []
+    for name, kind, detail in failures[-3:]:
+        detail = ' '.join(str(detail or '').split())[:150]
+        what.append(f'{name} 호출은 출력 길이 상한에 걸려 인자가 잘려 실행되지 않았습니다' if kind == 'cut' else
+                    f'{name} 호출은 파일을 만들지 않았습니다({detail})' if kind == 'empty' else f'{name} 호출은 오류로 끝났습니다({detail})')
+    happened = '; '.join(what) if what else '파일을 만드는 도구를 부르지 않았습니다'
+    note = (f'[답을 내기 전 확인] 이번 차례에는 파일이 하나도 만들어지지 않았습니다({happened}). 그런데 방금 답은 파일(엑셀·문서)을 만들었다·담았다·'
+            '첨부했다고 말합니다. 사실과 다른 답은 내지 않습니다. ')
+    if EXPORT_TOOL in names:
+        note += f'공고 목록을 엑셀로 줄 때는 {EXPORT_TOOL} 에 검색 조건만 넘기면 됩니다. '
+    if names:
+        note += '지금 도구로 파일을 만들 수 있으면 만들고, 아니면 파일을 만들었다는 말 없이 실제로 일어난 일(파일을 만들지 못했고 왜 그런지)을 그대로 적어 답을 다시 쓰세요.'
+    else:
+        note += '도구는 더 부를 수 없습니다. 파일을 만들었다는 말 없이 실제로 일어난 일(파일을 만들지 못했고 왜 그런지)을 그대로 적어 답을 다시 쓰세요.'
+    return note
+
+
+def _fix_file_claims(answer: str, made: list[dict[str, Any]], failures: list[tuple[str, str, str]], exported: list[int] | None = None) -> str:
+    """돌려보낸 뒤에도 파일에 관해 사실과 다른 문장이 남았으면 그 문장을 지우고 사실을 적는다(마지막 안전장치)."""
+    gap = _file_gap(answer, made, failures, exported)
+    if not gap:
+        return answer
+    wrong = {'claim': _claims_file, 'deny': _denies_file, 'count': lambda sentence: _miscounted(sentence, exported or [])}[gap]
+    lines = (answer or '').split('\n')
+    for number in sorted({number for number, sentence in _sentences(answer) if wrong(sentence)}):
+        if _ROW.match(lines[number]):
+            continue
+        kept = [sentence for sentence in re.split(r'(?<=[.!。])\s+', lines[number]) if sentence.strip() and not wrong(sentence)]
+        lines[number] = ' '.join(kept)
+    text = re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
+    if gap == 'claim':
+        reason = _failure_text(failures)
+        fact = '요청하신 파일은 만들지 못했습니다' + (f'. {reason}.' if reason else '.')
+        return (fact + '\n\n' + text).strip()
+    listed = ', '.join(f'「{meta.get("name")}」' for meta in made if meta.get('name'))
+    if gap == 'count':
+        return (text + '\n\n' + f'{listed} 파일에 담은 것은 ' + ', '.join(f'{count:,}건' for count in exported or []) + '입니다.').strip()
+    return (text + '\n\n' + f'{listed} 파일을 만들었습니다.').strip()
+
+
+# 대화 기록에서 모델에 알려 주던 내부 표기(앞선 답에서 만든 파일, 띄운 질문 카드, 돌려보낸 사정 등). 답에 옮겨 쓰면 지운다.
+_INTERNAL = re.compile(r'[ \t]*\[\s*(?:이 답에서 만든 파일|첨부했던 문서|첨부한 문서|띄운 질문 카드|답을 내기 전 확인|표 점검|질문 카드에 대한 답|이번 차례는|시스템 기록|대화 기록)[^\]\n]*\][ \t]*'
+                       r'|[ \t]*\(\s*(?:시스템 기록|대화 기록)\s*:[^)\n]*\)[ \t]*')
+_FILE_ID = re.compile(r'\s*[(\[]?\s*file_id\s*[:=]\s*[\w.-]+\s*[)\]]?')
+
+
+def strip_markers(text: str) -> str:
+    """답에서 내부 표기를 지운다: 대화 기록용 꺾쇠 표기와 file_id(사용자에게는 뜻이 없는 내부 번호)."""
+    if not text or ('[' not in text and 'file_id' not in text and '기록' not in text):
+        return text
+    cleaned = _FILE_ID.sub('', _INTERNAL.sub('', text))
+    cleaned = re.sub(r'[ \t]+\n', '\n', cleaned)
+    return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
 
 def _coverage(summary: dict[str, Any]) -> tuple[int, int]:
@@ -537,6 +914,47 @@ def _wants_closed(question: str, this_year: int | None = None) -> bool:
 
 
 _HOST = re.compile(r'(?<![\w.@-])((?:[a-z0-9-]+\.)+(?:ac|go|or|co|re|ne)\.kr|(?:[a-z0-9-]+\.)+(?:com|org|net|kr))(?![\w-])', re.I)
+
+
+_OPEN = re.compile(r'접수\s*중')
+_DAY = re.compile(r'(20\d{2})\s*[-./년]?\s*(\d{1,2})\s*[-./월]?\s*(\d{1,2})')
+
+
+def _closed_items(sources: Any, today: date) -> set[int]:
+    """출처 가운데 접수 마감일이 오늘보다 앞선(또는 마감일 없이 상태가 마감인) 공고의 번호."""
+    closed = set()
+    for item in getattr(sources, 'items', None) or []:
+        if not isinstance(item, dict) or 'n' not in item:
+            continue
+        facts = {label: text for label, text in item.get('facts') or [] if isinstance(label, str)}
+        days = [date(int(y), int(m), int(d)) for y, m, d in _DAY.findall(str(facts.get('접수') or '')) if 1 <= int(m) <= 12 and 1 <= int(d) <= 31]
+        if days:
+            if max(days) < today:
+                closed.add(item['n'])
+        elif '마감' in str(facts.get('상태') or ''):
+            closed.add(item['n'])
+    return closed
+
+
+def _fix_status(text: str, sources: Any, today: date | None = None) -> tuple[str, int]:
+    """표·목록의 줄에 "접수 중"이라 적었는데 그 줄이 가리키는 공고가 모두 마감일이 지났으면 "마감"으로 바로잡는다.
+    실측: 마감일이 2026-11-30 인 공고를 12월 1일에 "접수 중"으로 적고 첫 문장도 "접수 중 1건"이라 했다. 지금 신청할 수 있는 것처럼
+    적는 것은 사실과 다른 말이라 받지 않는다. 고친 줄 수를 함께 돌려준다(첫 문장의 건수를 다시 맞추는 데 쓴다)."""
+    if not _OPEN.search(text or ''):
+        return text, 0
+    closed = _closed_items(sources, today or date.today())
+    if not closed:
+        return text, 0
+    lines, fixed = [], 0
+    for line in text.split('\n'):
+        stripped = line.lstrip()
+        if _OPEN.search(line) and (stripped.startswith('|') or re.match(r'(?:[-*•]|\d+[.)])\s', stripped)):
+            cited = {int(number) for group in re.findall(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]', line) for number in re.split(r'\s*,\s*', group)}
+            if cited and cited <= closed:
+                line = _OPEN.sub('마감', line)
+                fixed += 1
+        lines.append(line)
+    return '\n'.join(lines), fixed
 
 
 def _relabel(text: str, sources: Any) -> str:
@@ -585,9 +1003,13 @@ def _similar(words: set[str], earlier: set[str]) -> bool:
 
 
 def _undecided(text: str) -> bool:
-    """신청 자격 판정의 첫 줄이 "확인 필요"인가(질문 카드 없이 그렇게 끝내려는 답을 가린다)."""
+    """신청 자격 판정을 질문 카드 없이 끝내려 하는가: 첫 줄이 "확인 필요"이거나, 첫 줄은 "신청 가능"인데 아래에 확인이 필요한 기준(!)이
+    남아 있다(실측: "신청 가능"이라 써 놓고 "의료기기에 해당하면 가능"이라는 ! 를 남겼다. 결론과 근거가 어긋난다)."""
     head = next((line for line in (text or '').strip().split('\n') if line.strip()), '')
-    return bool(re.match(r'^[#*\s]*확인\s*필요', head)) and ('✓' in text or '!' in text)
+    if re.match(r'^[#*\s]*확인\s*필요', head):
+        return '✓' in text or '!' in text
+    open_items = re.search(r'^\s*(?:[-*]\s*|\|[^|\n]*\|\s*)?!\s', text or '', re.M)
+    return bool(re.match(r'^[#*\s]*신청\s*가능', head)) and bool(open_items)
 
 
 def _table_rows(answer: str) -> list[int]:
@@ -732,7 +1154,7 @@ def _brought(result: Any, local: Any) -> bool:
 
 RECHECK = ('[표 점검] 방금 답의 표에서 신청 자격·지원 내용 칸을 위 get_history_requirements 발췌(eligibility·support)와 줄마다 대조하세요. '
            '발췌에 있는데 칸에서 빠진 조건(관할·소재지 시·군 목록, 본사 기준, 지정 업종(KSIC 등), 먼저 선정돼 있어야 하는 사업, 성장·매출 요건, '
-           '이전·입주 완료 기한, 금액의 구분(총사업비와 정부지원금), 제외 대상)이 있는 줄만, 그 조건을 더한 줄 전체를 표 모양 그대로 다시 쓰세요. '
+           '이전·입주 완료 기한, 금액의 구분(총사업비와 정부지원금), 그 공고에만 있는 제외 대상)이 있는 줄만, 그 조건을 더한 줄 전체를 표 모양 그대로 다시 쓰세요. '
            '한 줄은 | 로 시작해 | 로 끝나고, 첫 칸과 칸 수는 원래 줄과 같게, 원래 칸의 내용은 지우지 않습니다. 발췌에 없는 내용은 더하지 않습니다. '
            '고칠 줄만 쓰고 다른 말은 쓰지 않습니다. 고칠 줄이 없으면 "없음"이라고만 씁니다.')
 
@@ -871,4 +1293,4 @@ def _clip(text: str, limit: int) -> str:
     return text[:limit] + f'\n… (결과가 길어 {limit}자에서 잘랐습니다. 전체 {len(text)}자. 범위를 좁히거나 offset 으로 이어서 보세요.)'
 
 
-__all__ = ['Outcome', 'run', 'system_prompt', 'earlier_searches', 'LlmError']
+__all__ = ['Outcome', 'run', 'system_prompt', 'earlier_searches', 'strip_markers', 'LlmError']

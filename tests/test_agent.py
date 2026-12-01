@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from chat import agent, tools
+from chat import agent, sources, tools
 from chat.llm import Client, LlmError
 from chat.settings import Agent as Limits, Llm, McpServer, Settings
 
@@ -32,7 +32,7 @@ class ScriptedLlm:
                 await on_text(piece)
         return {'content': reply.get('content', ''), 'tool_calls': reply.get('tool_calls', []),
                 'finish_reason': reply.get('finish_reason', 'tool_calls' if reply.get('tool_calls') else 'stop'),
-                'usage': {'prompt_tokens': 10, 'completion_tokens': 5}}
+                'usage': reply.get('usage', {'prompt_tokens': 10, 'completion_tokens': 5})}
 
 
 class FakeHub:
@@ -73,7 +73,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(outcome.messages[3], {'role': 'tool', 'tool_call_id': 'c1', 'content': '{"total": 3}'})
         self.assertEqual(len(original), 2)                               # 넘겨받은 대화는 고치지 않는다
         self.assertEqual(llm.requests[1][0][-1]['role'], 'tool')         # 두 번째 요청에 도구 결과가 실린다
-        self.assertEqual([e['type'] for e in events], ['tool_call', 'tool_result', 'delta', 'answer'])
+        self.assertEqual([e['type'] for e in events], ['context', 'tool_call', 'tool_result', 'delta', 'context', 'answer'])
+        self.assertEqual(events[0], {'type': 'context', 'tokens': 10, 'limit': 262144})       # 요청마다 문맥을 얼마나 채웠는지(설정이 없으면 262,144)
         self.assertEqual(outcome.usage, {'prompt_tokens': 20, 'completion_tokens': 10})
 
     def test_text_is_streamed_only_when_someone_listens_and_interim_text_is_withdrawn(self):
@@ -144,6 +145,8 @@ class AgentTests(unittest.TestCase):
         llm = ScriptedLlm(heavy[:2] + [{'content': '여기까지'}])
         outcome, _ = run(llm, hub, limits=Limits(max_steps=12, turn_prompt_tokens=15))
         self.assertEqual((outcome.answer, outcome.stopped, len(llm.requests), llm.requests[-1][1]), ('여기까지', 'max_steps', 3, None))
+        self.assertEqual(outcome.limit, 'turn_prompt_tokens')                # 어느 상한에 걸렸는지 따로 남긴다(로그·저장용)
+        self.assertEqual(Limits().turn_prompt_tokens, 2_000_000)             # 이제는 안전장치일 뿐이다(문맥은 줄여 가며 이어 간다)
 
     def test_system_prompt_names_servers_and_outages(self):
         from datetime import date
@@ -160,7 +163,7 @@ class ThinkingTests(unittest.TestCase):
         events = []
         outcome, _ = run(llm, FakeHub({}), listener=events.append)
         self.assertEqual((outcome.answer, outcome.stopped, llm.thinking), ('답입니다', '', [None, False]))
-        self.assertEqual([event['type'] for event in events], ['reset', 'delta', 'answer'])
+        self.assertEqual([event['type'] for event in events if event['type'] != 'context'], ['reset', 'delta', 'answer'])
         llm = ScriptedLlm([{'content': '쓰다가 끊긴 답', 'finish_reason': 'length'}])       # 글이 있으면 그대로 내놓는다
         outcome, _ = run(llm, FakeHub({}))
         self.assertEqual((outcome.answer, outcome.stopped, llm.thinking), ('쓰다가 끊긴 답', 'length', [None]))
@@ -921,3 +924,314 @@ class HonestyTests(unittest.TestCase):
         tables = '\n\n'.join('| a |\n|---|\n' + '| x |\n' * count for count in (3, 3, 1))
         first = '웹에서 원문을 찾아 확인했습니다. 확인한 공고는 4건이며, 강원대 1건·한림대 2건·가톨릭관동대 1건입니다.'
         self.assertEqual(agent._count_gap(first + '\n\n' + tables), (7, [3, 3, 1]))
+
+
+class StatusTests(unittest.TestCase):
+    """마감일이 지난 공고를 "접수 중"으로 적은 줄은 "마감"으로 바로잡는다(실측: 11월 30일 마감 공고를 12월 1일에 접수 중이라 적었다)."""
+
+    def book(self):
+        return SimpleNamespace(items=[
+            {'n': 1, 'facts': [['접수', '2026-11-01 ~ 2026-11-30']]},
+            {'n': 2, 'facts': [['접수', '20261110 ~ 20261215']]},
+            {'n': 3, 'facts': [['상태', '마감']]},
+            {'n': 4, 'facts': [['상태', '접수중']]}])
+
+    def test_rows_citing_closed_notices_are_fixed(self):
+        from datetime import date
+        text = ('접수 중 2건입니다.\n| 공고 | 상태 |\n|---|---|\n| 가[1] | 접수 중 |\n| 나[2] | 접수 중 |\n| 다[3] | 접수중 |\n'
+                '| 라[4] | 접수 중 |\n| 마[1, 2] | 접수 중 |\n- 바[1] 접수 중\n접수 중인 것은 [1]뿐입니다.')
+        fixed, count = agent._fix_status(text, self.book(), date(2026, 12, 1))
+        lines = fixed.split('\n')
+        self.assertEqual(count, 3)
+        self.assertEqual(lines[0], '접수 중 2건입니다.')                     # 첫 문장은 모델에게 다시 쓰게 한다
+        self.assertIn('| 가[1] | 마감 |', lines)
+        self.assertIn('| 나[2] | 접수 중 |', lines)                          # 아직 마감 전
+        self.assertIn('| 다[3] | 마감 |', lines)                             # 마감일이 없으면 상태로
+        self.assertIn('| 라[4] | 접수 중 |', lines)
+        self.assertIn('| 마[1, 2] | 접수 중 |', lines)                       # 하나라도 열려 있으면 두기
+        self.assertIn('- 바[1] 마감', lines)
+        self.assertEqual(lines[-1], '접수 중인 것은 [1]뿐입니다.')            # 줄글은 건드리지 않는다
+        self.assertEqual(agent._fix_status('| 가[1] | 접수 중 |', self.book(), date(2026, 11, 30)), ('| 가[1] | 접수 중 |', 0))
+        self.assertEqual(agent._fix_status('| 가 | 접수 중 |', self.book(), date(2026, 12, 1))[1], 0)
+
+
+class FileHonestyTests(unittest.TestCase):
+    """만들지 않은 파일을 만들었다고(또는 반대로) 답하지 않는다. 대화 기록용 내부 표기는 답에 나가지 않는다."""
+    FAILED = tools.ToolResult('sheets 가 비어 있습니다', is_error=True)
+
+    def test_a_claimed_file_that_was_not_made_is_sent_back_with_what_happened(self):
+        hub = FakeHub({'create_spreadsheet': self.FAILED})
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', {})]},
+                           {'content': '223건을 엑셀 문서에 담았습니다.\n\n[이 답에서 만든 파일: 강원 공고.xlsx (file_id: abc123)]'},
+                           {'content': '엑셀 파일은 만들지 못했습니다. 파일을 만드는 중 오류가 났습니다.'}])
+        events = []
+        outcome, _ = run(llm, hub, '그 항목들 엑셀로 뽑아줘', listener=events.append)
+        note = llm.requests[2][0][-1]['content']
+        self.assertIn('파일이 하나도 만들어지지 않았습니다', note)
+        self.assertIn('create_spreadsheet 호출은 오류로 끝났습니다(sheets 가 비어 있습니다)', note)
+        self.assertEqual(outcome.answer, '엑셀 파일은 만들지 못했습니다. 파일을 만드는 중 오류가 났습니다.')
+        self.assertEqual([event['text'] for event in events if event['type'] == 'answer'], [outcome.answer])
+
+    def test_a_claim_that_survives_the_send_back_is_rewritten(self):
+        hub = FakeHub({'create_spreadsheet': self.FAILED})
+        claim = '223건을 확인했습니다. 전체 목록을 엑셀 파일로 만들었습니다.\n\n| 공고 | 마감 |\n|---|---|\n| 가 | 1월 |'
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', {})]}, {'content': claim}, {'content': claim}])
+        outcome, _ = run(llm, hub, '엑셀로 줘')
+        self.assertNotIn('만들었습니다', outcome.answer)
+        self.assertTrue(outcome.answer.startswith('요청하신 파일은 만들지 못했습니다. 파일을 만드는 중 오류가 났습니다(sheets 가 비어 있습니다).'))
+        self.assertIn('223건을 확인했습니다.', outcome.answer)
+        self.assertIn('| 가 | 1월 |', outcome.answer)                     # 표는 건드리지 않는다
+        self.assertEqual(len(llm.requests), 3)                              # 돌려보내는 것은 한 번뿐
+
+    def test_no_file_tool_at_all_is_also_a_false_claim(self):
+        llm = ScriptedLlm([{'content': '목록을 엑셀에 담아 두었습니다.'}, {'content': '목록은 위 표와 같습니다.'}])
+        outcome, _ = run(llm, FakeHub({}), '엑셀로 줘')
+        self.assertIn('파일을 만드는 도구를 부르지 않았습니다', llm.requests[1][0][-1]['content'])
+        self.assertEqual(outcome.answer, '목록은 위 표와 같습니다.')
+
+    def test_a_made_file_is_not_denied_and_true_claims_pass(self):
+        made = tools.ToolResult('{"file_id": "f1"}', files=[{'id': 'f1', 'name': '강원 공고.xlsx'}])
+        hub = FakeHub({'create_spreadsheet': made})
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', {'filename': '강원 공고'})]}, {'content': '223건을 엑셀 파일에 담았습니다.'}])
+        self.assertEqual(run(llm, hub)[0].answer, '223건을 엑셀 파일에 담았습니다.')
+        self.assertEqual(len(llm.requests), 2)
+        denial = '엑셀 파일은 만들지 못했습니다.'
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', {'filename': '강원 공고'})]}, {'content': denial}, {'content': denial}])
+        outcome, _ = run(llm, hub)
+        self.assertIn('파일(강원 공고.xlsx)이 실제로 만들어져', llm.requests[2][0][-1]['content'])
+        self.assertEqual(outcome.answer, '「강원 공고.xlsx」 파일을 만들었습니다.')
+
+    def test_claim_detection_leaves_offers_earlier_files_and_plain_tables_alone(self):
+        for text in ('표로 정리했습니다.', '앞서 만든 엑셀 파일에 같은 공고가 있습니다.', '엑셀로 만들어 드릴까요?', '공고문(HWP 파일)을 열어 확인했습니다.',
+                     '| 첨부파일 | 엑셀 파일로 작성했습니다 |', '첨부파일은 공고문에 있습니다.'):
+            self.assertIsNone(agent._file_gap(text, [], []), text)
+        for text in ('엑셀 문서에 담았습니다.', '전체 목록을 워드 문서로 만들어 두었습니다.', '파일 카드에서 내려받을 수 있습니다.', 'XLSX 파일을 생성했습니다.'):
+            self.assertEqual(agent._file_gap(text, [], []), 'claim', text)
+        self.assertIsNone(agent._file_gap('엑셀 파일을 만들지 못했습니다.', [{'name': 'a.xlsx'}], [('create_document', 'error', 'x')]))      # 하나는 만들고 하나는 실패
+
+    def test_internal_markers_never_reach_the_answer(self):
+        text = ('정리했습니다.\n\n[이 답에서 만든 파일: 강원 공고.xlsx (file_id: Ab-9_x)]\n[띄운 질문 카드(아직 답 없음): 소재지는?]\n'
+                '[첨부했던 문서는 더 이상 보관되어 있지 않습니다: "a.hwp"]\n(시스템 기록: 내부)\n표의 file_id: Zz9 는 내부 번호입니다.')
+        self.assertEqual(agent.strip_markers(text), '정리했습니다.\n\n표의는 내부 번호입니다.')
+        self.assertEqual(agent.strip_markers('출처는 [3] 입니다.'), '출처는 [3] 입니다.')         # 출처 번호는 그대로
+        made = tools.ToolResult('{"file_id": "f1"}', files=[{'id': 'f1', 'name': 'a.docx'}])
+        llm = ScriptedLlm([{'tool_calls': [call('create_document', {'filename': 'a'})]},
+                           {'content': '문서를 만들었습니다.\n\n[이 답에서 만든 파일: a.docx (file_id: f1)]'}])
+        self.assertEqual(run(llm, FakeHub({'create_document': made}))[0].answer, '문서를 만들었습니다.')
+
+    def test_export_results_count_as_files_only_when_created_and_the_rows_must_match(self):
+        empty = tools.ToolResult(json.dumps({'created': None, 'rows': 0, 'total': 0, 'note': '담을 자료가 없어 파일을 만들지 않았습니다(검색에 걸린 자료가 0건입니다).'},
+                                            ensure_ascii=False), summary={'rows': 0})
+        llm = ScriptedLlm([{'tool_calls': [call('export_notices', {'filename': 'a', 'tool': 'search_history', 'arguments': {}})]},
+                           {'content': '엑셀 파일로 만들었습니다.'}, {'content': '검색에 걸린 공고가 없어 파일은 만들지 않았습니다.'}])
+        outcome, _ = run(llm, FakeHub({'export_notices': empty}))
+        self.assertIn('export_notices 호출은 파일을 만들지 않았습니다(담을 자료가 없어', llm.requests[2][0][-1]['content'])
+        self.assertEqual(outcome.answer, '검색에 걸린 공고가 없어 파일은 만들지 않았습니다.')
+        made = tools.ToolResult(json.dumps({'created': '강원.xlsx', 'file_id': 'f1', 'rows': 223, 'total': 223, 'complete': True}),
+                                files=[{'id': 'f1', 'name': '강원.xlsx'}])
+        export = {'tool_calls': [call('export_notices', {'filename': '강원', 'tool': 'search_history', 'arguments': {}})]}
+        llm = ScriptedLlm([export, {'content': '223건을 모두 엑셀 파일에 담았습니다.'}])
+        self.assertEqual(run(llm, FakeHub({'export_notices': made}))[0].answer, '223건을 모두 엑셀 파일에 담았습니다.')
+        self.assertEqual(len(llm.requests), 2)
+        wrong = '152건을 엑셀 파일에 담았습니다.'
+        llm = ScriptedLlm([export, {'content': wrong}, {'content': wrong}])
+        outcome, _ = run(llm, FakeHub({'export_notices': made}))
+        self.assertIn('엑셀 파일에 실제로 담긴 것은 223건입니다', llm.requests[2][0][-1]['content'])
+        self.assertEqual(outcome.answer, '「강원.xlsx」 파일에 담은 것은 223건입니다.')
+        llm = ScriptedLlm([export, {'content': '검색에 걸린 230건 가운데 223건을 엑셀에 담았습니다.'}])
+        self.assertEqual(len(run(llm, FakeHub({'export_notices': made}))[0].answer) > 0 and len(llm.requests), 2)
+
+    def test_the_prompt_sends_result_lists_to_the_export_tool(self):
+        prompt = agent.system_prompt(FakeHub({}))
+        self.assertIn('목록을 엑셀로 달라고 하면 export_notices 를 씁니다', prompt)
+        self.assertIn('create_spreadsheet 는 30행 안팎까지의 작은 표', prompt)
+
+    def test_a_file_tool_that_keeps_failing_with_other_arguments_is_not_retried_forever(self):
+        hub = FakeHub({'create_spreadsheet': self.FAILED})
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', {'filename': f'a{index}'})]} for index in range(3)] +
+                          [{'content': '엑셀 파일은 만들지 못했습니다(sheets 가 비어 있다는 오류).'}])
+        outcome, _ = run(llm, hub)
+        self.assertEqual(len(hub.calls), 3)
+        self.assertIn('2번 실패했습니다. 다시 부르지 말고', llm.requests[2][0][-1]['content'])
+        self.assertIsNone(llm.requests[-1][1])                              # 세 번째 실패 뒤에는 도구 없이 마무리한다
+        self.assertEqual(outcome.answer, '엑셀 파일은 만들지 못했습니다(sheets 가 비어 있다는 오류).')
+
+
+class CutCallTests(unittest.TestCase):
+    """출력 길이 상한에서 인자가 잘린 도구 호출은 실행하지 않는다."""
+
+    def test_a_tool_call_cut_off_by_the_output_limit_is_not_run(self):
+        hub = FakeHub({'create_spreadsheet': tools.ToolResult('만들었음', files=[{'id': 'f', 'name': 'x.xlsx'}]), 'export_notices': tools.ToolResult('ok')})
+        events = []
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', '{}')], 'finish_reason': 'length'},
+                           {'content': '파일을 만들지 못했습니다. 목록이 너무 길었습니다.'}])
+        outcome, _ = run(llm, hub, listener=events.append)
+        self.assertEqual(hub.calls, [])                                     # 잘린 호출은 실행하지 않는다
+        note = llm.requests[1][0][-1]
+        self.assertEqual(note['role'], 'tool')
+        self.assertIn('출력 길이 상한', note['content'])
+        self.assertIn('export_notices 에 검색 조건만 넘기면', note['content'])     # 서버에서 엑셀을 만드는 도구를 알려 준다
+        self.assertEqual(llm.requests[1][0][-2]['tool_calls'][0]['function']['arguments'], '{}')
+        self.assertIn({'type': 'tool_result', 'name': 'create_spreadsheet', 'is_error': True, 'chars': 0, 'images': 0,
+                       'summary': {'error': '출력 길이 상한에 걸려 인자가 잘림(실행하지 않음)'}}, events)
+        self.assertEqual(outcome.answer, '파일을 만들지 못했습니다. 목록이 너무 길었습니다.')
+        # 그 뒤에 만들었다고 답하면 잘렸다는 사정을 들어 돌려보낸다
+        llm = ScriptedLlm([{'tool_calls': [call('create_spreadsheet', '{"rows": [[')], 'finish_reason': 'length'},
+                           {'content': '엑셀 문서에 담았습니다.'}, {'content': '엑셀 문서에 담았습니다.'}])
+        outcome, _ = run(llm, FakeHub({}))
+        self.assertIn('출력 길이 상한에 걸려 인자가 잘려 실행되지 않았습니다', llm.requests[2][0][-1]['content'])
+        self.assertNotIn('export_notices', llm.requests[1][0][-1]['content'])      # 없는 도구는 권하지 않는다
+        self.assertTrue(outcome.answer.startswith('요청하신 파일은 만들지 못했습니다. 파일에 넣을 내용이 한 번에 쓸 수 있는 길이를 넘어'))
+
+    def test_a_call_left_as_raw_text_is_treated_the_same(self):
+        llm = ScriptedLlm([{'content': '<tool_call>\n{"name": "create_spreadsheet", "arguments": {"rows": [["a', 'finish_reason': 'length'},
+                           {'content': '표로 답합니다.'}])
+        outcome, _ = run(llm, FakeHub({}))
+        self.assertIn('create_spreadsheet', llm.requests[1][0][-1]['content'])
+        self.assertEqual((outcome.answer, outcome.stopped), ('표로 답합니다.', ''))
+
+    def test_repeated_cut_calls_end_the_turn(self):
+        cut = {'tool_calls': [call('create_spreadsheet', '{}')], 'finish_reason': 'length'}
+        llm = ScriptedLlm([cut, cut, {'content': '표로 답합니다.'}])
+        outcome, _ = run(llm, FakeHub({}))
+        self.assertEqual((outcome.answer, len(llm.requests), llm.requests[-1][1]), ('표로 답합니다.', 3, None))
+
+
+class ContextTests(unittest.TestCase):
+    """문맥 크기 알림과, 문맥이 차 갈 때 앞선 결과를 줄이는 것."""
+
+    def big_result(self, start, count=40):
+        return json.dumps({'total': 500, 'items': [{'cite': start + index, 'title': f'공고 {start + index}', 'notice_id': f'PBLN_{start + index}',
+                                                    'application_end': '2025-03-31', 'summary': '가' * 400} for index in range(count)]}, ensure_ascii=False)
+
+    def test_each_call_reports_its_prompt_size_against_the_window(self):
+        llm = ScriptedLlm([{'content': '답', 'usage': {'prompt_tokens': 1234, 'completion_tokens': 5}}])
+        llm.settings = SimpleNamespace(context_window=100000)
+        events = []
+        outcome, _ = run(llm, FakeHub({}), listener=events.append)
+        self.assertIn({'type': 'context', 'tokens': 1234, 'limit': 100000}, events)
+        self.assertEqual((outcome.peak, outcome.compressed), (1234, 0))
+
+    def test_old_tool_results_are_compressed_keeping_cite_numbers_and_the_question(self):
+        results = {'search_history': lambda arguments: tools.ToolResult(self.big_result(arguments['offset'] + 1))}
+        hub = FakeHub(results)
+        # 창은 10,000토큰. 매 요청이 7,500·8,000토큰을 읽었다고 하면 70%(7,000)를 넘어 다음 요청 전에 줄인다
+        usage = lambda tokens: {'prompt_tokens': tokens, 'completion_tokens': 10}
+        llm = ScriptedLlm([{'tool_calls': [call('search_history', {'offset': 0}, 'a')], 'usage': usage(2000)},
+                           {'tool_calls': [call('search_history', {'offset': 100}, 'b')], 'usage': usage(7500)},
+                           {'tool_calls': [call('search_history', {'offset': 0}, 'c')], 'usage': usage(3000)},
+                           {'content': '찾은 공고는 [1] [101] 입니다.', 'usage': usage(3000)}])
+        llm.settings = SimpleNamespace(context_window=10000)
+        events = []
+        history = [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '앞선 질문'}, {'role': 'assistant', 'content': '나' * 5000},
+                   {'role': 'user', 'content': '강원 AI 공고 전부 찾아줘'}]
+        outcome = asyncio.run(agent.run(llm, hub, history, Limits(), events.append))
+        self.assertIn({'type': 'stage', 'stage': 'compressing'}, events)
+        self.assertGreaterEqual(outcome.compressed, 1)
+        third = llm.requests[2][0]
+        self.assertEqual((third[0]['content'], third[3]['content']), ('S', '강원 AI 공고 전부 찾아줘'))     # 안내문과 이번 질문은 그대로
+        first_result = next(message['content'] for message in third if message.get('tool_call_id') == 'a')
+        self.assertIn('compressed_note', first_result)                     # 먼저 받은 결과부터 줄인다
+        self.assertIn('"cite":1,"title":"공고 1","notice_id":"PBLN_1","application_end":"2025-03-31"', first_result)
+        self.assertNotIn('가가가', first_result)
+        self.assertEqual(len(hub.calls), 3)                                 # 줄인 결과는 "이미 끝난 조회"가 아니다: 다시 부르면 실행한다
+        self.assertEqual(outcome.peak, 7500)
+        self.assertEqual([event['tokens'] for event in events if event['type'] == 'context'], [2000, 7500, 3000, 3000])
+
+    def test_search_lists_are_compressed_before_excerpts_and_repeated_compression_ends_the_turn(self):
+        excerpt = lambda arguments: tools.ToolResult(json.dumps({'items': [{'cite': 900 + index, 'title': f'발췌 {index}', 'notice_id': f'PBLN_9{index}',
+                                                                            'eligibility': '강원 소재 중소기업 ' * 60, 'support': '최대 1억 원 ' * 60}
+                                                                           for index in range(10)]}, ensure_ascii=False))
+        hub = FakeHub({'search_history': lambda arguments: tools.ToolResult(self.big_result(1, 200)), 'get_history_requirements': excerpt})
+        usage = lambda tokens: {'prompt_tokens': tokens, 'completion_tokens': 10}
+        llm = ScriptedLlm([{'tool_calls': [call('search_history', {}, 'b')], 'usage': usage(100)},
+                           {'tool_calls': [call('get_history_requirements', {'notice_ids': ['1']}, 'a')], 'usage': usage(7500)},
+                           {'tool_calls': [call('get_history_requirements', {'notice_ids': ['2']}, 'c')], 'usage': usage(3000)},
+                           {'content': '답', 'usage': usage(3000)}])
+        llm.settings = SimpleNamespace(context_window=10000)
+        outcome, _ = run(llm, hub, '질문 ' * 1000)
+        third = llm.requests[2][0]
+        listing = next(message['content'] for message in third if message.get('tool_call_id') == 'b')
+        first = next(message['content'] for message in third if message.get('tool_call_id') == 'a')
+        self.assertIn(sources.COMPACT_NOTE, listing)                       # 검색 목록이 먼저 줄었다(잘린 JSON 이라 번호·이름 줄로)
+        self.assertIn('[1] 공고 1 · PBLN_1 · 2025-03-31', listing)
+        self.assertNotIn(sources.COMPACT_NOTE, first)                         # 방금 받은 발췌는 그대로(목록만 줄여도 충분했다)
+        small = json.loads(sources.compact(excerpt({}).text))
+        self.assertEqual(len(small['items'][0]['eligibility']), sources.EXCERPT_CHARS)      # 발췌는 줄여도 앞부분을 남긴다
+        # 줄이기를 거듭하면 더 가져오지 않고 마무리한다
+        looping = [{'content': '여기까지', 'tool_calls': [call('search_history', {'n': index}, f'x{index}')], 'usage': usage(9000)} for index in range(8)]
+        llm = ScriptedLlm(looping + [{'content': '여기까지', 'usage': usage(3000)}])
+        llm.settings = SimpleNamespace(context_window=10000)
+        outcome, _ = run(llm, hub)
+        self.assertEqual((outcome.answer, outcome.stopped, outcome.limit, outcome.compressed), ('여기까지', 'max_steps', 'context', 3))
+        self.assertIn('앞선 결과를 여러 번 줄였습니다', llm.requests[-1][0][-1]['content'])
+        self.assertIsNone(llm.requests[-1][1])
+
+    def test_nothing_is_compressed_below_the_threshold(self):
+        hub = FakeHub({'search_history': tools.ToolResult(self.big_result(1))})
+        llm = ScriptedLlm([{'tool_calls': [call('search_history', {})]}, {'content': '답'}])
+        events = []
+        outcome, _ = run(llm, hub, listener=events.append)
+        self.assertNotIn({'type': 'stage', 'stage': 'compressing'}, events)
+        self.assertEqual(outcome.compressed, 0)
+
+    def test_compact_keeps_numbers_and_names_even_for_clipped_json(self):
+        text = self.big_result(1, 5)
+        small = sources.compact(text)
+        self.assertLess(len(small), len(text))
+        self.assertEqual([item['cite'] for item in json.loads(small)['items']], [1, 2, 3, 4, 5])
+        self.assertEqual(json.loads(small)['total'], 500)
+        clipped = sources.compact(self.big_result(1, 20)[:6000] + '\n… (결과가 길어 6000자에서 잘랐습니다.)')
+        self.assertIn('(전체 500건)', clipped)
+        self.assertIn('[1] 공고 1 · PBLN_1 · 2025-03-31', clipped)
+        self.assertEqual(sources.compact('짧은 글'), '짧은 글')
+
+    def test_settings_carry_the_context_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.toml'
+            path.write_text('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\ncontext_window = 131072\n', encoding='utf-8')
+            self.assertEqual(Settings.load(path).llm.context_window, 131072)
+        self.assertEqual(Llm('http://x/v1', 'm').context_window, 262144)
+
+
+class ChatRecordTests(unittest.TestCase):
+    """채팅 처리: 질문마다 한 줄 로그, 상한에 걸린 답의 표시, 앞선 답의 파일은 답의 글이 아니라 안내문 끝으로."""
+
+    def test_the_answer_is_logged_and_a_stopped_answer_is_marked(self):
+        from starlette.testclient import TestClient
+        from chat import auth, web
+        from chat.settings import Web
+        data = tempfile.mkdtemp(prefix='rndchat-test-')
+        self.addCleanup(__import__('shutil').rmtree, data, True)
+        seen = []
+
+        async def runner(messages, listener, local=None):
+            seen.append((messages, local.system_note))
+            if len(seen) == 1:
+                created = {'id': 'f1', 'name': '강원 공고.xlsx', 'kind': 'xlsx'}
+                await listener({'type': 'file', 'file': created})
+                answer = '엑셀에 담았습니다.'
+                await listener({'type': 'answer', 'text': answer, 'stopped': 'max_steps'})
+                return agent.Outcome(answer, messages, 24, 'max_steps', {'prompt_tokens': 2_000_100, 'completion_tokens': 900},
+                                     peak=180_000, compressed=2, limit='turn_prompt_tokens')
+            await listener({'type': 'answer', 'text': '답', 'stopped': ''})
+            return agent.Outcome('답', messages, 1)
+        settings = Settings(llm=Llm('http://llm.test/v1', 'hai'), agent=Limits(), servers=(), web=Web(), data_dir=data)
+        app = web.create_app(settings, auth.Users([{'name': 'kim', 'password': 'plain-password'}]), runner=runner)
+        client = TestClient(app, base_url='http://localhost', follow_redirects=False)
+        client.post('/login', data={'username': 'kim', 'password': 'plain-password'}, headers={'origin': 'http://localhost'})
+        api = {'origin': 'http://localhost', 'x-requested-with': 'rnd-chat'}
+        with self.assertLogs('rnd-chat', 'INFO') as logs:
+            response = client.post('/api/chat', json={'message': '엑셀로 줘'}, headers=api)
+        done = [json.loads(line[6:]) for line in response.text.split('\n') if line.startswith('data: ')][-1]
+        self.assertTrue(any('answer user=kim steps=24' in line and 'prompt=2000100 completion=900 peak=180000 compressed=2 stopped=turn_prompt_tokens' in line
+                            for line in logs.output), logs.output)
+        stored = client.get('/api/conversations/' + done['conversation_id']).json()['messages'][-1]
+        self.assertEqual(stored['stopped'], 'turn_prompt_tokens')
+        # 다음 질문: 앞선 답은 글만 가고(옮겨 적힌 내부 표기도 지워), 만든 파일의 file_id 는 안내문 끝의 기록으로 간다
+        client.post('/api/chat', json={'message': '이어서', 'conversation_id': done['conversation_id']}, headers=api)
+        messages, note = seen[-1]
+        self.assertEqual(messages[-2], {'role': 'assistant', 'content': '엑셀에 담았습니다.'})
+        self.assertIn('「엑셀로 줘」에 대한 답에서 만든 파일: 강원 공고.xlsx (file_id: f1)', note)
+        self.assertIn('file_id 는 답에 적지 않습니다', note)
+        self.assertNotIn('stopped', client.get('/api/conversations/' + done['conversation_id']).json()['messages'][-1])

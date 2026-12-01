@@ -1,0 +1,273 @@
+"""공고문의 신청 자격 글을 내 정보와 글자로 맞춰 본다(코드가 셈한 대조).
+
+실측: 춘천에 있는 벤처기업인데 "춘천·강릉 소재" 조건을 "확인 필요 — 소재지 확인", "벤처 확인서" 조건도 "확인 필요"로 적었다. 모델이
+자격 글과 내 정보를 머릿속으로 맞추다 아는 사실까지 미룬다. 그래서 공고문 발췌(get_history_requirements)를 받을 때 공고마다 이 대조를
+붙여 주고(annotate), 답의 판정 칸도 이것으로 한 번 더 맞춘다(interests.fix_judgements).
+
+- 코드는 글자로 맞출 뿐이라 단정하지 않는다: 충족(ok)·어긋남(no)·비어 있음(missing)·값만 알려 줌(value) 네 가지로 알리고, 가능·불가는 모델이 정한다.
+- 시·군 이름은 흔한 낱말과 겹친다(예산·양산·음성·상주 …). 뒤에 시·군이 붙었거나, 다른 지명과 나란히 적혔거나, 뒤에 "내·소재·관내"가 올 때만 지명으로 본다.
+"""
+from __future__ import annotations
+
+from datetime import date
+import json
+import re
+from typing import Any
+
+from . import interests
+
+# 시도마다 시·군(광역시의 구는 소재지 조건에 거의 쓰이지 않아 뺀다)
+CITIES: dict[str, tuple[str, ...]] = {
+    '부산': ('기장',), '대구': ('달성', '군위'), '인천': ('강화', '옹진'), '울산': ('울주',),
+    '경기': ('수원', '성남', '고양', '용인', '부천', '안산', '안양', '남양주', '화성', '평택', '의정부', '시흥', '파주', '김포', '광명', '광주', '군포',
+           '하남', '오산', '이천', '안성', '의왕', '양주', '구리', '포천', '동두천', '과천', '여주', '양평', '가평', '연천'),
+    '강원': ('춘천', '원주', '강릉', '동해', '태백', '속초', '삼척', '홍천', '횡성', '영월', '평창', '정선', '철원', '화천', '양구', '인제', '고성', '양양'),
+    '충북': ('청주', '충주', '제천', '보은', '옥천', '영동', '증평', '진천', '괴산', '음성', '단양'),
+    '충남': ('천안', '공주', '보령', '아산', '서산', '논산', '계룡', '당진', '금산', '부여', '서천', '청양', '홍성', '예산', '태안'),
+    '전북': ('전주', '군산', '익산', '정읍', '남원', '김제', '완주', '진안', '무주', '장수', '임실', '순창', '고창', '부안'),
+    '전남': ('목포', '여수', '순천', '나주', '광양', '담양', '곡성', '구례', '고흥', '보성', '화순', '장흥', '강진', '해남', '영암', '무안', '함평', '영광',
+           '장성', '완도', '진도', '신안'),
+    '경북': ('포항', '경주', '김천', '안동', '구미', '영주', '영천', '상주', '문경', '경산', '의성', '청송', '영양', '영덕', '청도', '고령', '성주', '칠곡',
+           '예천', '봉화', '울진', '울릉'),
+    '경남': ('창원', '진주', '통영', '사천', '김해', '밀양', '거제', '양산', '의령', '함안', '창녕', '고성', '남해', '하동', '산청', '함양', '거창', '합천'),
+    '제주': ('서귀포',),
+}
+_PROVINCE_OF: dict[str, set[str]] = {}
+for _province, _names in CITIES.items():
+    for _name in _names:
+        _PROVINCE_OF.setdefault(_name, set()).add(_province)
+_ALL_CITIES = sorted(_PROVINCE_OF, key=len, reverse=True)
+_RISKY = {'예산', '부여', '양산', '상주', '음성', '영양', '장수', '고령', '영광', '수원', '화성', '고양', '구리', '광명', '동해', '진도', '보은', '성주',
+          '청도', '광주', '고성', '보성', '강진', '신안', '금산', '공주', '단양', '안성', '하남', '이천', '오산', '영동', '사천', '산청', '의령'}
+
+# 시도의 다른 이름(공고문은 "강원특별자치도", "전라남도"처럼 쓴다)과 묶어 쓰는 이름
+_REGION_NAMES = {
+    '서울': ('서울특별시', '서울시', '서울'), '부산': ('부산광역시', '부산시', '부산'), '대구': ('대구광역시', '대구시', '대구'),
+    '인천': ('인천광역시', '인천시', '인천'), '광주': ('광주광역시', '광주'), '대전': ('대전광역시', '대전시', '대전'),
+    '울산': ('울산광역시', '울산시', '울산'), '세종': ('세종특별자치시', '세종시', '세종'), '경기': ('경기도', '경기'),
+    '강원': ('강원특별자치도', '강원도', '강원'), '충북': ('충청북도', '충북'), '충남': ('충청남도', '충남'),
+    '전북': ('전북특별자치도', '전라북도', '전북'), '전남': ('전라남도', '전남'), '경북': ('경상북도', '경북'), '경남': ('경상남도', '경남'),
+    '제주': ('제주특별자치도', '제주도', '제주'),
+}
+_GROUPS = {'전남광주': '전남·광주', '광주전남': '광주·전남', '대구경북': '대구·경북', '부울경': '부산·울산·경남', '충청권': '대전·세종·충북·충남',
+           '호남권': '광주·전북·전남', '영남권': '부산·대구·울산·경북·경남', '동남권': '부산·울산·경남', '대경권': '대구·경북'}
+_CAPITAL = {'서울', '경기', '인천'}
+_AFTER = r'(?=\s*(?:내|관내|소재|지역|도내|시내|군내|기업|업체|에\s*(?:본사|주|소재|사업장))(?![가-힣])|\s*[·ㆍ,/、(]|\s*\)|\s*$)'
+_SEP = r'\s*[·ㆍ,/、]\s*'
+_ANY_CITY = '(?:' + '|'.join(_ALL_CITIES) + ')'
+_LISTED_BEFORE = re.compile(rf'(?<![가-힣]){_ANY_CITY}(?:시|군)?{_SEP}$')
+_NOT_ECONOMY = re.compile(r'경기\s*(?:침체|불황|둔화|변동|악화|회복|부진|위축|상황|부양)')
+
+
+def _stem(city: str) -> str:
+    city = re.sub(r'\s+', '', city or '')
+    return city[:-1] if len(city) >= 3 and city[-1] in '시군구' else city
+
+
+def _prepare(text: str) -> str:
+    text = ' '.join(str(text or '').split())
+    for group, spread in _GROUPS.items():
+        text = text.replace(group, spread)
+    return _NOT_ECONOMY.sub(' ', text)
+
+
+def cities(text: str) -> list[str]:
+    """글에 지명으로 적힌 시·군(적힌 순서)."""
+    text = _prepare(text)
+    found: dict[str, int] = {}
+    for name in _ALL_CITIES:
+        for match in re.finditer(rf'(?<![가-힣]){name}(시|군)?', text):
+            rest = text[match.end():]
+            suffixed = bool(match.group(1)) and (not re.match(r'[가-힣]', rest) or bool(re.match(r'(?:내|청|에|의|와|과|는|은|및|소재|관내)', rest)))
+            listed = bool(re.match(_SEP + _ANY_CITY, rest)) or bool(_LISTED_BEFORE.search(text[:match.start()]))
+            placed = bool(re.match(_AFTER, rest)) and (name not in _RISKY or len(name) > 2)
+            if suffixed or listed or placed:
+                found.setdefault(name, match.start())
+    return sorted(found, key=found.get)
+
+
+def regions(text: str) -> list[str]:
+    """글에 적힌 시도(묶음 이름은 풀어서)."""
+    text = _prepare(text)
+    found: dict[str, int] = {}
+    for region, names in _REGION_NAMES.items():
+        for name in names:
+            for match in re.finditer(rf'(?<![가-힣]){name}', text):
+                rest = text[match.end():]
+                if len(name) > 2 or re.match(_AFTER, rest) or re.match(r'\s+[가-힣]', rest) and region not in ('광주', '경기', '세종', '제주', '대구'):
+                    found.setdefault(region, match.start())
+                    break
+    return sorted(found, key=found.get)
+
+
+def _region_check(text: str, company: dict[str, Any]) -> tuple[str, str] | None:
+    region, city = company.get('region') or '', _stem(company.get('city') or '')
+    if not region:
+        return ('missing', '소재지 미입력') if interests._NEEDS['region'].search(text) else None
+    named_cities, named_regions = cities(text), regions(text)
+    if city and city in named_cities:
+        return 'ok', f'소재지 충족({city})'
+    capital = re.search(r'수도권\s*(?:소재\s*)?(?:기업\s*)?(?:은\s*)?제외|비\s*수도권|지방\s*소재', text)
+    if capital:
+        return ('no', '소재지 어긋남(수도권 제외)') if region in _CAPITAL else ('ok', f'소재지 충족({region}, 비수도권)')
+    own = [name for name in named_cities if region in _PROVINCE_OF[name]]
+    others = [name for name in named_cities if region not in _PROVINCE_OF[name]]
+    if own and city:                                      # 같은 시도의 다른 시·군만 적혀 있다(예: 원주 회사에 "춘천·강릉 소재")
+        return 'no', f'소재지 어긋남({"·".join(own[:4])} 한정, {city} 없음)'
+    if own:
+        return 'missing', f'시·군 미입력({"·".join(own[:4])} 한정)'
+    if region in named_regions:
+        if others and not re.search(r'전국|도내|시도', text):
+            return 'no', f'소재지 어긋남({"·".join(others[:4])} 한정)'
+        return 'ok', f'소재지 충족({region})'
+    if re.search(r'전국|지역\s*(?:제한\s*)?없음|국내\s*(?:기업|중소)', text):
+        return None
+    foreign = named_regions + [name for name in others if not set(_PROVINCE_OF[name]) & set(named_regions)]
+    if foreign:
+        return 'no', f'소재지 어긋남({"·".join(foreign[:4])})'
+    return None
+
+
+_SME = re.compile(r'중소\s*(?:기업|·|ㆍ|,|/|및|벤처)|대기업\s*(?:은\s*)?제외|\(대기업\s*제외')
+_MIDSIZE = re.compile(r'중견\s*기업|중견|중소\s*[·ㆍ,/]\s*중견')
+_PRE_ONLY = re.compile(r'예비\s*창업자\s*(?:만|전용|에\s*한)|예비\s*창업자\s*\(사업자\s*등록\s*(?:전|없는)')
+_CORP_ONLY = re.compile(r'법인\s*(?:사업자\s*)?(?:만|에\s*한|한정)|법인\s*기업만')
+_SMALL = re.compile(r'소상공인')
+_STARTUP = re.compile(r'(?:초기|창업)\s*기업|스타트업|창업\s*\d+\s*년')
+
+
+def _applicant_check(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:
+    kind = company.get('applicant') or ''
+    found: list[tuple[str, str, str]] = []
+    if not kind:
+        return [('applicant', 'missing', '기업 형태 미입력')] if interests._NEEDS['applicant'].search(text) else []
+    if _PRE_ONLY.search(text):
+        found.append(('applicant', 'ok', '기업 형태 충족(예비창업자)') if kind == '예비창업자' else ('applicant', 'no', '기업 형태 어긋남(예비창업자 전용)'))
+    elif _CORP_ONLY.search(text):
+        found.append(('applicant', 'ok', '기업 형태 충족(법인)') if kind == '법인 중소기업' else ('applicant', 'no', '기업 형태 어긋남(법인 한정)'))
+    elif kind in ('법인 중소기업', '개인사업자') and _SME.search(text):
+        found.append(('applicant', 'ok', '기업 형태 충족(중소기업)'))
+    elif kind == '중견기업' and _MIDSIZE.search(text):
+        found.append(('applicant', 'ok', '기업 형태 충족(중견기업)'))
+    elif kind == '중견기업' and _SME.search(text) and not re.search(r'대기업\s*(?:은\s*)?제외', text):
+        found.append(('applicant', 'no', '기업 형태 어긋남(중소기업 대상)'))
+    if _SMALL.search(text):
+        employees = company.get('employees')
+        found.append(('employees', 'missing', '소상공인 여부: 상시근로자 미입력') if employees is None else
+                     ('employees', 'value', f'소상공인 기준과 대조(상시근로자 {employees:,}명)'))
+    return found
+
+
+def _age_check(text: str, company: dict[str, Any], today: date) -> tuple[str, str] | None:
+    founded = company.get('founded') or ''
+    if company.get('applicant') == '예비창업자':
+        return None
+    span = interests.age_text(founded, today).split('(')[0] if founded else ''
+    rule = interests._AGE_RULE.search(text)
+    if rule:
+        meets = interests.age_check(text, founded, today)
+        if meets is None:
+            return 'missing', '설립일 미입력'
+        limit = rule.group(0).strip()
+        return ('ok', f'업력 충족({span.replace("업력 ", "")}, {limit})') if meets else ('no', f'업력 어긋남({span.replace("업력 ", "")}, {limit})')
+    if interests._NEEDS['founded'].search(text) and not founded:
+        return 'missing', '설립일 미입력'
+    return None
+
+
+_CERT_WORDS = {'벤처기업': r'벤처\s*(?:기업|확인|인증)', '이노비즈': r'이노비즈|기술\s*혁신형\s*중소기업', '메인비즈': r'메인비즈|경영\s*혁신형\s*중소기업',
+               '기업부설연구소': r'기업\s*부설\s*연구소', '연구전담부서': r'연구\s*개발?\s*전담\s*부서', '여성기업': r'여성\s*기업',
+               '장애인기업': r'장애인\s*기업', '사회적기업': r'사회적\s*기업', '특허 보유': r'특허'}
+
+
+def _conditional(text: str, at: int) -> bool:
+    """괄호 안에서 "연구소는 기업부설연구소 인정서 필수"처럼 어떤 경우에만 붙는 조건인지(실측: 이것을 "기업부설연구소 없음"으로 알려 확인 필요가 됐다)."""
+    opened = text.rfind('(', 0, at)
+    if opened < 0 or text.rfind(')', 0, at) > opened:
+        return False
+    return bool(re.search(r'[가-힣](?:은|는|인\s*경우|일\s*때|의\s*경우)\s', text[opened:at]))
+
+
+def _cert_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:
+    held = company.get('certs') or []
+    found = []
+    for cert, pattern in _CERT_WORDS.items():
+        hits = [match for match in re.finditer(pattern, text) if not _conditional(text, match.start())]
+        if not hits:
+            continue
+        if cert in held:
+            found.append(('certs', 'ok', f'{cert} 보유'))
+        elif held:                                       # 인증·보유를 적어 두었으면 적힌 것만 있다
+            found.append(('certs', 'no', f'{cert} 없음'))
+        else:
+            found.append(('certs', 'missing', f'{cert} 여부 미입력'))
+    return found
+
+
+def _leader_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:
+    held = company.get('leader') or []
+    found = []
+    for item, pattern in (('청년', r'청년|만\s*39\s*세'), ('여성', r'여성\s*(?:대표|기업인|창업)|대표자?\s*(?:가|의|는)?\s*여성')):
+        if not re.search(pattern, text):
+            continue
+        name = interests.LEADER_NAMES[item]
+        found.append(('leader', 'ok', f'대표자 {name}') if item in held else ('leader', 'no', f'대표자 {name} 아님') if held else
+                     ('leader', 'missing', '대표자 미입력'))
+    return found
+
+
+def check(text: Any, company: dict[str, Any] | None, today: date | None = None) -> list[tuple[str, str, str]]:
+    """자격 글과 내 정보의 대조. [(항목 키, ok|no|missing|value, 짧은 글)]. 내 정보가 비어 있으면 빈 목록."""
+    if not company or not any(company.get(key) not in ('', None, []) for key in interests.FACTS):
+        return []
+    if isinstance(text, list):
+        text = ' '.join(str(part) for part in text)
+    text = _prepare(text)
+    today = today or date.today()
+    found: list[tuple[str, str, str]] = []
+    region = _region_check(text, company)
+    if region:
+        found.append(('region', *region))
+    found += _applicant_check(text, company)
+    age = _age_check(text, company, today)
+    if age:
+        found.append(('founded', *age))
+    for key in ('employees', 'revenue', 'industry'):
+        if key == 'employees' and any(entry[0] == 'employees' for entry in found):
+            continue
+        if not interests._NEEDS[key].search(text):
+            continue
+        value = company.get(key)
+        if value in ('', None):
+            found.append((key, 'missing', f'{interests.FACTS[key]} 미입력'))
+        else:
+            found.append((key, 'value', f'{interests.FACTS[key]}({interests._value(company, key, today)}) 대조'))
+    found += _cert_checks(text, company)
+    found += _leader_checks(text, company)
+    return found
+
+
+def describe(found: list[tuple[str, str, str]]) -> str:
+    return ' · '.join(label for _, _, label in found) or '내 정보로 따질 조건을 글에서 찾지 못함'
+
+
+CHECK_KEY = 'my_info_check'
+
+
+def annotate(text: str, company: dict[str, Any] | None, today: date | None = None) -> str:
+    """공고문 발췌 결과(JSON 글)의 공고마다 my_info_check(코드가 셈한 대조)를 붙인다. JSON 이 아니거나 내 정보가 비어 있으면 그대로."""
+    if not company or not any(company.get(key) not in ('', None, []) for key in interests.FACTS):
+        return text
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    entries = data.get('results') if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return text
+    touched = False
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get('eligibility'):
+            entry[CHECK_KEY] = describe(check(entry['eligibility'], company, today))
+            touched = True
+    return json.dumps(data, ensure_ascii=False) if touched else text

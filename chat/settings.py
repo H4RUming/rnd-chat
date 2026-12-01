@@ -19,6 +19,7 @@ class Llm:
     max_tokens: int = 4096
     thinking: str = ''                   # 'on' | 'off' | ''(모델 기본). 생각하는 모델이 답하기 전에 따져 보게 할지
     timeout: float = 300.0
+    context_window: int = 262144         # 모델이 한 번에 읽을 수 있는 토큰 수. 한 번의 요청이 이것의 70%를 넘으면 앞선 결과를 줄여 이어 간다
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class Agent:
     sweep_max_items: int = 5000          # 전체 확인(review_all)이 한 번에 넘겨 보는 자료 수의 상한
     sweep_seconds: float = 600.0         # 전체 확인 한 번에 쓰는 시간의 상한
     turn_result_chars: int = 300000      # 질문 하나에서 모델에 넘기는 도구 결과의 합(모델이 한 번에 읽을 수 있는 양을 넘지 않게)
-    turn_prompt_tokens: int = 600000     # 질문 하나에 모델이 읽는 토큰의 합이 이만큼을 넘으면 더 찾지 않고 답하게 한다(헤매는 실행을 묶는다. 보통은 3만~40만)
+    turn_prompt_tokens: int = 2000000    # 질문 하나에 모델이 읽는 토큰의 합이 이만큼을 넘으면 더 찾지 않고 답하게 한다(헤매는 실행을 묶는 안전장치. 문맥은 줄여 가며 이어 가므로 보통은 닿지 않는다)
     max_images: int = 4
     thinking_steps: int = 1              # [llm] thinking 이 켜져 있을 때, 질문마다 앞의 몇 단계까지 속생각을 쓸지(0 이면 모든 단계)
     thinking_tokens: int = 4000          # 속생각을 쓰는 단계의 길이 상한(속생각 + 답). 넘으면 생각 없이 다시 묻는다
@@ -39,7 +40,8 @@ class Web:
     host: str = '127.0.0.1'
     port: int = 8080
     session_hours: float = 12.0          # 이만큼 쓰지 않으면 다시 로그인
-    max_concurrent: int = 2              # 동시에 처리하는 질문 수(모델 서버에 거는 부하의 상한)
+    max_concurrent: int = 8              # 서버 전체가 동시에 처리하는 질문 수(모델 서버에 거는 부하의 상한. 모델 서버는 10명 안팎을 함께 받게 잡혀 있다)
+    max_per_user: int = 3                # 한 계정이 동시에 답을 받는 대화 수(창·탭을 모두 합쳐서. 한 대화에는 하나씩)
     max_question_chars: int = 4000
     trust_forwarded: bool = False        # Cloudflare 뒤에 둘 때만 true: 접속 IP 를 CF-Connecting-IP 에서 읽는다
     allowed_hosts: tuple[str, ...] = ('127.0.0.1', 'localhost')   # 이 이름으로 온 요청만 받는다(포트 제외)
@@ -128,11 +130,12 @@ class Settings:
             llm=Llm(base_url=base_url, model=str(llm['model']).strip(), api_key=str(llm.get('api_key') or '').strip(),
                     temperature=_number(llm, 'temperature', 0.0, 0.0, 2.0), max_tokens=int(_number(llm, 'max_tokens', 4096, 64, 65536)),
                     timeout=_number(llm, 'timeout', 300.0, 5.0, 3600.0),
+                    context_window=int(_number(llm, 'context_window', 262144, 4096, 10000000)),
                     thinking={True: 'on', False: 'off'}[_flag(llm, 'thinking', True)] if 'thinking' in llm else ''),
             agent=Agent(max_steps=int(_number(agent, 'max_steps', 24, 1, 100)),
                         tool_result_chars=int(_number(agent, 'tool_result_chars', 100000, 1000, 400000)),
                         turn_result_chars=int(_number(agent, 'turn_result_chars', 300000, 10000, 2000000)),
-                        turn_prompt_tokens=int(_number(agent, 'turn_prompt_tokens', 600000, 20000, 20000000)),
+                        turn_prompt_tokens=int(_number(agent, 'turn_prompt_tokens', 2000000, 20000, 20000000)),
                         sweep_max_items=int(_number(agent, 'sweep_max_items', 5000, 100, 200000)),
                         sweep_seconds=_number(agent, 'sweep_seconds', 600.0, 10.0, 7200.0),
                         max_images=int(_number(agent, 'max_images', 4, 0, 16)),
@@ -141,7 +144,8 @@ class Settings:
             servers=tuple(servers),
             web=Web(host=str(web.get('host') or '127.0.0.1'), port=int(_number(web, 'port', 8080, 1, 65535)),
                     session_hours=_number(web, 'session_hours', 12.0, 0.1, 720.0),
-                    max_concurrent=int(_number(web, 'max_concurrent', 2, 1, 16)),
+                    max_concurrent=int(_number(web, 'max_concurrent', 8, 1, 32)),
+                    max_per_user=int(_number(web, 'max_per_user', 3, 1, 8)),
                     max_question_chars=int(_number(web, 'max_question_chars', 4000, 100, 100000)),
                     trust_forwarded=_flag(web, 'trust_forwarded', False), allowed_hosts=_hosts(web),
                     **_tls(web, appconfig.config_path(path).parent)),

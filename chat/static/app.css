@@ -44,6 +44,10 @@ body.app { display: grid; grid-template-columns: var(--side-width) minmax(0, 1fr
 #list .item:hover .row-actions, #list .item:focus-within .row-actions { display: flex; }
 #list .row-actions .icon { width: 28px; height: 28px; border-radius: 6px; }
 #list .row-actions svg { width: 15px; height: 15px; }
+#list .live, #list .unread { flex: none; margin-right: 10px; border-radius: 50%; }
+#list .live { width: 10px; height: 10px; border: 1.5px solid var(--line-strong); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+#list .unread { width: 6px; height: 6px; margin-right: 12px; background: var(--accent-2); }
+#list .item:hover .live, #list .item:focus-within .live, #list .item:hover .unread, #list .item:focus-within .unread { display: none; }
 #list .rename { flex: 1; min-width: 0; margin: 3px; padding: 4px 7px; font-size: 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--surface); outline: none; }
 .side-foot { position: relative; padding-top: 6px; border-top: 1px solid var(--line); }
 .side-foot .user { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border-radius: 8px; }
@@ -188,7 +192,7 @@ th, td { overflow-wrap: break-word; }                    /* 표의 칸은 낱말
 .step-result { margin-left: auto; font: 11.5px var(--mono); color: var(--ink-2); white-space: nowrap; }
 .step.error .step-result { color: var(--error); }
 .step-time { font: 11.5px var(--mono); color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.step-time:empty, .steps-detail:empty, .steps-clock:empty { display: none; }
+.step-time:empty, .steps-detail:empty, .steps-clock:empty, .steps-context:empty { display: none; }
 /* 답을 기다리는 동안: 머리줄이 진행 줄이 된다(지금 하는 일 · 대상 · 전체 시간 · 단계 수). 답이 오면 "작업 n단계" 로 접힌다 */
 .steps.live > summary { display: flex; width: fit-content; max-width: 100%; }
 .steps.live > summary:has(.steps-hint) { flex-wrap: wrap; row-gap: 0; }
@@ -196,6 +200,10 @@ th, td { overflow-wrap: break-word; }                    /* 표의 칸은 낱말
 .steps-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); }
 .steps-detail::before { content: "· "; }
 .steps-clock { margin-left: 2px; font: 11.5px var(--mono); color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.steps-context { font: 11.5px var(--mono); color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.steps-context::before { content: "· "; }
+.steps-context.hot { color: var(--accent); }
+@media (max-width: 520px) { .steps-context .of { display: none; } }
 .steps.empty > summary { cursor: default; }
 .steps.empty > summary:hover { background: none; color: var(--ink-2); }
 .steps.empty > summary .caret { display: none; }
@@ -277,9 +285,20 @@ body.empty .filters { justify-content: center; margin-top: 10px; padding-left: 0
 body.empty .filter-menu { top: calc(100% + 6px); }               /* 첫 화면에서는 아래로, 대화 중에는 입력창 위로 연다(위치는 열 때 잰다) */
 .filter-menu .menu-title { margin: 2px 6px 6px; }
 .choices { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 4px 4px; }
-.menu .choices button { width: auto; height: 30px; padding: 0 11px; gap: 5px; border: 1px solid var(--line-strong); border-radius: 15px; font-size: 13px; color: var(--ink-2); }
-.menu .choices button[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
-.menu .choices button svg { width: 13px; height: 13px; color: var(--accent); stroke-width: 2.6; }
+/* 고른 칩은 채워서 보인다(테두리 굵기·안쪽 여백·글자 굵기는 그대로): 골라도 칩 폭이 바뀌지 않아 옆 칩이 밀리지 않는다 */
+.menu .choices button { width: auto; height: 30px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 15px; font-size: 13px; color: var(--ink-2); transition: background-color .12s, color .12s, border-color .12s; }
+.menu .choices button:hover:not([aria-pressed="true"]) { border-color: var(--ink-3); color: var(--ink); }
+.menu .choices button[aria-pressed="true"], .first .choices button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+/* 켜고 끄는 줄: 글 + 스위치(줄 전체가 스위치) */
+.switchrow { display: flex; align-items: center; justify-content: space-between; gap: 14px; font-size: 13px; color: var(--ink-2); }
+.menu .switchrow { margin-top: 4px; padding: 8px 6px 4px 8px; border-top: 1px solid var(--line); border-radius: 0; }
+.menu .switchrow:hover { background: none; color: var(--ink); }
+.switchrow .switch { width: 32px; height: 18px; border-radius: 9px; }
+.switchrow .switch::after { top: 2px; left: 2px; width: 14px; height: 14px; }
+.switchrow[aria-checked="true"] .switch { background: var(--accent); }
+.switchrow[aria-checked="true"] .switch::after { transform: translateX(14px); }
+.switchrow:disabled { opacity: .45; }
+.switchrow:disabled:hover { color: var(--ink-2); }
 @media (max-width: 820px) { .filters { flex-wrap: wrap; } .filter-menu { max-width: 100%; } }
 /* 예시: 아이콘과 제목만 있는 알약. 누르면 입력창에 질문이 채워진다(바로 보내지 않는다: 조건을 보고 고칠 수 있게). */
 .suggestions { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 540px; margin: 22px auto 0; }
@@ -632,11 +651,11 @@ body:not(.empty) .can button svg { width: 14px; height: 14px; }
 .first .ask { display: grid; gap: 12px; margin-top: 12px; }
 .first .label { margin-bottom: 6px; font: 600 11px var(--mono); letter-spacing: .06em; color: var(--ink-3); }
 .first .choices { padding: 0; }
-.first .choices button { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 15px; background: var(--surface); font-size: 13px; color: var(--ink-2); }
-.first .choices button:hover { border-color: var(--ink-3); color: var(--ink); }
-.first .choices button[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
-.first .choices button svg { width: 13px; height: 13px; color: var(--accent); stroke-width: 2.6; }
+.first .choices button { display: inline-flex; align-items: center; height: 30px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 15px; background: var(--surface); font-size: 13px; color: var(--ink-2); }
+.first .choices button:hover:not([aria-pressed="true"]) { border-color: var(--ink-3); color: var(--ink); }
 .first .choices button.more { border-style: dashed; color: var(--ink-3); }
+.first .switchrow { width: fit-content; max-width: 100%; margin-top: 8px; padding: 2px 0; }
+.first .switchrow:hover:not(:disabled) { color: var(--ink); }
 .first .choices input { width: 150px; height: 30px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: 15px; background: transparent; font-size: 13px; outline: none; }
 .first .choices input:focus { border-style: solid; border-color: var(--accent); box-shadow: var(--ring); }
 .first .go { justify-self: start; margin-top: 2px; padding: 0 18px; border-radius: 17px; }

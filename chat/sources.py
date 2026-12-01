@@ -136,6 +136,10 @@ class Sources:
         self.items[:] = [item for item in self.items if item['n'] in keep]
         self._by_url = {item['url']: item for item in self.items}
 
+    def forget_shown(self, numbers: set[int]) -> None:
+        """이 번호들은 이번 질문에서 자세히 넘긴 적이 없는 것으로 되돌린다(문맥을 줄이며 그 결과를 줄였을 때: 다시 찾으면 자세히 싣는다)."""
+        self._shown -= set(numbers)
+
     def take_fresh(self) -> list[dict[str, Any]]:
         fresh, self.fresh = self.fresh, []
         return fresh
@@ -236,6 +240,83 @@ class Sources:
         """앞선 답에서 이미 쓰인 번호를 모델에 알려 주는 글(이어지는 질문에서 같은 번호로 가리킬 수 있게)."""
         lines = [f'[{item["n"]}] {item["title"]} — {item["url"]}' for item in self.items if item['n'] in cited][-60:]
         return ('\n\n이 대화의 앞선 답에서 쓰인 출처 번호(같은 자료는 같은 번호로 가리킵니다):\n' + '\n'.join(lines)) if lines else ''
+
+
+# 문맥을 줄일 때 자료 하나에 남기는 것: 가리킬 번호와 이름, 그리고 짧은 식별 값(마감일·상태·기관 등)
+_COMPACT_KEYS = ('cite', 'notice_id', 'project_number', 'result_id', 'report_id', 'title', 'project_title', 'application_start', 'application_end',
+                 'status', 'year', 'region', 'organization', 'ministry', 'agency', 'relevance', 'matched', 'seen_before')
+_EXCERPT_KEYS = ('eligibility', 'support', 'period')
+EXCERPT_CHARS = 400                  # 줄일 때 발췌 하나에 남기는 길이
+# 결과 전체에 대한 값 가운데 남기는 것(건수·이어 보기·전체 확인의 결과)
+_COMPACT_TOP = ('total', 'count', 'offset', 'next_offset', 'limit', 'checked', 'matched', 'complete', 'matched_by_year', 'relevance_counts',
+                'scope', 'groups', 'counts', 'file_id', 'name', 'error')
+COMPACT_NOTE = ('문맥이 길어져 이 결과는 줄였습니다. 자료마다 cite 번호·이름·마감일 같은 값은 그대로이니 답에서 같은 번호로 가리키면 됩니다. '
+                '빠진 내용(본문·자격·금액 등)이 필요하면 같은 도구를 다시 부르세요.')
+
+
+def compact(text: str, plain_limit: int = 1500) -> str:
+    """모델이 이미 읽은 도구 결과를 짧게 줄인다(문맥이 꽉 차 갈 때). 자료마다 cite 번호와 이름은 그대로 두어 앞서 쓴 [번호] 가
+    계속 같은 자료를 가리키게 한다. JSON 이 아니면 앞부분만 남긴다. 줄일 것이 없으면 그대로 돌려준다."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if not isinstance(data, (dict, list)):
+        if len(text) <= plain_limit:
+            return text
+        listed = _cited_lines(text)              # 길이 상한에서 잘린 JSON: 자료마다 번호·이름만 글에서 뽑는다
+        if listed:
+            total = re.search(r'"total":\s*(\d+)', text)
+            head = f'(전체 {total.group(1)}건) ' if total else ''
+            return f'{head}{COMPACT_NOTE}\n' + '\n'.join(listed)
+        return text[:plain_limit] + f'\n… ({COMPACT_NOTE} 원래 {len(text):,}자)'
+
+    def shrink(node: Any, depth: int) -> Any:
+        if isinstance(node, list):
+            return [shrink(child, depth + 1) for child in node]
+        if isinstance(node, dict):
+            if 'cite' in node or 'notice_id' in node or 'project_number' in node:
+                kept = {key: (value[:80] if isinstance(value, str) else value) for key, value in node.items()
+                        if key in _COMPACT_KEYS and not isinstance(value, (dict, list))}
+                for key in _EXCERPT_KEYS:                # 공고문 발췌(자격·지원 내용)는 답의 칸이 되므로 앞부분을 남긴다
+                    if node.get(key):
+                        value = node[key] if isinstance(node[key], str) else json.dumps(node[key], ensure_ascii=False)
+                        kept[key] = ' '.join(value.split())[:EXCERPT_CHARS]
+                return kept
+            kept = {}
+            for key, value in node.items():
+                if isinstance(value, (dict, list)):
+                    if depth < 4:
+                        kept[key] = shrink(value, depth + 1)
+                elif key in _COMPACT_TOP or (isinstance(value, (int, float, bool)) and depth == 0) or (isinstance(value, str) and len(value) <= 80 and depth == 0):
+                    kept[key] = value
+            return kept
+        return node[:80] if isinstance(node, str) else node
+    small = shrink(data, 0)
+    if isinstance(small, dict):
+        small['compressed_note'] = COMPACT_NOTE
+    else:
+        small = {'items': small, 'compressed_note': COMPACT_NOTE}
+    out = json.dumps(small, ensure_ascii=False, separators=(',', ':'))
+    return out if len(out) < len(text) else text
+
+
+_CITED = re.compile(r'\{"cite":\s*(\d+)')
+_FIELD = {key: re.compile(r'"' + key + r'":\s*"((?:[^"\\]|\\.){0,200})"') for key in ('title', 'notice_id', 'project_number', 'application_end', 'status', 'region')}
+
+
+def _cited_lines(text: str) -> list[str]:
+    """JSON 으로 읽히지 않는 결과 글에서 자료마다 "[번호] 이름 · 값…" 한 줄씩."""
+    starts = [match for match in _CITED.finditer(text)]
+    lines = []
+    for index, match in enumerate(starts):
+        chunk = text[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(text)]
+        values = {key: pattern.search(chunk) for key, pattern in _FIELD.items()}
+        values = {key: found.group(1)[:80] for key, found in values.items() if found}
+        if values.get('title'):
+            rest = ' · '.join(values[key] for key in ('notice_id', 'project_number', 'application_end', 'status', 'region') if key in values)
+            lines.append(f'[{match.group(1)}] {values["title"]}' + (f' · {rest}' if rest else ''))
+    return lines
 
 
 def cited_numbers(text: str) -> set[int]:

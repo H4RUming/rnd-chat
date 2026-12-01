@@ -11,6 +11,7 @@ import html
 import json
 import re
 import smtplib
+import ssl
 from typing import Any, Awaitable, Callable
 
 from . import docs
@@ -116,7 +117,7 @@ def send(mail: Mail, to: str, subject: str, page: str, plain: str, timeout: floa
     if not re.fullmatch(r'[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+', to or ''):
         raise ValueError('받는 주소가 메일 주소가 아닙니다')
     with smtplib.SMTP(mail.host, mail.port, timeout=timeout) as server:
-        server.starttls()
+        server.starttls(context=ssl.create_default_context())      # 메일 서버의 인증서를 확인한다(기본값은 확인하지 않는다)
         server.login(mail.username, mail.password)
         server.send_message(message(mail, to, subject, page, plain))
 

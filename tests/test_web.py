@@ -211,37 +211,65 @@ class WebTests(unittest.TestCase):
 
     def test_search_conditions_are_kept_per_account_and_told_to_the_model(self):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
+        OPEN = {'kind': 'open', 'from': '', 'to': ''}
         me = kim.get('/api/me').json()
-        self.assertEqual(me['conditions'], {'region': '', 'nationwide': True, 'applicant': '', 'closed': False})      # 전국은 처음부터 켜져 있다
-        self.assertTrue('강원' in me['choices']['regions'] and '개인사업자' in me['choices']['applicants'])
+        self.assertEqual((me['conditions'], me['tags']), ({'region': [], 'nationwide': True, 'fields': [], 'period': OPEN}, []))      # 전국은 처음부터 켜져 있다
+        self.assertTrue('강원' in me['choices']['regions'] and ['open', '1m', '3m', '1y', 'year', 'custom'] == [entry['kind'] for entry in me['choices']['periods']])
         self.ask(kim, '지원사업 알려줘')
         self.assertNotIn('검색 조건', self.local.system_note)                 # 고른 것이 없으면 모델에 아무 말도 덧붙이지 않는다
-        saved = kim.post('/api/conditions', json={'region': '강원', 'applicant': '개인사업자', 'closed': False, 'extra': 1}, headers=API)
-        self.assertEqual(saved.json()['conditions'], {'region': '강원', 'nationwide': True, 'applicant': '개인사업자', 'closed': False})
-        self.assertEqual(kim.get('/api/me').json()['conditions']['region'], '강원')
-        self.assertEqual(lee.get('/api/me').json()['conditions']['region'], '')       # 다른 계정의 것은 그대로다
+        saved = kim.post('/api/conditions', json={'region': '강원', 'applicant': '개인사업자', 'closed': False, 'extra': 1}, headers=API)      # 예전 모양(한 지역)도 받는다
+        self.assertEqual(saved.json()['conditions'], {'region': ['강원'], 'nationwide': True, 'fields': [], 'period': OPEN})
+        self.assertEqual(kim.get('/api/me').json()['conditions']['region'], ['강원'])
+        self.assertEqual(lee.get('/api/me').json()['conditions']['region'], [])       # 다른 계정의 것은 그대로다
         self.ask(kim, '지원사업 알려줘')
         system = self.local.system_note
-        for expected in ('- 지역: 강원과 전국', 'region 에 "강원,전국"', '- 신청 주체: 개인사업자', '"내 조건 기준"', '지금 접수 중인 공고만',
-                         '(조건: 강원·전국 · 개인사업자 · 접수 중)', '질문이 우선'):
+        for expected in ('- 지역: 강원과 전국', 'region 에 "강원,전국"', '지금 접수 중인 공고만 찾습니다(search_notices)',
+                         '(조건: 강원 · 전국 포함 · 접수 중)', '질문이 우선', '강원과 전국이 각각 몇 건'):
             self.assertIn(expected, system)
+        self.assertNotIn('신청 주체', system)                                    # 신청 주체는 내 정보(기업 형태)로 옮겼다
         # 전국은 지역을 고른 뒤에만 끌 수 있다: 끄면 그 지역 공고만 찾는다
         only = kim.post('/api/conditions', json={'region': '강원', 'nationwide': False}, headers=API).json()['conditions']
-        self.assertEqual((only['region'], only['nationwide']), ('강원', False))
+        self.assertEqual((only['region'], only['nationwide']), (['강원'], False))
         self.ask(kim, '지원사업 알려줘')
         self.assertIn('- 지역: 강원만', self.local.system_note)
         self.assertIn('(조건: 강원 · 접수 중)', self.local.system_note)
         self.assertEqual(kim.post('/api/conditions', json={'nationwide': False}, headers=API).json()['conditions']['nationwide'], True)
-        # 고를 수 없는 값은 버리고, 마감 포함만 켜도 조건으로 알린다
+        # 고를 수 없는 값은 버린다. 예전 "마감 포함"(closed)은 최근 1년(등록일 기준, 마감 포함)으로 옮긴다
         self.assertEqual(kim.post('/api/conditions', json={'region': '화성', 'applicant': ['x'], 'closed': True}, headers=API).json()['conditions'],
-                         {'region': '', 'nationwide': True, 'applicant': '', 'closed': True})
+                         {'region': [], 'nationwide': True, 'fields': [], 'period': {'kind': '1y', 'from': '', 'to': ''}})
         self.ask(kim, '지원사업 알려줘')
-        self.assertIn('마감된 공고까지 포함', self.local.system_note)
+        self.assertIn('마감된 공고 포함', self.local.system_note)
+        self.assertIn('search_history 에 posted_from="', self.local.system_note)
         self.assertIn('- 지역: 전국(지역을 가리지 않고', self.local.system_note)
         self.assertEqual(kim.post('/api/conditions', content=b'{', headers=API).status_code, 400)
         self.assertEqual(kim.post('/api/conditions', json={}, headers=ORIGIN).status_code, 403)       # 바꾸는 요청은 화면에서 온 것만 받는다
+        # 여러 시도: 고를 수 있는 것만 정해진 순서로, 겹치지 않게 남기고, 각 지역과 전국을 함께 찾게 한다
+        many = kim.post('/api/conditions', json={'region': ['충북', '화성', '강원', '충북'], 'period': {'kind': 'year'}}, headers=API).json()['conditions']
+        self.assertEqual((many['region'], many['nationwide'], many['period']['kind']), (['강원', '충북'], True, 'year'))
+        self.ask(kim, '지원사업 알려줘')
+        year = __import__('datetime').date.today().year
+        for expected in ('- 지역: 강원·충북과 전국', 'region 에 "강원,충북,전국"', '고른 지역 각각과 전국이 몇 건', '(조건: 강원·충북 · 전국 포함 · 올해)',
+                         f'posted_from="{year}-01-01"'):
+            self.assertIn(expected, self.local.system_note)
+        kim.post('/api/conditions', json={'region': ['경기', '대구'], 'nationwide': False, 'period': {'kind': 'custom', 'from': '2026-06-30', 'to': '2026-01-01'}}, headers=API)
+        self.ask(kim, '지원사업 알려줘')
+        for expected in ('- 지역: 대구·경기만', 'region 에 "대구,경기"를 넣습니다', '고른 지역 각각이 몇 건', '(조건: 대구·경기 · 2026-01-01~2026-06-30)',
+                         'posted_from="2026-01-01", posted_to="2026-06-30"'):
+            self.assertIn(expected, self.local.system_note)
+        # 분야는 관심 분야 태그 가운데서만 고른다. 태그에서 빠지면 조건에서도 빠진다
+        self.assertEqual(kim.post('/api/conditions', json={'fields': ['인공지능']}, headers=API).json()['conditions']['fields'], [])
+        kim.post('/api/profile', json={'tags': ['인공지능', '디지털헬스', '양자 센서']}, headers=API)
+        chosen = kim.post('/api/conditions', json={'fields': ['디지털 헬스', '양자 센서', '없는 것'], 'period': {'kind': '3m'}}, headers=API).json()['conditions']
+        self.assertEqual(chosen['fields'], ['디지털헬스', '양자 센서'])
+        self.ask(kim, '공고 찾아줘')
+        for expected in ('- 분야: 디지털헬스·양자 센서', '디지털헬스: "디지털헬스|디지털 헬스|헬스케어|원격의료|웰니스"', '양자 센서: "양자 센서"',
+                         '(조건: 전국 · 디지털헬스·양자 센서 · 최근 3개월)', 'and_text'):
+            self.assertIn(expected, self.local.system_note)
+        kim.post('/api/profile', json={'tags': ['인공지능', '양자 센서']}, headers=API)
+        self.assertEqual(kim.get('/api/me').json()['conditions']['fields'], ['양자 센서'])
+        self.assertEqual(kim.post('/api/conditions', json={'region': 'x', 'nationwide': False, 'period': {'kind': '1m'}}, headers=API).json()['conditions']['region'], [])
         self.app = web.create_app(self.settings, self.users, runner=self.runner, throttle=self.throttle)      # 서버를 다시 띄워도 남아 있다
-        self.assertEqual(self.client('kim').get('/api/me').json()['conditions']['closed'], True)
+        self.assertEqual(self.client('kim').get('/api/me').json()['conditions']['period']['kind'], '1m')
 
     def test_everything_but_login_needs_a_session(self):
         client = self.client()
@@ -366,10 +394,12 @@ class WebTests(unittest.TestCase):
         kim = self.client('kim')
         response, events = self.ask(kim, '인공지능 과제가 몇 건이야?')
         self.assertEqual(response.headers['content-type'].split(';')[0], 'text/event-stream')
-        self.assertEqual([event['type'] for event in events], ['tool_call', 'tool_result', 'answer', 'done'])
+        self.assertEqual([event['type'] for event in events], ['conversation', 'tool_call', 'tool_result', 'answer', 'done'])
         self.assertEqual(events[-1]['index'], 1)
-        self.assertEqual(events[0]['arguments'], {'group_by': 'year'})
+        self.assertEqual(events[1]['arguments'], {'group_by': 'year'})
         conversation_id = events[-1]['conversation_id']
+        self.assertEqual({key: events[0][key] for key in ('id', 'title', 'fresh', 'question', 'regenerate')},      # 새 대화도 처음부터 id 를 안다
+                         {'id': conversation_id, 'title': '인공지능 과제가 몇 건이야?', 'fresh': True, 'question': '인공지능 과제가 몇 건이야?', 'regenerate': False})
         self.assertEqual(self.calls[0], [{'role': 'user', 'content': '인공지능 과제가 몇 건이야?'}])
         _, events = self.ask(kim, '부처별로는?', conversation_id)
         self.assertEqual(events[-1]['conversation_id'], conversation_id)
@@ -558,7 +588,9 @@ class WebTests(unittest.TestCase):
         listed = {entry['id']: entry for entry in kim.get('/api/files').json()['files']}
         self.assertEqual((listed[again['id']]['root'], listed[again['id']]['root_name'], listed[again['id']]['editable']), (meta['id'], '신청서 양식.docx', True))
         self.assertNotIn('root', listed[meta['id']])
-        self.assertIn(f'[이 답에서 만든 파일: 신청서.docx (file_id: {edited["id"]})]', self.calls[-1][1]['content'])    # 앞선 답의 파일을 모델이 다시 가리킬 수 있다
+        # 앞선 답의 파일을 모델이 다시 가리킬 수 있다: file_id 는 답의 글이 아니라 안내문 끝의 기록으로 간다(답 끝에 붙이면 모델이 그 표기를 따라 적었다)
+        self.assertIn(f'에서 만든 파일: 신청서.docx (file_id: {edited["id"]})', self.local.system_note)
+        self.assertNotIn('file_id', self.calls[-1][1]['content'])
         # 미리보기: 파일 정보와 쪽 그림
         info = kim.get(f'/api/files/{again["id"]}/info').json()
         self.assertEqual((info['pages'], info['origin'], len(info['changes'])), (1, 'edited', 1))
@@ -649,7 +681,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual((kim.get('/api/conversations/' + desk).json()['kind'], kim.get('/api/assistant').json()['conversation_id']), ('assistant', desk))
         names = lambda: [spec['function']['name'] for spec in self.local.specs()]
         self.ask(kim, '보통 대화의 질문')
-        self.assertNotIn('save_task', names())                                         # 보통 대화에서는 일을 맡길 수 없다
+        self.assertIn('save_task', names())                                            # 새 대화에서도 일을 맡길 수 있다(결과는 에이전트 대화에)
         # 에이전트 대화에서 말로 맡긴다
         self.make = ('save_task', {'title': '강원 드론', 'what': '강원도 드론 지원사업 공고가 새로 뜨면 알린다', 'days': ['thu', 'mon'], 'time': '9:30', 'notify': 'new', 'mail': True})
         _, events = self.ask(kim, '강원도 드론 공고 새로 뜨면 월·목 9시 반에 메일로도 알려줘', desk)
@@ -865,6 +897,14 @@ class WebTests(unittest.TestCase):
         web.mailer.send = lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain))
         self.restart()
 
+    def apply(self, client, name, email, password):
+        """가입 신청 두 걸음: 신청 → 메일로 온 확인 코드. 돌려주는 것: 둘째 걸음의 응답."""
+        first = client.post('/api/signup', json={'username': name, 'email': email, 'password': password}, headers=API)
+        self.assertEqual(first.json(), {'ok': True, 'verify': True})
+        to, subject, page, plain = self.sent[-1]
+        self.assertTrue(to == email and subject.startswith('가입 확인 코드 ') and password not in page + plain, (to, subject))
+        return client.post('/api/signup', json={'username': name, 'code': subject.rsplit(' ', 1)[1]}, headers=API)
+
     def restart(self):
         self.users = auth.Users([{'name': 'kim', 'password_hash': HASH}, {'name': 'lee', 'password': 'plain-password'}])
         self.app = web.create_app(self.signup_settings, self.users, runner=lambda *args: None, throttle=self.throttle)
@@ -886,10 +926,19 @@ class WebTests(unittest.TestCase):
             response = ask({**good, **change})
             self.assertEqual((response.status_code, response.json().get('field')), (400, field), change)
         self.assertEqual((ask({**good, 'username': 'KIM'}).status_code, ask({**good, 'username': 'lee'}).json()['field']), (409, 'username'))    # 있는 계정의 이름
-        self.assertEqual(ask(good).json(), {'ok': True})
+        # 메일 주소를 확인하기 전에는 신청이 남지 않고 관리자에게도 알리지 않는다
+        database = storage.Database(Path(self.data) / 'chat.sqlite3')
+        self.assertEqual(ask({**good, 'email': 'typo@example.org'}).json(), {'ok': True, 'verify': True})
+        self.assertEqual(([to for to, _, _, _ in self.sent], database.accounts()), (['typo@example.org'], []))
+        early = self.sent[-1][1].rsplit(' ', 1)[1]
+        wrong = ask({'username': '박연구', 'code': '000000' if early != '000000' else '111111'})
+        self.assertEqual((wrong.status_code, wrong.json()['field'], ask({'username': '없는이', 'code': early}).status_code), (400, 'code', 400))
+        self.assertEqual(self.apply(guest, '박연구', 'park@example.org', 'correct horse').json(), {'ok': True})      # 다시 신청하면 앞의 것을 덮어쓴다
+        self.assertEqual(ask({'username': '박연구', 'code': early}).status_code, 400)                  # 앞서 받은 코드는 못 쓴다
+        self.assertEqual([(account['email'], account['status'], account['verified'] > 0) for account in database.accounts()], [('park@example.org', 'pending', True)])
         self.assertEqual(ask({**good, 'email': 'other@example.org'}).status_code, 409)                # 같은 아이디로 또 신청
-        to, subject, page, plain = self.sent[0]
-        self.assertEqual((len(self.sent), to, subject), (1, 'kim@example.org', '가입 신청: 박연구'))    # 관리자에게 알린다
+        to, subject, page, plain = self.sent[2]
+        self.assertEqual((len(self.sent), to, subject), (3, 'kim@example.org', '가입 신청: 박연구'))    # 확인된 뒤에 관리자에게 알린다
         self.assertTrue('park@example.org' in page and 'https://rnd.test/?view=accounts' in page and 'correct horse' not in page + plain and 'scrypt' not in page + plain)
         # 승인 전에는 로그인되지 않고(없는 계정과 똑같이 거절), 관리자 말고는 신청을 볼 수 없다
         refused = guest.post('/login', data={'username': '박연구', 'password': 'correct horse'}, headers=ORIGIN)
@@ -905,7 +954,7 @@ class WebTests(unittest.TestCase):
                           decide('없는이', 'approve').status_code, decide('박연구', 'remove').status_code), (403, 404, 404, 404))
         approved = decide('박연구', 'approve').json()
         self.assertEqual(([entry['name'] for entry in approved['active']], approved['pending']), (['박연구'], []))
-        self.assertEqual([(to, subject) for to, subject, _, _ in self.sent[1:]], [('park@example.org', '가입이 승인되었습니다')])
+        self.assertEqual([(to, subject) for to, subject, _, _ in self.sent[3:]], [('park@example.org', '가입이 승인되었습니다')])
         park = self.client('박연구', 'correct horse')
         self.assertEqual(park.get('/api/me').json()['name'], '박연구')
         self.assertEqual(self.client().post('/login', data={'username': '박연구', 'password': 'wrong'}, headers=ORIGIN).headers['location'], '/login?error=1')
@@ -919,7 +968,7 @@ class WebTests(unittest.TestCase):
         # 거절하면 신청이 사라지고, 등록된 계정을 지우면 로그인과 남긴 것이 함께 사라진다
         kim, guest = self.client('kim'), self.client()
         decide = lambda name, action: kim.post('/api/accounts', json={'name': name, 'action': action}, headers=API)
-        self.assertEqual(guest.post('/api/signup', json={'username': 'choi', 'email': 'choi@example.org', 'password': 'long enough'}, headers=API).json(), {'ok': True})
+        self.assertEqual(self.apply(guest, 'choi', 'choi@example.org', 'long enough').json(), {'ok': True})
         self.assertEqual(decide('choi', 'reject').json()['pending'], [])
         self.assertEqual(guest.post('/login', data={'username': 'choi', 'password': 'long enough'}, headers=ORIGIN).headers['location'], '/login?error=1')
         database = storage.Database(Path(self.data) / 'chat.sqlite3')
@@ -945,8 +994,8 @@ class WebTests(unittest.TestCase):
         self.app = web.create_app(settings, auth.Users(list(settings.users)), runner=lambda *args: None, throttle=self.throttle)
         guest = self.client()
         for name in ('박연구', 'choi'):
-            self.assertEqual(guest.post('/api/signup', json={'username': name, 'email': f'{name}@example.org', 'password': 'correct horse'}, headers=API).json(), {'ok': True})
-        to, subject, page, plain = self.sent[0]
+            self.assertEqual(self.apply(guest, name, f'{name}@example.org', 'correct horse').json(), {'ok': True})
+        to, subject, page, plain = self.sent[1]
         self.assertEqual((to, subject), ('boss@example.org', '가입 신청: 박연구'))                 # [signup] notify 로 간다
         command = f'-m chat.accounts --config {config} approve 박연구'
         for part in ('화면에서 등록하기', 'kim 계정으로 로그인합니다.', '왼쪽 메뉴의 "계정"을 엽니다.', '서버 터미널에서 등록하기', command, f'--config {config} reject 박연구', '알아 둘 것'):
@@ -965,7 +1014,7 @@ class WebTests(unittest.TestCase):
         self.assertTrue(code == 0 and '기다리는 신청 2건' in listing and '박연구  박연구@example.org' in listing and '등록된 계정 0건' in listing, listing)
         code, said = run('approve', '박연구')
         self.assertTrue(code == 0 and '등록했습니다' in said and '승인 메일을 보냈습니다: 박연구@example.org' in said, said)
-        self.assertEqual([(to, subject) for to, subject, _, _ in self.sent[2:]], [('박연구@example.org', '가입이 승인되었습니다')])
+        self.assertEqual([(to, subject) for to, subject, _, _ in self.sent[4:]], [('박연구@example.org', '가입이 승인되었습니다')])
         self.assertEqual(self.client('박연구', 'correct horse').get('/api/me').json()['name'], '박연구')
         self.assertEqual((run('approve', '박연구')[0], run('approve', 'nobody')[0], run('reject', 'choi')[0], '기다리는 신청 0건' in run('list')[1]), (1, 1, 0, True))
         self.assertEqual(guest.post('/login', data={'username': 'choi', 'password': 'correct horse'}, headers=ORIGIN).headers['location'], '/login?error=1')
@@ -991,13 +1040,58 @@ class WebTests(unittest.TestCase):
         wrong = self.client().post('/login', data={'username': 'kim', 'password': 'wrong', 'next': 'accounts'}, headers=ORIGIN)
         self.assertEqual(wrong.headers['location'], '/login?error=1&next=accounts')
 
+    def test_signup_codes_expire_after_wrong_guesses_and_probing_is_limited(self):
+        self.signup_app()
+        guest = self.client()
+        ask = lambda body: guest.post('/api/signup', json=body, headers=API)
+        self.assertEqual(ask({'username': 'choi', 'email': 'choi@example.org', 'password': 'long enough'}).json(), {'ok': True, 'verify': True})
+        code = self.sent[-1][1].rsplit(' ', 1)[1]
+        wrong = '000000' if code != '000000' else '111111'
+        self.assertEqual([ask({'username': 'choi', 'code': wrong}).status_code for _ in range(5)], [400] * 5)
+        late = ask({'username': 'choi', 'code': code})                                     # 다섯 번 틀리면 맞는 코드도 받지 않는다
+        self.assertEqual((late.status_code, late.json().get('expired'), storage.Database(Path(self.data) / 'chat.sqlite3').accounts(), len(self.sent)), (400, True, [], 1))
+        # 있는 아이디인지 거듭 물어보는 것도 접속 주소별로 묶는다
+        answers = [ask({'username': 'kim', 'email': 'x@example.org', 'password': 'long enough'}).status_code for _ in range(web.SIGNUP_TRIES)]
+        self.assertEqual((answers[0], answers[-1]), (409, 429))
+
+    def test_forwarded_addresses_are_trusted_only_from_the_tunnel_and_ipv6_is_limited_by_network(self):
+        import dataclasses
+        self.settings = dataclasses.replace(self.settings, web=dataclasses.replace(self.settings.web, trust_forwarded=True))
+        self.app = web.create_app(self.settings, self.users, runner=self.runner, throttle=self.throttle)
+        fail = lambda client, number, address: client.post('/login', data={'username': f'guess{number}', 'password': 'wrong'},
+                                                           headers={**ORIGIN, 'cf-connecting-ip': address}).headers['location']
+        # 내부망에서 바로 온 요청이 지어낸 CF-Connecting-IP 는 믿지 않는다: 주소를 바꿔 적어도 같은 곳으로 센다
+        direct = self.client()
+        self.assertEqual([fail(direct, number, f'203.0.113.{number}') for number in range(13)][-1], '/login?error=locked')
+        # 같은 장비의 터널이 넘겨준 주소는 믿는다. IPv6 는 뒷자리를 바꿔도 같은 망(/64)으로 세고, 다른 망은 따로 센다
+        tunnel = TestClient(self.app, base_url='http://localhost', follow_redirects=False, client=('127.0.0.1', 50000))
+        self.assertEqual([fail(tunnel, number, f'2001:db8:1:2::{number + 1:x}') for number in range(13)][-1], '/login?error=locked')
+        self.assertEqual(fail(tunnel, 99, '2001:db8:1:3::1'), '/login?error=1')
+        self.assertEqual(fail(tunnel, 98, '198.51.100.7'), '/login?error=1')
+
+    def test_login_bodies_are_small_and_checked_off_the_event_loop(self):
+        client = self.client()
+        big = client.post('/login', data={'username': 'kim', 'password': 'x' * 5000}, headers=ORIGIN)
+        files = client.post('/login', data={'username': 'kim', 'password': PASSWORD}, files={'upload': ('a.bin', b'0' * 100)}, headers=ORIGIN)
+        self.assertEqual((big.status_code, files.status_code, 'set-cookie' in files.headers), (413, 413, False))
+        calls = []
+        real = web.asyncio.to_thread
+
+        async def traced(function, *args, **kwargs):
+            calls.append(function)
+            return await real(function, *args, **kwargs)
+        self.addCleanup(setattr, web.asyncio, 'to_thread', real)
+        web.asyncio.to_thread = traced
+        self.assertEqual((client.post('/login', data={'username': 'kim', 'password': PASSWORD}, headers=ORIGIN).headers['location'], len(calls)), ('/', 1))
+
     def test_signup_requests_are_limited(self):
         self.signup_app(per_hour=4, max_pending=3)
         guest = self.client()
         ask = lambda number: guest.post('/api/signup', json={'username': f'user{number}', 'email': f'u{number}@example.org', 'password': 'long enough'}, headers=API).status_code
         self.assertEqual([ask(number) for number in range(4)], [200, 200, 429, 429])       # 한 접속 주소는 한 시간 한도의 절반까지
         self.assertEqual(len(self.sent), 2)
-        storage.Database(Path(self.data) / 'chat.sqlite3').add_account('waiting', 'w@example.org', HASH, 1.0)
+        for number in range(3):                                                            # 확인을 마친 신청만 검토 대기로 센다
+            storage.Database(Path(self.data) / 'chat.sqlite3').add_account(f'waiting{number}', 'w@example.org', HASH, 1.0)
         self.restart()
         late = self.client().post('/api/signup', json={'username': 'late', 'email': 'l@example.org', 'password': 'long enough'}, headers=API)
         self.assertEqual(late.status_code, 429)                                            # 검토를 기다리는 신청이 한도만큼 쌓였다
@@ -1114,10 +1208,10 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.error = LlmError('모델 서버에 연결하지 못했습니다: ConnectError')
         _, events = self.ask(client, '질문')
-        self.assertEqual(events, [{'type': 'error', 'message': '모델 서버에 연결하지 못했습니다: ConnectError'}])
+        self.assertEqual(events[1:], [{'type': 'error', 'message': '모델 서버에 연결하지 못했습니다: ConnectError', 'dropped': True}])      # 새 대화의 자리는 거둔다
         self.error = RuntimeError('secret internal detail')
         _, events = self.ask(client, '질문')
-        self.assertEqual(events, [{'type': 'error', 'message': '답을 만드는 중 오류가 났습니다.'}])              # 내부 오류 내용은 내보내지 않는다
+        self.assertEqual(events[1:], [{'type': 'error', 'message': '답을 만드는 중 오류가 났습니다.', 'dropped': True}])              # 내부 오류 내용은 내보내지 않는다
         self.assertEqual(client.get('/api/conversations').json()['conversations'], [])
         self.error = None
         self.assertEqual(self.ask(client, '다시')[1][-1]['type'], 'done')                                 # 실패 뒤에도 다음 질문을 받는다

@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from collections import OrderedDict
 import contextlib
 from datetime import datetime, timedelta
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -26,6 +28,7 @@ import re
 import secrets
 import shlex
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
@@ -42,6 +45,7 @@ from starlette.routing import Route
 
 from . import agent, brief, conditions, configfile, docs, editing, files as filestore, geo, hwp, mailer, storage, sweep, tasks
 from . import cards
+from . import interests
 from .auth import Session, Sessions, Throttle, Users, hash_password
 from .llm import Client, LlmError
 from .localtools import NAMES as LOCAL_TOOLS, LocalTools
@@ -55,12 +59,12 @@ API_HEADER, API_HEADER_VALUE = 'x-requested-with', 'rnd-chat'
 STATIC = Path(__file__).resolve().parent / 'static'
 _JS, _CSS, _FONT = 'text/javascript; charset=utf-8', 'text/css; charset=utf-8', 'font/woff2'
 STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'reset.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS,
+                'profile.js': _JS, 'profile.css': _CSS,
                 'd2coding-400.woff2': _FONT, 'd2coding-700.woff2': _FONT, 'd2coding-400-all.woff2': _FONT, 'd2coding-700-all.woff2': _FONT}
 MAX_CONVERSATIONS, MAX_MESSAGES, CONTEXT_MESSAGES = 50, 200, 20
 MAX_ATTACHMENTS, EARLIER_PDF_TEXT, EARLIER_OUTLINE = 3, 8000, 5000
 AGENT_TITLE = '에이전트'          # 에이전트 대화의 제목(대화 목록에 보인다)
 MAX_ADDED_TOPICS = 2             # 보통 대화에서 자주 물은 주제를 데일리 보고에 하루에 몇 개까지 더할지
-UNOPENED_SECONDS = 20            # 응답을 받아 가기 시작하지 않은 질문을 이만큼 기다렸다가 거둔다
 PAGE_WIDTHS = {'thumb': 420, 'full': 1500}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; "
        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -77,6 +81,11 @@ MIN_PASSWORD = 8
 KEEP_VISIT_DAYS = 90             # 접속 기록(IP·위치)을 두는 날 수
 VISIT_EVERY = 600.0              # 같은 계정·같은 IP 의 접속을 기록에 고쳐 적는 간격(초)
 CODE_SECONDS, RESET_SECONDS, PASSKEY_SECONDS = 600, 1800, 300      # 메일 확인 코드, 비밀번호 재설정 링크, 패스키 확인의 유효 시간
+GUEST_FORM = 4096                # 로그인 폼 본문의 상한(로그인하지 않은 사람이 보내므로 읽기 전에 크기를 본다)
+HASHING, HASH_WAITING = 2, 20    # 비밀번호 해시를 동시에 계산하는 수, 그 차례를 기다리게 두는 요청 수(넘으면 바로 거절)
+RESETS_PER_ACCOUNT, RESETS_PER_HOUR = 3, 30      # 재설정 메일: 한 계정에 한 시간에 보내는 수, 전체가 한 시간에 보내는 수
+SIGNUP_TRIES = 30                # 한 접속 주소가 한 시간에 가입 요청을 보낼 수 있는 수(있는 아이디를 캐내지 못하게)
+LOOPBACK = ('127.0.0.1', '::1', '::ffff:127.0.0.1')
 
 
 def _agent(text: str) -> str:
@@ -174,6 +183,20 @@ class Conversations:
             found['title'] = AGENT_TITLE
             self._keep(user, found)
         return found
+
+    def start(self, user: str, question: str) -> dict[str, Any]:
+        """새 대화의 자리를 먼저 만든다(답을 만들기 시작할 때). 답이 저장될 때(append) 처음 파일에 남는다:
+        답을 못 만들면 discard 로 지우고, 서버가 그사이 내려가도 빈 대화가 남지 않는다."""
+        mine = self._data.setdefault(user, OrderedDict())
+        item = {'id': secrets.token_urlsafe(9), 'title': ' '.join(question.split())[:40] or '새 대화', 'messages': [], 'updated': time.time(), 'sources': []}
+        mine[item['id']] = item
+        return item
+
+    def discard(self, user: str, conversation_id: str) -> None:
+        """start 로 만든 자리에 아무것도 저장되지 않았으면 지운다."""
+        item = self.get(user, conversation_id)
+        if item is not None and not item['messages'] and item.get('kind') != 'assistant':
+            self.delete(user, conversation_id)
 
     def post(self, user: str, conversation_id: str, answer: str, **extra: Any) -> dict[str, Any] | None:
         """질문 없이 조수의 글 하나만 잇는다(에이전트가 스스로 알리는 것, 예: 데일리 보고에 주제를 더했다)."""
@@ -348,6 +371,25 @@ def _message(role: str, content: str, files: list | None, **extra: Any) -> dict[
     return message
 
 
+def _history_note(messages: list[dict[str, Any]]) -> str:
+    """앞선 답에 딸린 기록(만든 파일과 그 file_id, 띄운 질문 카드)을 모델에 알려 주는 글. 안내문 끝에 붙인다."""
+    lines, question = [], ''
+    for message in messages:
+        if message.get('role') == 'user':
+            question = ' '.join(str(message.get('content') or '').split())[:40]
+            continue
+        label = f'「{question}」에 대한 답' if question else '앞선 답'
+        if message.get('files'):
+            lines.append(f'- {label}에서 만든 파일: ' + ', '.join(f'{meta["name"]} (file_id: {meta["id"]})' for meta in message['files']))
+        if isinstance(message.get('ask'), dict):         # 사용자가 카드 대신 글로 답할 수 있다
+            asked = '; '.join(str(item.get('question') or '') for item in message['ask'].get('questions') or [])
+            lines.append(f'- {label}에서 띄운 질문 카드{"" if message["ask"].get("answered") else "(아직 답 없음)"}: {asked}')
+    if not lines:
+        return ''
+    return ('\n\n이 대화의 앞선 답에 딸린 기록입니다(사용자 화면에는 카드로 보입니다). 앞서 만든 파일을 고치거나 가리킬 때 file_id 를 쓰되, '
+            '이 기록의 모양이나 file_id 는 답에 적지 않습니다. 이번 답에서 만든 파일은 이번에 도구가 돌려준 결과로만 말합니다:\n' + '\n'.join(lines[-20:]))
+
+
 def _for_model(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """모델에 넘길 앞선 차례들. 에이전트가 혼자 올린 알림(added_topic)은 빼고, 메시지를 지워 같은 쪽 차례가 이어지면
     앞의 것을 빼 사용자·조수가 번갈아 오게 한다(번갈지 않으면 받지 않는 모델이 있다)."""
@@ -400,6 +442,141 @@ class StepLog:
             self._open = None
 
 
+# ── 여러 대화를 함께: 답 하나하나를 연결과 떼어 두고, 다시 붙으면 처음부터 이어 받는다 ─────────────
+class Answer:
+    """대화 하나에서 만들고 있는 답. 화면에 보낼 이벤트를 모아 두어(이어지는 글 조각은 하나로 합친다), 다른 대화로 옮겼다가
+    돌아오거나 새로고침해도 처음부터 다시 받아 이어 볼 수 있다. 연결이 끊겨도 일은 멈추지 않는다(멈추기는 stop 으로만)."""
+    LIMIT = 2000                                     # 모아 두는 이벤트 수의 상한(첫 이벤트는 늘 남긴다)
+    MERGE = ('tool_progress', 'context', 'stage', 'queued')      # 잇달아 오면 마지막 것만 있으면 되는 것
+
+    def __init__(self, user: str, conversation_id: str, first: dict[str, Any]):
+        self.user, self.conversation_id = user, conversation_id
+        self.events: list[dict[str, Any]] = [first]
+        self.listeners: set[asyncio.Queue] = set()
+        self.task: asyncio.Task | None = None
+        self.started, self.finished = time.time(), 0.0
+
+    @property
+    def running(self) -> bool:
+        return not self.finished
+
+    def publish(self, event: dict[str, Any]) -> None:
+        last = self.events[-1]
+        if event['type'] == 'delta' and last['type'] == 'delta':
+            self.events[-1] = {**last, 'text': last['text'] + event['text']}     # 새 dict 로 바꾼다(이미 내보낸 것은 건드리지 않는다)
+        elif event['type'] in self.MERGE and last['type'] == event['type']:
+            self.events[-1] = event
+        else:
+            self.events.append(event)
+            if len(self.events) > self.LIMIT:
+                del self.events[1]
+        for queue in self.listeners:
+            queue.put_nowait(event)
+
+    def close(self) -> None:
+        if not self.finished:
+            self.finished = time.time()
+            for queue in self.listeners:
+                queue.put_nowait(None)
+
+    def attach(self) -> tuple[list[dict[str, Any]], asyncio.Queue | None]:
+        """지금까지 모인 이벤트와, 앞으로 올 이벤트를 받을 줄. 둘 사이에 await 가 없어 빠지거나 겹치는 이벤트가 없다."""
+        backlog = list(self.events)
+        backlog[0] = {**backlog[0], 'elapsed': round(time.time() - self.started, 1)}      # 화면이 시계를 맞춘다(서버와 시각이 달라도)
+        if self.finished:
+            return backlog, None
+        queue: asyncio.Queue = asyncio.Queue()
+        self.listeners.add(queue)
+        return backlog, queue
+
+    def detach(self, queue: asyncio.Queue | None) -> None:
+        self.listeners.discard(queue)
+
+
+class Runs:
+    """지금 만들고 있는 답들(계정, 대화 id → Answer). 끝난 것도 잠시(KEEP 초) 두어, 끝 무렵에 다시 붙은 화면이 마지막 이벤트를 받게 한다."""
+    KEEP = 60.0
+
+    def __init__(self):
+        self._runs: dict[tuple[str, str], Answer] = {}
+
+    def _prune(self) -> None:
+        now = time.time()
+        for key in [key for key, answer in self._runs.items() if answer.finished and now - answer.finished > self.KEEP]:
+            del self._runs[key]
+
+    def add(self, answer: Answer) -> None:
+        self._prune()
+        self._runs[(answer.user, answer.conversation_id)] = answer
+
+    def get(self, user: str, conversation_id: str) -> Answer | None:
+        self._prune()
+        return self._runs.get((user, conversation_id))
+
+    def running(self, user: str) -> list[Answer]:
+        return [answer for (owner, _), answer in self._runs.items() if owner == user and answer.running]
+
+    def busy(self, user: str, conversation_id: str) -> bool:
+        answer = self._runs.get((user, conversation_id))
+        return answer is not None and answer.running
+
+    async def stop(self, user: str, conversation_ids: Any = None) -> int:
+        """그 계정의 답을 멈춘다(conversation_ids 를 주면 그 대화들만). 멈춘 일이 마무리(중단 알림·빈 자리 지우기)를 마칠 때까지 기다린다."""
+        wanted = [answer for answer in self.running(user) if conversation_ids is None or answer.conversation_id in conversation_ids]
+        tasks_ = [answer.task for answer in wanted if answer.task is not None and not answer.task.done()]
+        for task in tasks_:
+            task.cancel()
+        if tasks_:
+            await asyncio.wait(tasks_, timeout=10)
+        return len(wanted)
+
+
+async def relay(answer: Answer):
+    """답의 이벤트를 SSE 로 흘려보낸다: 모아 둔 것부터, 그다음은 오는 대로. 연결이 끊겨도 답을 만드는 일은 그대로 둔다."""
+    backlog, queue = answer.attach()
+    try:
+        for event in backlog:
+            yield f'data: {json.dumps(event, ensure_ascii=False)}\n\n'
+        while queue is not None:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=15)
+            except asyncio.TimeoutError:
+                yield ': keep-alive\n\n'         # 터널·프록시가 조용한 연결을 끊지 않게
+                continue
+            if event is None:
+                break
+            yield f'data: {json.dumps(event, ensure_ascii=False)}\n\n'
+    finally:
+        answer.detach(queue)
+
+
+# 에이전트 대화가 아닌 대화에서도 맡긴 일·메모 도구를 쓴다. 다만 결과는 그 대화가 아니라 에이전트 대화에 올라오므로,
+# 도구 설명·결과·안내에서 "이 대화"를 에이전트 대화로 바꿔 모델이 엉뚱한 곳을 알려 주지 않게 한다.
+AWAY_HEAD = ('여기는 메뉴의 "에이전트" 대화가 아닌, 사용자의 다른 대화입니다. 여기서도 일을 맡고 메모를 적을 수 있지만, '
+             '맡긴 일의 결과와 데일리 보고는 여기가 아니라 에이전트 대화에 올라옵니다.')
+
+
+def _away(text: str) -> str:
+    return (text.replace('이 대화에서 답할 때마다', '어느 대화에서 답하든').replace('이 대화', '에이전트 대화')
+                .replace('여기는 사용자의 에이전트 대화입니다.', AWAY_HEAD))
+
+
+class AwayDesk:
+    """에이전트 대화 밖에서 주는 맡긴 일·메모 도구(tasks.Desk 를 감싸 "이 대화"를 에이전트 대화로 바꾼다)."""
+
+    def __init__(self, desk: Any):
+        self.desk = desk
+
+    def specs(self) -> list[dict[str, Any]]:
+        return [{**spec, 'function': {**spec['function'], 'description': _away(spec['function'].get('description') or '')}} for spec in self.desk.specs()]
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> Any:
+        result = await self.desk.call(name, arguments)
+        if result is not None:
+            result.text = _away(result.text)
+        return result
+
+
 def create_app(settings: Settings, users: Users, runner: Runner | None = None, hub: Hub | None = None,
                sessions: Sessions | None = None, throttle: Throttle | None = None, ip_throttle: Throttle | None = None) -> Starlette:
     web = settings.web
@@ -426,6 +603,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     hub = hub or Hub(settings.servers)
     state: dict[str, Any] = {'llm': None, 'refreshed': 0.0}
     gate = asyncio.Semaphore(web.max_concurrent)
+    runs = Runs()                                    # 지금 만들고 있는 답(계정·대화마다 하나)
 
     async def default_runner(messages: list[dict[str, Any]], listener: agent.Listener, local: Any = None) -> agent.Outcome:
         if state['llm'] is None:
@@ -434,6 +612,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             await hub.refresh()                      # 처음 한 번, 그리고 죽어 있던 서버가 있으면 1분마다 다시 붙어 본다
             state['refreshed'] = time.monotonic()
         system = agent.system_prompt(hub) + (getattr(local, 'system_note', '') or '')
+        if local is not None and getattr(local, 'hub', False) is None:
+            local.hub = hub                          # 엑셀 내보내기(export_notices)가 자료 서버에서 행을 직접 가져온다
         try:
             outcome = await agent.run(state['llm'], hub, [{'role': 'system', 'content': system}] + messages, settings.agent, listener, local)
         except LlmError:
@@ -464,7 +644,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
 
     def profile_of(user: str) -> dict[str, Any]:
         """계정에 딸린 것: notes(에이전트의 메모), conditions(검색 조건), muted(데일리 보고에서 뺀 주제, 다시 더하지 않는다),
-        topics_day·topics_at(자주 물은 주제를 마지막으로 살핀 날·때), start_note(첫 만남에서 적은 메모의 id), mail_off(메일 받기를 끔)."""
+        topics_day·topics_at(자주 물은 주제를 마지막으로 살핀 날·때), start_note(예전 첫 만남이 적은 메모의 id), mail_off(메일 받기를 끔),
+        company(내 정보의 기업 정보), tags(관심 분야 태그 = 데일리 보고의 주제)."""
         data = database.profile(user) if database is not None else {}
         data.pop('updated', None)
         return data
@@ -477,14 +658,76 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     loose: dict[str, dict[str, Any]] = {}                # 저장소 없이 띄운 서버(시험)에서 계정의 조건을 들고 있는 곳
 
     def conditions_of(user: str) -> dict[str, Any]:
-        """입력창 아래에서 고른 검색 조건(지역·신청 주체·접수 상태)."""
-        return conditions.clean(profile_of(user).get('conditions') if database is not None else loose.get(user))
+        """입력창 아래에서 고른 검색 조건(지역·분야·기간). 분야는 지금 관심 분야 태그 가운데 것만 남는다."""
+        return conditions.clean(profile_of(user).get('conditions') if database is not None else loose.get(user), tags_of(user))
+
+    # ── 내 정보: 기업 정보(company)와 관심 분야 태그(tags). 태그는 데일리 보고의 주제(topics)와 늘 같게 맞춘다 ──
+    loose_profile: dict[str, dict[str, Any]] = {}        # 저장소 없이 띄운 서버(시험)에서 계정의 내 정보를 들고 있는 곳
+
+    def company_of(user: str) -> dict[str, Any]:
+        """기업 정보(예전 검색 조건의 신청 주체는 기업 형태로 옮겨 읽는다)."""
+        return interests.company_of(profile_of(user) if database is not None else loose_profile.get(user, {}))
+
+    def keep_company(user: str, company: dict[str, Any]) -> None:
+        if database is None:
+            loose_profile.setdefault(user, {})['company'] = company
+        else:
+            keep_profile(user, company=company)
+
+    def tags_of(user: str) -> list[str]:
+        """관심 분야 태그. 따로 저장한 적이 없는 예전 계정은 데일리 보고의 주제를 태그로 읽는다."""
+        if database is None:
+            return interests.clean_tags(loose_profile.get(user, {}).get('tags'))
+        profile = profile_of(user)
+        if 'tags' in profile:
+            return interests.clean_tags(profile['tags'])
+        return interests.clean_tags((daily_of(user) or {}).get('topics') or [])
+
+    def keep_conditions(user: str, chosen: dict[str, Any]) -> None:
+        """검색 조건을 저장한다. 예전 신청 주체가 조건과 함께 사라지지 않게, 기업 정보를 처음 저장하는 때라면 옮긴 것을 함께 둔다."""
+        if database is None:
+            loose[user] = chosen
+            return
+        profile = profile_of(user)
+        keep_profile(user, conditions=chosen, **({} if 'company' in profile else {'company': interests.company_of(profile)}))
+
+    def keep_tags(user: str, wanted: Any, added: list[str] | tuple[str, ...] = ()) -> list[str]:
+        """관심 분야를 저장하고 데일리 보고의 주제와 검색 조건의 분야를 그것에 맞춘다. added: 에이전트가 스스로 더한 것(화면에 표시)."""
+        tags = interests.clean_tags(wanted)
+        if database is None:
+            loose_profile.setdefault(user, {})['tags'] = tags
+            loose[user] = conditions.clean(loose.get(user), tags)
+            return tags
+        profile = profile_of(user)
+        chosen = conditions.clean(profile.get('conditions'), tags)
+        keep_profile(user, tags=tags, conditions=chosen, **({} if 'company' in profile else {'company': interests.company_of(profile)}))
+        daily = daily_of(user)
+        if daily is not None:
+            database.save_task(user, {**daily, 'topics': tags, 'what': tasks.daily_what(tags, '·'.join(chosen['region'])),
+                                      'added': tasks.added_topics({'topics': tags, 'added': [*(daily.get('added') or []), *added]})})
+        return tags
+
+    def profile_tools(user: str) -> tuple[Callable[[], dict[str, Any]], Callable[[dict[str, Any]], None]]:
+        """update_profile 도구가 기업 정보를 읽고 쓰는 함수."""
+        return (lambda: company_of(user)), (lambda company: keep_company(user, company))
+
+    def profile_note(user: str, local: Any) -> str:
+        """모델에 덧붙이는 내 정보. local.profile 로 기업 정보를 읽게 해 두어, 답의 판정 칸을 내 정보와 맞추는 데 쓴다(interests.fix_judgements)."""
+        company = company_of(user)
+        local.profile = lambda: company_of(user)          # 그 차례에 update_profile 로 바뀐 것까지 읽게(interests.profile_state)
+        return interests.note(company, tags_of(user))
 
     def notes_of(user: str) -> list[dict[str, Any]]:
         return [entry for entry in profile_of(user).get('notes') or [] if isinstance(entry, dict) and entry.get('id') and entry.get('text')]
 
+    def save_task(user: str, task: dict[str, Any]) -> None:
+        """맡긴 일을 저장한다(save_task 도구). 데일리 보고의 주제를 고쳤으면 관심 분야도 같게 맞춘다."""
+        database.save_task(user, task)
+        if task.get('kind') == tasks.DAILY:
+            keep_tags(user, task.get('topics') or [])
+
     def desk_for(user: str) -> tasks.Desk:
-        return tasks.Desk(lambda: database.tasks(user), lambda task: database.save_task(user, task), lambda task_id: database.delete_task(user, task_id),
+        return tasks.Desk(lambda: database.tasks(user), lambda task: save_task(user, task), lambda task_id: database.delete_task(user, task_id),
                           briefing.max_tasks, mail_ok(user), briefing.time, notes=lambda: notes_of(user), keep_notes=lambda notes: keep_profile(user, notes=notes),
                           earliest=briefing.refresh_time, run_now=lambda task_id: run_now(user, task_id))
 
@@ -566,11 +809,12 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             local = LocalTools(store, user, previews, sources)
             daily = task.get('kind') == tasks.DAILY
             if daily:                                            # 데일리 보고: 검색 조건, 다른 맡긴 일, 준비 중인 체크리스트까지 보고 쓴다
-                chosen = conditions_of(user)
-                order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user), conditions=conditions.label(chosen),
+                chosen = conditions_of(user)                     # 기간·분야는 데일리 보고가 따로 정한다(지역만). 주제는 지금의 관심 분야 태그
+                task = {**task, 'topics': tags_of(user)}
+                order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user), conditions=conditions.where(chosen),
                                           others=[entry for entry in database.tasks(user) if entry['id'] != task_id and not entry.get('paused')],
                                           checklists=[entry for entry in checklists.summaries(user) if entry['done'] < entry['total']])
-                local.system_note = conditions.note(chosen) + checklists.note(user)      # 체크리스트의 남은 항목·일정까지
+                local.system_note = conditions.note(chosen, daily=True) + profile_note(user, local) + checklists.note(user)      # 내 정보, 체크리스트의 남은 항목·일정까지
             else:
                 order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user))
             async with gate:
@@ -681,12 +925,12 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         newest = max((float(item.get('updated') or 0) for item in talks), default=0.0)
         changes: dict[str, Any] = {'topics_day': day}
         fresh: list[dict[str, str]] = []
-        if newest > float(profile.get('topics_at') or 0) and len(daily.get('topics') or []) < tasks.MAX_TOPICS:
+        if newest > float(profile.get('topics_at') or 0) and len(tags_of(user)) < tasks.MAX_TOPICS:
             questions = brief.asked(talks, time.time(), briefing.history_days)
             if len(questions) >= 2:
                 if state['llm'] is None:
                     state['llm'] = Client(settings.llm)
-                taken = [*(profile.get('muted') or []), *(daily.get('topics') or []), *(task['title'] for task in database.tasks(user) if task['id'] != daily['id'])]
+                taken = [*(profile.get('muted') or []), *tags_of(user), *(task['title'] for task in database.tasks(user) if task['id'] != daily['id'])]
                 found = await brief.interests(state['llm'], questions, [], MAX_ADDED_TOPICS + 2, taken)
                 known = {tasks.same_topic(topic) for topic in taken}
                 fresh = [entry for entry in found if tasks.same_topic(entry['topic']) not in known and len(entry['topic']) <= tasks.TOPIC_CHARS][:MAX_ADDED_TOPICS]
@@ -695,10 +939,11 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         daily = daily_of(user)                                   # 모델에 묻는 동안 사용자가 고쳤을 수 있다
         if not fresh or daily is None:
             return []
-        added = [entry for entry in fresh if entry['topic'] in tasks.clean_topics([*(daily.get('topics') or []), *(item['topic'] for item in fresh)])]
-        topics = tasks.clean_topics([*(daily.get('topics') or []), *(entry['topic'] for entry in added)])
-        database.save_task(user, {**daily, 'topics': topics,          # added: 스스로 더한 주제(화면에 표시, 주제를 빼면 함께 빠진다)
-                                  'added': tasks.added_topics({'topics': topics, 'added': [*(daily.get('added') or []), *(entry['topic'] for entry in added)]})})
+        before = tags_of(user)
+        kept = tasks.clean_topics([*before, *(item['topic'] for item in fresh)])
+        added = [{**entry, 'topic': interests.canonical(entry['topic'])} for entry in fresh if interests.canonical(entry['topic']) in kept[len(before):]]
+        # 관심 분야 태그에 더하면 데일리 보고의 주제도 같이 바뀐다. added: 스스로 더한 주제(화면에 표시, 주제를 빼면 함께 빠진다)
+        keep_tags(user, [*before, *(entry['topic'] for entry in added)], added=[entry['topic'] for entry in added])
         thread = conversations.assistant(user)
         for entry in added:
             looking = {'과제': '과제', '둘 다': '공고·과제'}.get(entry.get('kind', ''), '공고')
@@ -762,14 +1007,12 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     async def model_message(user: str, message: dict[str, Any], current: bool) -> dict[str, Any]:
         """대화에 둔 메시지를 모델에 보낼 모양으로. 첨부는 지금 질문이면 쪽 그림까지, 지난 질문이면 글만 붙인다."""
         attached = message.get('files')
-        if isinstance(message.get('ask'), dict):         # 질문 카드를 띄운 답: 무엇을 물었는지도 알려 준다(사용자가 카드 대신 글로 답할 수 있다)
-            asked = '; '.join(question['question'] for question in message['ask'].get('questions') or [])
-            message = {**message, 'content': f'{message["content"]}\n\n[띄운 질문 카드{"" if message["ask"].get("answered") else "(아직 답 없음)"}: {asked}]'}
+        if message['role'] != 'user':
+            # 앞선 답에서 만든 파일·띄운 질문 카드는 답의 글에 붙이지 않고 안내문 끝(_history_note)으로 알린다. 답 끝에 [이 답에서 만든 파일: …] 로
+            # 붙였더니 모델이 그 모양을 따라 만들지도 않은 파일을 그렇게 적었다(실측). 예전 답에 옮겨 적힌 표기도 지워서 보낸다.
+            return {'role': message['role'], 'content': agent.strip_markers(message['content'])}
         if not attached:
             return {'role': message['role'], 'content': message['content']}
-        if message['role'] != 'user':                    # 앞선 답에서 만든 파일: 이어서 고칠 수 있게 file_id 를 알려 준다
-            made = ', '.join(f'{meta["name"]} (file_id: {meta["id"]})' for meta in attached)
-            return {'role': message['role'], 'content': f'{message["content"]}\n\n[이 답에서 만든 파일: {made}]'}
         text, images = message['content'], []
         for meta in attached:
             described, pictures = await attachment_text(user, meta, current)
@@ -778,9 +1021,39 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         return {'role': 'user', 'content': [{'type': 'text', 'text': text}] + images if images else text}
 
     def client_ip(request: Request) -> str:
-        if web.trust_forwarded and request.headers.get('cf-connecting-ip'):
+        # CF-Connecting-IP 는 같은 장비의 터널(cloudflared)이 넘겨준 연결에서만 믿는다. 내부망에서 이 포트로 바로 온 요청이
+        # 그 헤더를 지어내 잠금을 피하거나 접속 기록을 속이지 못하게 한다.
+        peer = request.client.host if request.client else 'unknown'
+        if web.trust_forwarded and peer in LOOPBACK and request.headers.get('cf-connecting-ip'):
             return request.headers['cf-connecting-ip'][:64]
-        return request.client.host if request.client else 'unknown'
+        return peer
+
+    def limit_key(request: Request) -> str:
+        """잠금·한도를 세는 열쇠. IPv6 는 앞 64비트로 묶는다(한 사람이 주소를 바꿔 가며 한도를 피하지 못하게)."""
+        ip = client_ip(request)
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if address.version == 4:
+            return str(address)
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return f'{ipaddress.ip_network(f"{address}/64", strict=False).network_address}/64'
+
+    hashing = asyncio.Semaphore(HASHING)
+    hash_queue = {'waiting': 0}
+
+    async def hashed_check(check: Callable[[], Any]) -> Any:
+        """비밀번호 해시 계산(한 번에 0.1초, 32MB)을 다른 요청을 막지 않게 따로 돌린다. 한꺼번에 몰리면 None(거절)을 돌려준다."""
+        if hash_queue['waiting'] >= HASH_WAITING:
+            return None
+        hash_queue['waiting'] += 1
+        try:
+            async with hashing:
+                return await asyncio.to_thread(check)
+        finally:
+            hash_queue['waiting'] -= 1
 
     def is_https(request: Request) -> bool:
         return request.url.scheme == 'https' or request.headers.get('x-forwarded-proto') == 'https'
@@ -859,6 +1132,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     # ── 회원가입 신청: 받아만 두고, 관리자가 검토해 등록한다 ─────────────────────
     asked_at: list[float] = []                               # 최근 한 시간에 받은 신청의 시각(전체)
     asked_by: dict[str, list[float]] = {}                    # 접속 주소별
+    tried_by: dict[str, list[float]] = {}                    # 접속 주소별 가입 요청(받아들이지 않은 것까지 모두)
+    applying: dict[str, dict[str, Any]] = {}                 # 메일 주소 확인을 기다리는 신청(아이디 → 신청). 확인돼야 저장소에 남는다
 
     def account_commands(name: str) -> list[str]:
         """이 서버에서 그 신청을 터미널로 승인·거절하는 명령(관리자에게 보내는 메일에 싣는다). 아이디는 가입할 때 글자를 가려 받아 그대로 써도 된다."""
@@ -904,10 +1179,29 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return JSONResponse({'error': '요청이 너무 큽니다.'}, status_code=413)
         try:
             body = json.loads(await request.body())
-            name, email, password = (str(body.get(key) or '') for key in ('username', 'email', 'password'))
+            name, email, password, code = (str(body.get(key) or '') for key in ('username', 'email', 'password', 'code'))
         except (ValueError, AttributeError):
             return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
-        name, email = name.strip(), email.strip()
+        name, email, code = name.strip(), email.strip(), code.strip()
+        now, ip, origin_key = time.time(), client_ip(request), limit_key(request)
+        tried = [moment for moment in tried_by.get(origin_key, []) if now - moment < 3600]
+        if len(tried_by) > 5000:
+            tried_by.clear()
+        if len(tried) >= SIGNUP_TRIES:                       # 아이디를 바꿔 가며 있는 계정을 캐내거나 확인 코드를 맞혀 보지 못하게
+            return JSONResponse({'error': '요청이 많습니다. 잠시 뒤 다시 해 주세요.'}, status_code=429)
+        tried_by[origin_key] = tried + [now]
+        for key in [key for key, entry in applying.items() if entry['until'] < now]:
+            applying.pop(key, None)
+        if code:                                             # 둘째 걸음: 메일로 받은 확인 코드
+            entry = applying.get(name.casefold())
+            if entry is None or entry['tries'] >= 5:
+                applying.pop(name.casefold(), None)
+                return JSONResponse({'error': '확인 코드가 만료되었습니다. 처음부터 다시 신청해 주세요.', 'field': 'code', 'expired': True}, status_code=400)
+            if not hmac.compare_digest(hashlib.sha256(code.encode()).hexdigest(), entry['digest']):
+                entry['tries'] += 1
+                return JSONResponse({'error': '확인 코드가 맞지 않습니다.', 'field': 'code'}, status_code=400)
+            applying.pop(name.casefold(), None)
+            return register(entry, now, ip)
         if not SIGNUP_NAME.fullmatch(name):
             return JSONResponse({'error': '아이디는 한글·영문·숫자로 2~32자입니다( . _ - 도 쓸 수 있습니다).', 'field': 'username'}, status_code=400)
         if len(email) > 120 or not SIGNUP_EMAIL.fullmatch(email):
@@ -918,9 +1212,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         if users.taken(name) or name.casefold() in {account['name'].casefold() for account in known}:
             return JSONResponse({'error': '이미 쓰이고 있는 아이디입니다.', 'field': 'username'}, status_code=409)
         # 여기부터는 비밀번호 해시 계산(무겁다)과 메일이 따르므로 받는 수를 묶는다
-        now, ip = time.time(), client_ip(request)
         asked_at[:] = [moment for moment in asked_at if now - moment < 3600]
-        mine = [moment for moment in asked_by.get(ip, []) if now - moment < 3600]
+        mine = [moment for moment in asked_by.get(origin_key, []) if now - moment < 3600]
         if len(asked_by) > 5000:
             asked_by.clear()
         waiting = sum(account['status'] == 'pending' for account in known)
@@ -928,16 +1221,37 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             log.warning('signup refused (limit) ip=%s waiting=%d', ip, waiting)
             return JSONResponse({'error': '지금은 신청을 받을 수 없습니다. 잠시 뒤 다시 해 보거나 관리자에게 문의해 주세요.'}, status_code=429)
         asked_at.append(now)
-        asked_by[ip] = mine + [now]
-        hashed = await asyncio.to_thread(hash_password, password)
+        asked_by[origin_key] = mine + [now]
+        hashed = await hashed_check(lambda: hash_password(password))
+        if hashed is None:
+            return JSONResponse({'error': '지금은 신청을 받을 수 없습니다. 잠시 뒤 다시 해 보세요.'}, status_code=429)
+        entry = {'name': name, 'email': email, 'hash': hashed, 'tries': 0, 'until': now + CODE_SECONDS}
+        if not settings.mail.username:                       # 메일을 보낼 수 없는 서버: 주소를 확인하지 못한 채 신청을 받는다
+            return register(entry, now, ip, verified=False)
+        # 메일 주소가 신청한 사람의 것인지 먼저 확인한다. 확인되기 전에는 저장소에도 남기지 않고 관리자에게도 알리지 않는다.
+        # 같은 아이디로 다시 신청하면 앞의 것을 덮어쓴다(주소를 잘못 적어 되돌아온 사람).
+        sent = f'{secrets.randbelow(10 ** 6):06d}'
+        applying[name.casefold()] = {**entry, 'digest': hashlib.sha256(sent.encode()).hexdigest()}
+        log.info('signup code sent name=%r ip=%s', name, ip)
+        page, plain = mailer.notice('메일 주소 확인', [('확인 코드', sent), ('아이디', name), ('유효 시간', f'{CODE_SECONDS // 60}분')], '', '')
+        return JSONResponse({'ok': True, 'verify': True}, background=notice_task(email, f'가입 확인 코드 {sent}', page, plain))
+
+    def register(entry: dict[str, Any], now: float, ip: str, verified: bool = True) -> Response:
+        """신청을 저장소에 남기고(검토 대기) 관리자에게 알린다."""
+        name, email = entry['name'], entry['email']
+        known = database.accounts()
+        if sum(account['status'] == 'pending' for account in known) >= signup.max_pending:
+            return JSONResponse({'error': '지금은 신청을 받을 수 없습니다. 잠시 뒤 다시 해 보거나 관리자에게 문의해 주세요.'}, status_code=429)
         try:
-            database.add_account(name, email, hashed, now)
+            if users.taken(name) or name.casefold() in {account['name'].casefold() for account in known}:
+                raise sqlite3.IntegrityError
+            database.add_account(name, email, entry['hash'], now, verified=now if verified else 0)
         except sqlite3.IntegrityError:                       # 그사이 같은 아이디로 신청이 들어왔다
             return JSONResponse({'error': '이미 쓰이고 있는 아이디입니다.', 'field': 'username'}, status_code=409)
-        log.info('signup asked name=%r ip=%s', name, ip)
+        log.info('signup asked name=%r ip=%s verified=%s', name, ip, verified)
         approve, reject = account_commands(name)
         page, plain = mailer.notice(
-            '가입 신청이 들어왔습니다', [('아이디', name), ('메일', email), ('신청한 때', time.strftime('%Y-%m-%d %H:%M', time.localtime(now)))],
+            '가입 신청이 들어왔습니다', [('아이디', name), ('메일', email + (' (확인됨)' if verified else '')), ('신청한 때', time.strftime('%Y-%m-%d %H:%M', time.localtime(now)))],
             f'{briefing.app_url}/?view=accounts' if briefing.app_url else '', '검토하러 가기',
             guide=[('화면에서 등록하기', [f'{signup.admin} 계정으로 로그인합니다.', '왼쪽 메뉴의 "계정"을 엽니다.', f'"{name}" 줄에서 승인 또는 거절을 누릅니다.'], []),
                    ('서버 터미널에서 등록하기', ['서버에 접속해 아래 명령을 그대로 실행합니다. 서버를 다시 띄울 필요는 없습니다.'], [approve, reject]),
@@ -1027,7 +1341,29 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     codes: dict[str, dict[str, Any]] = {}                    # 계정 → 메일 주소 확인 코드
     resets: dict[str, dict[str, Any]] = {}                   # 재설정 링크 토큰의 해시 → 계정
     reset_asked: dict[str, list[float]] = {}                 # 접속 주소별 재설정 요청 시각
-    passkey_logins: dict[str, tuple[bytes, float]] = {}      # 패스키 로그인 확인 → (challenge, 만료 시각)
+    # 패스키 로그인의 확인 값(challenge)은 서버에 쌓아 두지 않고 서명해서 내준다. 쌓아 두면 로그인하지 않은 사람이 요청을 쏟아
+    # 남의 확인 값을 밀어낼 수 있다. 서버를 다시 띄우면 열쇠가 바뀌어 내준 값은 못 쓴다(화면이 새로 받는다).
+    passkey_secret = secrets.token_bytes(32)
+    passkey_used: dict[str, float] = {}                      # 로그인에 쓴 확인 값 → 만료 시각(같은 서명을 다시 쓰지 못하게)
+    reset_sent: dict[str, list[float]] = {}                  # 계정별 재설정 메일을 보낸 시각
+    reset_all: list[float] = []                              # 전체
+
+    def passkey_token(challenge: bytes, until: float) -> str:
+        body = challenge + struct.pack('>d', until)
+        return base64.urlsafe_b64encode(body + hmac.new(passkey_secret, body, hashlib.sha256).digest()).rstrip(b'=').decode()
+
+    def passkey_challenge(token: str, now: float) -> bytes:
+        """내준 확인 값이 맞고, 아직 유효하고, 로그인에 쓰이지 않았으면 그 challenge. 아니면 빈 값."""
+        try:
+            raw = base64.urlsafe_b64decode(token + '=' * (-len(token) % 4)) if len(token) < 400 else b''
+        except (ValueError, TypeError):
+            return b''
+        body, mark = raw[:-32], raw[-32:]
+        if len(body) < 24 or not hmac.compare_digest(mark, hmac.new(passkey_secret, body, hashlib.sha256).digest()):
+            return b''
+        if struct.unpack('>d', body[-8:])[0] < now or token in passkey_used:
+            return b''
+        return body[:-8]
 
     def resettable(user: str = '') -> bool:
         """비밀번호를 메일로 재설정할 수 있는지. 패스키로만 들어오는 계정은 메일만으로 비밀번호를 되살릴 수 없게 막는다."""
@@ -1095,12 +1431,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
         now = time.time()
 
-        def confirm(password: str) -> Response | None:
+        async def confirm(password: str) -> Response | None:
             """비밀번호를 다시 묻는 일. 틀리는 수를 로그인과 같은 한도로 센다."""
             key = f'confirm:{user}'
-            if throttle.locked_for(key):
+            matched = None if throttle.locked_for(key) else await hashed_check(lambda: users.matches(user, password))
+            if matched is None:
                 return JSONResponse({'error': '여러 번 틀려 잠시 잠겼습니다. 잠시 뒤 다시 해 보세요.'}, status_code=429)
-            if not users.matches(user, password):
+            if not matched:
                 throttle.failure(key)
                 return JSONResponse({'error': '지금 비밀번호가 맞지 않습니다.', 'field': 'current'}, status_code=400)
             throttle.success(key)
@@ -1108,7 +1445,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         try:
             if action == 'password':
                 current_password, password = str(body.get('current') or ''), str(body.get('password') or '')
-                refused = confirm(current_password)
+                refused = await confirm(current_password)
                 if refused:
                     return refused
                 problem = password_problem(user, password) or ('지금 비밀번호와 달라야 합니다.' if password == current_password else '')
@@ -1171,7 +1508,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 log.info('passkey_only=%s user=%s', on, user)
                 return JSONResponse(account_info(user))
             if action == 'delete' and user not in users.configured and registered(user) is not None:
-                refused = confirm(str(body.get('password') or ''))
+                refused = await confirm(str(body.get('password') or ''))
                 if refused:
                     return refused
                 remove_account(user)
@@ -1190,6 +1527,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         users.remove(name)
         emails.pop(name, None)
         sessions.drop_user(name)
+        for answer in runs.running(name):                    # 만들던 답이 지운 계정의 대화를 되살리지 않게
+            if answer.task is not None:
+                answer.task.cancel()
         conversations.purge(name)
         store.purge(name)
         database.forget(name)
@@ -1229,30 +1569,31 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         except (ValueError, AttributeError):
             return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
         rp_id, origin = relying_party(request)
-        now, ip = time.time(), client_ip(request)
+        now, ip, origin_key = time.time(), client_ip(request), limit_key(request)
         if step in ('login_options', 'login'):
-            if ip_throttle.locked_for(ip):
+            if ip_throttle.locked_for(origin_key):
                 return JSONResponse({'error': '로그인 시도가 많아 잠시 잠겼습니다.'}, status_code=429)
             if step == 'login_options':
-                for key in [key for key, (_, until) in passkey_logins.items() if until < now] + (list(passkey_logins)[:500] if len(passkey_logins) > 2000 else []):
-                    passkey_logins.pop(key, None)
-                options = webauthn.generate_authentication_options(rp_id=rp_id, user_verification=UserVerificationRequirement.REQUIRED)
-                token = secrets.token_urlsafe(18)
-                passkey_logins[token] = (options.challenge, now + PASSKEY_SECONDS)
-                return JSONResponse({'token': token, 'options': json.loads(webauthn.options_to_json(options))})
-            challenge, until = passkey_logins.pop(str(body.get('token') or ''), (b'', 0.0))
+                options = webauthn.generate_authentication_options(rp_id=rp_id, challenge=secrets.token_bytes(32),
+                                                                   user_verification=UserVerificationRequirement.REQUIRED)
+                return JSONResponse({'token': passkey_token(options.challenge, now + PASSKEY_SECONDS), 'options': json.loads(webauthn.options_to_json(options))})
+            token = str(body.get('token') or '')
+            challenge = passkey_challenge(token, now)
             credential = body.get('credential') if isinstance(body.get('credential'), dict) else {}
             stored = database.passkey(str(credential.get('id') or ''))
             try:
-                if not challenge or until < now or stored is None or not users.known(stored['user']):
+                if not challenge or stored is None or not users.known(stored['user']):
                     raise ValueError('unknown')
                 checked = webauthn.verify_authentication_response(credential=credential, expected_challenge=challenge, expected_rp_id=rp_id,
                                                                   expected_origin=origin, credential_public_key=stored['public_key'],
                                                                   credential_current_sign_count=stored['sign_count'], require_user_verification=True)
             except Exception as exc:
-                ip_throttle.failure(ip)
+                ip_throttle.failure(origin_key)
                 log.warning('passkey login failed ip=%s: %s', ip, type(exc).__name__)
                 return JSONResponse({'error': '패스키를 확인하지 못했습니다.'}, status_code=400)
+            for spent in [spent for spent, until in passkey_used.items() if until < now]:
+                passkey_used.pop(spent, None)
+            passkey_used[token] = now + PASSKEY_SECONDS
             database.used_passkey(stored['id'], checked.new_sign_count, now)
             log.info('login ok (passkey) user=%s ip=%s', stored['user'], ip)
             record_visit(stored['user'], request, force=True)
@@ -1316,7 +1657,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 raise ValueError
         except ValueError:
             return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
-        now, ip = time.time(), client_ip(request)
+        now, ip, origin_key = time.time(), client_ip(request), limit_key(request)
         if body.get('token'):                                # 링크를 받아 새 비밀번호를 정한다
             entry = resets.get(hashlib.sha256(str(body['token']).encode()).hexdigest())
             if not entry or entry['until'] < now or not users.known(entry['user']) or not resettable(entry['user']):
@@ -1331,34 +1672,54 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 return JSONResponse({'error': f'설정 파일을 고치지 못했습니다: {exc}'}, status_code=500)
             log.info('password reset user=%s ip=%s', entry['user'], ip)
             return JSONResponse({'ok': True})
-        asked = [moment for moment in reset_asked.get(ip, []) if now - moment < 3600]
+        asked = [moment for moment in reset_asked.get(origin_key, []) if now - moment < 3600]
         if len(reset_asked) > 5000:
             reset_asked.clear()
         if len(asked) >= 5:
             return JSONResponse({'error': '요청이 많습니다. 잠시 뒤 다시 해 주세요.'}, status_code=429)
-        reset_asked[ip] = asked + [now]
+        reset_asked[origin_key] = asked + [now]
         wanted = str(body.get('name') or '').strip()[:120]
         user = next((name for name in users.names if wanted and (name == wanted or emails.get(name, '').casefold() == wanted.casefold())), None)
         told = None
         if user is not None and resettable(user):
-            told = reset_link(user, request)
-            log.info('password reset asked user=%s ip=%s', user, ip)
+            # 접속 주소를 바꿔 가며 한 사람에게 메일을 쏟아붓거나 보내는 계정의 하루 한도를 바닥내지 못하게, 계정별·전체로도 묶는다.
+            # 넘어도 답은 같다(계정이 있는지 드러나지 않게).
+            mine = [moment for moment in reset_sent.get(user, []) if now - moment < 3600]
+            reset_all[:] = [moment for moment in reset_all if now - moment < 3600]
+            if len(mine) >= RESETS_PER_ACCOUNT or len(reset_all) >= RESETS_PER_HOUR:
+                log.warning('password reset mail held back (limit) user=%s ip=%s', user, ip)
+            else:
+                reset_sent[user] = mine + [now]
+                reset_all.append(now)
+                told = reset_link(user, request)
+                log.info('password reset asked user=%s ip=%s', user, ip)
         return JSONResponse({'ok': True}, background=told)     # 계정이 있든 없든 같은 답(있는 아이디를 캐내지 못하게)
 
     async def login(request: Request) -> Response:
         if not same_origin(request):
             return RedirectResponse('/login?error=origin', status_code=303)
-        form = await request.form()
+        declared = request.headers.get('content-length') or ''
+        if not declared.isdigit() or int(declared) > GUEST_FORM or 'multipart' in request.headers.get('content-type', '').lower():
+            return Response('요청이 너무 큽니다.', status_code=413)      # 본문을 읽기 전에 거른다(파일을 붙인 폼도 받지 않는다)
+        form = await request.form(max_files=0, max_fields=8)
         name, password = str(form.get('username') or '').strip()[:64], str(form.get('password') or '')
         onward = 'accounts' if form.get('next') == 'accounts' else ''      # 로그인한 뒤 갈 곳(알림 메일의 "검토하러 가기"). 정해 둔 값만 받는다
-        ip = client_ip(request)
-        if throttle.locked_for(name) or ip_throttle.locked_for(ip):
+        ip, key = client_ip(request), limit_key(request)
+        locked = RedirectResponse('/login?error=locked' + ('&next=accounts' if onward else ''), status_code=303)
+        if throttle.locked_for(name) or ip_throttle.locked_for(key):
             log.warning('login blocked (locked) name=%r ip=%s', name, ip)
-            return RedirectResponse('/login?error=locked' + ('&next=accounts' if onward else ''), status_code=303)
+            return locked
         adopt(name)
-        if not users.verify(name, password):
+
+        def check() -> bool | None:      # 차례를 기다리는 동안 잠겼으면(같은 이름으로 한꺼번에 여러 번) 대조하지 않는다
+            return None if throttle.locked_for(name) or ip_throttle.locked_for(key) else users.verify(name, password)
+        matched = await hashed_check(check)
+        if matched is None:
+            log.warning('login blocked (busy or locked) name=%r ip=%s', name, ip)
+            return locked
+        if not matched:
             throttle.failure(name)
-            ip_throttle.failure(ip)
+            ip_throttle.failure(key)
             log.warning('login failed name=%r ip=%s', name, ip)
             return RedirectResponse('/login?error=1' + ('&next=accounts' if onward else ''), status_code=303)
         throttle.success(name)
@@ -1386,7 +1747,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         return JSONResponse({'name': session.user, 'servers': [{'name': server.name, 'ok': server.name not in hub.unavailable}
                                                               for server in hub.servers] if state['refreshed'] else [],
                              'model': settings.llm.model, 'max_question_chars': web.max_question_chars,
-                             'conditions': conditions_of(session.user), 'choices': conditions.CHOICES,
+                             'conditions': conditions_of(session.user), 'choices': conditions.CHOICES, 'tags': tags_of(session.user),
                              **({'admin': True, 'signups': len(database.accounts('pending'))} if signup_open and session.user == signup.admin else {})})
 
     async def conditions_api(request: Request) -> Response:
@@ -1395,14 +1756,44 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         if isinstance(session, Response):
             return session
         try:
-            chosen = conditions.clean(json.loads(await request.body() or b'{}'))
+            chosen = conditions.clean(json.loads(await request.body() or b'{}'), tags_of(session.user))
         except ValueError:
             return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
-        if database is not None:
-            keep_profile(session.user, conditions=chosen)
-        else:
-            loose[session.user] = chosen
+        keep_conditions(session.user, chosen)
         return JSONResponse({'conditions': chosen})
+
+    def profile_state(user: str) -> dict[str, Any]:
+        company = company_of(user)
+        return {'company': company, 'tags': tags_of(user), 'age': interests.age_text(company['founded']), 'conditions': conditions_of(user),
+                'choices': {'regions': list(interests.REGIONS), 'applicants': list(interests.APPLICANTS), 'certs': list(interests.CERTS),
+                            'no_cert': interests.NO_CERT, 'leaders': [{'value': key, 'name': name} for key, name in interests.LEADER_NAMES.items()],
+                            'no_leader': interests.NO_LEADER, 'max_tags': interests.MAX_TAGS,
+                            'taxonomy': [{'name': name, 'words': list(words)} for name, words in interests.TAXONOMY]}}      # 자동 완성(같은 말로도 찾는다)
+
+    async def profile_api(request: Request) -> Response:
+        """GET: 내 정보(기업 정보, 관심 분야 태그, 셈한 업력, 고를 수 있는 값). POST {company?, tags?}: 준 것을 검사해 저장한다.
+        company 는 통째로 바꾼다(비운 칸은 모름). tags 를 바꾸면 데일리 보고의 주제와 검색 조건의 분야도 같게 맞춘다."""
+        session = api_guard(request, write=request.method != 'GET')
+        if isinstance(session, Response):
+            return session
+        if request.method == 'POST':
+            try:
+                body = json.loads(await request.body() or b'{}')
+                if not isinstance(body, dict):
+                    raise ValueError
+            except ValueError:
+                return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
+            try:
+                company = interests.clean_company(body['company']) if 'company' in body else None
+            except interests.ProfileError as exc:
+                return JSONResponse({'error': str(exc), 'field': exc.field}, status_code=400)
+            if 'tags' in body and not isinstance(body['tags'], list):
+                return JSONResponse({'error': '관심 분야는 목록이어야 합니다.', 'field': 'tags'}, status_code=400)
+            if company is not None:
+                keep_company(session.user, company)
+            if 'tags' in body:
+                keep_tags(session.user, body['tags'])
+        return JSONResponse(profile_state(session.user))
 
     async def conversation_list(request: Request) -> Response:
         """GET: 대화 목록. DELETE: 에이전트 대화 말고 모든 대화를 지운다(올린·만든 파일은 문서 목록에 남는다)."""
@@ -1410,9 +1801,16 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         if isinstance(session, Response):
             return session
         if request.method == 'DELETE':
+            kept = {item['id'] for item in conversations.items(session.user) if item.get('kind') == 'assistant'}
+            await runs.stop(session.user, {answer.conversation_id for answer in runs.running(session.user)} - kept)      # 지울 대화의 답은 멈춘다
             conversations.drop_plain(session.user)
             log.info('plain conversations deleted user=%s', session.user)
-        return JSONResponse({'conversations': conversations.list(session.user)})
+        return JSONResponse({'conversations': listed(session.user)})
+
+    def listed(user: str) -> list[dict[str, Any]]:
+        """대화 목록. 답을 만들고 있는 대화에는 running 을 붙인다(화면이 줄에 표시하고, 새로고침하면 다시 붙는다)."""
+        going = {answer.conversation_id for answer in runs.running(user)}
+        return [{**entry, 'running': True} if entry['id'] in going else entry for entry in conversations.list(user)]
 
     async def conversation(request: Request) -> Response:
         session = api_guard(request, write=request.method != 'GET')
@@ -1420,7 +1818,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return session
         conversation_id = request.path_params['conversation_id']
         if request.method == 'DELETE':
-            return JSONResponse({'deleted': conversations.delete(session.user, conversation_id)})
+            found = conversations.get(session.user, conversation_id) is not None
+            await runs.stop(session.user, {conversation_id})          # 답하는 중이면 멈춘 뒤 지운다(다 만든 답이 지운 대화를 되살리지 않게. 새 대화의 자리는 멈출 때 거둔다)
+            return JSONResponse({'deleted': conversations.delete(session.user, conversation_id) or found})
         if request.method == 'PATCH':
             try:
                 title = ' '.join(str(json.loads(await request.body()).get('title') or '').split())[:80]
@@ -1432,7 +1832,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 return JSONResponse({'error': '없는 대화입니다.'}, status_code=404)
             return JSONResponse({'id': conversation_id, 'title': title})
         item = conversations.get(session.user, conversation_id)     # 남의 대화는 id 를 알아도 볼 수 없다(계정별로 따로 둔다)
-        return JSONResponse(item) if item else JSONResponse({'error': '없는 대화입니다.'}, status_code=404)
+        if item is None:
+            return JSONResponse({'error': '없는 대화입니다.'}, status_code=404)
+        return JSONResponse({**item, 'running': True} if runs.busy(session.user, conversation_id) else item)
 
     async def chat(request: Request) -> Response:
         session = api_guard(request, write=True)
@@ -1482,11 +1884,21 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 if found is None or found[0].get('kind') not in ATTACHABLE:
                     return JSONResponse({'error': '첨부한 파일을 찾을 수 없습니다. 다시 올려 주세요.'}, status_code=400)
                 attached.append(found[0])
-        if session.busy:
-            return JSONResponse({'error': '앞선 질문에 답하는 중입니다.'}, status_code=409)
+        # 한 대화에는 한 번에 하나, 한 계정은 여러 대화를 함께(창·탭을 합쳐 max_per_user 개까지)
+        if previous is not None and runs.busy(session.user, previous['id']):
+            return JSONResponse({'error': '이 대화는 앞선 질문에 답하는 중입니다.'}, status_code=409)
+        if len(runs.running(session.user)) >= web.max_per_user:
+            return JSONResponse({'error': f'동시에 답을 받을 수 있는 대화는 {web.max_per_user}개까지입니다. 하나가 끝난 뒤 다시 보내 주세요.'}, status_code=409)
         if answered is not None:
             answered['ask']['answered'] = True       # 다른 창에서 같은 카드에 또 답하지 못하게 바로 막는다(답을 못 만들면 되돌린다)
-        queue: asyncio.Queue = asyncio.Queue()
+        fresh = previous is None                     # 새 대화: 자리를 먼저 만들어 첫 이벤트로 id 를 알린다(화면이 다른 대화로 옮겨도 다시 찾아온다)
+        target = conversations.start(session.user, question) if fresh else previous
+        home = target.get('kind') == 'assistant'     # 에이전트 대화(데일리 보고·맡긴 일의 결과가 올라오는 곳)
+        answer_run = Answer(session.user, target['id'], {
+            'type': 'conversation', 'id': target['id'], 'title': target['title'], 'kind': target.get('kind') or '', 'fresh': fresh,
+            'started': round(time.time(), 3), 'regenerate': regenerate, 'question': '' if regenerate else question,
+            'files': [{key: meta[key] for key in FILE_FIELDS if key in meta} for meta in attached] if not regenerate else [],
+            **({'answers': pairs} if answered is not None else {})})
         created: list[dict[str, Any]] = []
         card: dict[str, Any] = {'ask': None, 'checklist': None}      # 이번 답이 띄운 질문 카드, 만들거나 고친 체크리스트의 id
 
@@ -1501,11 +1913,15 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         def after_tools() -> None:
             if flow['pending']:
                 flow['pending'] = False
-                queue.put_nowait({'type': 'stage', 'stage': 'thinking'})
+                answer_run.publish({'type': 'stage', 'stage': 'thinking'})
+
+        meter: dict[str, int] = {}                        # 마지막 모델 호출이 읽은 문맥(답과 함께 남겨, 다시 열어도 머리 줄에 보인다)
 
         async def listen(event: dict[str, Any]) -> None:
             kind = event['type']
             log_steps.on(event)
+            if kind == 'context' and event.get('tokens'):
+                meter.update(tokens=int(event['tokens']), limit=int(event.get('limit') or 0))
             if kind in ('tool_call', 'tool_result'):
                 event = {**event, 'at': round(time.time(), 3)}       # 화면이 단계마다 걸린 시간을 보인다
             if kind in ('tool_call', 'delta', 'answer', 'reset'):
@@ -1523,10 +1939,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 loop.call_soon(after_tools)
             elif kind == 'delta' and not flow['writing']:
                 flow['writing'] = True
-                await queue.put({'type': 'stage', 'stage': 'writing'})
-            await queue.put(event)
+                answer_run.publish({'type': 'stage', 'stage': 'writing'})
+            answer_run.publish(event)
             if kind == 'tool_call' and event['name'] == sweep.NAME:
-                await queue.put({'type': 'stage', 'stage': 'checking'})
+                answer_run.publish({'type': 'stage', 'stage': 'checking'})
 
         async def work() -> None:
             kept = False
@@ -1534,84 +1950,110 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 history = [await model_message(session.user, message, False) for message in _for_model(earlier[-CONTEXT_MESSAGES:])]
                 history.append(await model_message(session.user, _message('user', question, attached), True))
                 if gate.locked():
-                    await queue.put({'type': 'queued'})
-                desk = desk_on and previous is not None and previous.get('kind') == 'assistant'      # 에이전트 대화에서만 일을 맡길 수 있다
-                sources = Sources(previous['sources'] if previous else [])
-                # 질문 카드·체크리스트·메일 도구는 모든 대화에 준다. 맡긴 일·메모 도구는 에이전트 대화에만
-                extra = cards.Tools(session.user, checklists, store.has, desk_for(session.user) if desk else None, previous['id'] if previous else '')
+                    answer_run.publish({'type': 'queued'})
+                sources = Sources(target['sources'])
+                # 질문 카드·체크리스트·메일·맡긴 일·메모 도구를 모든 대화에 준다. 맡긴 일의 결과는 어느 대화에서 맡겼든 에이전트 대화에 올라온다
+                inner = (desk_for(session.user) if home else AwayDesk(desk_for(session.user))) if desk_on else None
+                extra = cards.Tools(session.user, checklists, store.has, inner, target['id'], profile=profile_tools(session.user))
                 local = LocalTools(store, session.user, previews, sources, extra=[extra, mailbox_for(session.user, sources)])
                 # 앞선 답에서 쓰인 출처 번호를 알려 줘, 이어지는 질문에서도 같은 번호로 가리키게 한다
                 local.system_note = sources.note(set().union(*(cited_numbers(message['content']) for message in earlier if message['role'] == 'assistant')))
                 # 앞선 차례에 무엇을 찾았고 그중 얼마나 봤는지도 알려 준다(앞선 답의 목록에서만 골라 답하지 않게)
                 local.system_note += agent.earlier_searches([message.get('steps') or [] for message in earlier[-CONTEXT_MESSAGES:] if message['role'] == 'assistant'])
-                local.system_note += conditions.note(conditions_of(session.user))
+                local.system_note += _history_note(_for_model(earlier[-CONTEXT_MESSAGES:]))      # 앞선 답에서 만든 파일(file_id)·띄운 질문 카드
+                local.system_note += conditions.note(conditions_of(session.user), tags_of(session.user))
+                local.system_note += profile_note(session.user, local)          # 내 정보(기업 정보·관심 분야): 공고의 신청 자격과 대조한다
                 local.system_note += checklists.note(session.user)
-                if desk:
-                    local.system_note += tasks.note(database.tasks(session.user), briefing.max_tasks, mail_ok(session.user), briefing.time, notes=notes_of(session.user))
+                if desk_on:
+                    told = tasks.note(database.tasks(session.user), briefing.max_tasks, mail_ok(session.user), briefing.time, notes=notes_of(session.user))
+                    local.system_note += told if home else _away(told)
                     if ask_id:                                   # 카드로 받은 답 가운데 사용자의 사정은 메모로 남긴다(다음 공고에서 다시 묻지 않게. 실측: 남기지 않았다)
-                        local.system_note += ('\n\n[이번 차례는 질문 카드에 대한 답입니다] 판단을 이어 가기 전에, 답 가운데 다른 공고에서도 쓰일 사용자의 사정'
-                                              '(본사·사업장 소재지, 업종, 업력, 신청 주체, 보유 인증·지식재산, 매출·인원 규모 등)을 save_note 로 짧게 적어 두세요. '
+                        local.system_note += ('\n\n[이번 차례는 질문 카드에 대한 답입니다] 판단을 이어 가기 전에, 답 가운데 내 정보 항목(소재지, 기업 형태, 설립일, '
+                                              '상시근로자 수, 매출, 업종, 인증·보유, 대표자)은 update_profile 로 저장하고, 그 밖에 다른 공고에서도 쓰일 사정'
+                                              '(보유 지식재산, 먼저 선정된 사업 등)은 save_note 로 짧게 적어 두세요. '
                                               '이미 메모에 있는 것은 고쳐 쓰고(note_id), "아직 정해지지 않음"·"건너뜀" 같은 답과 그 공고에만 해당하는 답은 적지 않습니다.')
                 async with gate:
                     started = time.monotonic()
                     outcome = await run(history, listen, local)
                 count_usage(session.user, outcome, questions=1)
-                final, record = _latest_files(created), {'steps': steps, 'seconds': round(time.monotonic() - started, 1), **card}
+                seconds = round(time.monotonic() - started, 1)
+                usage = getattr(outcome, 'usage', None) or {}
+                log.info('answer user=%s steps=%d seconds=%.1f prompt=%d completion=%d peak=%d compressed=%d stopped=%s',
+                         session.user, outcome.steps, seconds, usage.get('prompt_tokens', 0), usage.get('completion_tokens', 0),
+                         getattr(outcome, 'peak', 0), getattr(outcome, 'compressed', 0), getattr(outcome, 'limit', '') or outcome.stopped or '-')
+                final, record = _latest_files(created), {'steps': steps, 'seconds': seconds, **card, 'context': dict(meter)}
+                if outcome.stopped:                      # 상한에 걸려 마무리한 답은 나중에 찾아볼 수 있게 남긴다
+                    record['stopped'] = getattr(outcome, 'limit', '') or outcome.stopped
                 if regenerate:
                     for meta in previous['messages'][-1].get('files') or []:      # 바뀌어 사라지는 답의 파일은 더 열 길이 없다
                         store.delete(session.user, meta['id'])
                     item = conversations.replace_answer(session.user, previous['id'], outcome.answer, final, **record)
                 else:
-                    item = conversations.append(session.user, previous['id'] if previous else None, question, outcome.answer, attached, final,
-                                                sources.items, **record)
+                    item = conversations.append(session.user, target['id'], question, outcome.answer, attached, final, sources.items, **record)
                 if answered is not None:                 # 카드에 대한 답: 사용자 메시지에 [{question, answer}] 를 붙이고 카드를 답한 것으로 남긴다
                     item['messages'][-2]['answers'] = pairs
                     conversations.mark(session.user, item['id'])
                 kept = True
                 if card['checklist']:
                     checklists.attach(session.user, card['checklist'], item['id'])
-                if desk or len(item['sources']) > TIDY_OVER:        # 보통 대화도 검색이 거듭되면 번호가 찬다(실측: 세 번째 질문에서 400개)
+                if home or len(item['sources']) > TIDY_OVER:        # 보통 대화도 검색이 거듭되면 번호가 찬다(실측: 세 번째 질문에서 400개)
                     conversations.tidy(session.user, item['id'])
-                await queue.put({'type': 'done', 'conversation_id': item['id'], 'title': item['title'], 'index': len(item['messages']) - 1})
+                answer_run.publish({'type': 'done', 'conversation_id': item['id'], 'title': item['title'], 'index': len(item['messages']) - 1})
+            except asyncio.CancelledError:               # 멈추기(stop), 대화 지우기: 이 질문은 저장하지 않는다
+                failed({'type': 'stopped'}, kept)
             except LlmError as exc:
-                await queue.put({'type': 'error', 'message': str(exc)})
+                failed({'type': 'error', 'message': str(exc)}, kept)
             except (filestore.FileError, editing.EditError) as exc:
-                await queue.put({'type': 'error', 'message': str(exc)})
+                failed({'type': 'error', 'message': str(exc)}, kept)
             except Exception:
                 log.exception('chat failed user=%s', session.user)
-                await queue.put({'type': 'error', 'message': '답을 만드는 중 오류가 났습니다.'})
+                failed({'type': 'error', 'message': '답을 만드는 중 오류가 났습니다.'}, kept)
             finally:
                 if answered is not None and not kept:    # 답을 만들지 못했다: 카드에 다시 답할 수 있게 둔다
                     answered['ask']['answered'] = False
-                await queue.put(None)
+                answer_run.close()
 
-        # 답을 만드는 일은 여기서 바로 시작하고 세션에 걸어 둔다. 응답을 흘려보내기 시작해야만 시작하게 두면,
-        # 그 전에 연결이 끊겼을 때 "처리 중"만 남고 풀어 줄 곳이 없다.
-        task = session.task = asyncio.create_task(work())
-        opened = False
+        def failed(event: dict[str, Any], kept: bool) -> None:
+            if fresh and not kept:                       # 새 대화의 자리는 거둔다(화면은 새 대화로 남겨 다시 보낼 수 있게)
+                conversations.discard(session.user, target['id'])
+                event['dropped'] = True
+            answer_run.publish(event)
 
-        def abandoned() -> None:
-            if not opened and not task.done():           # 아무도 받아 가지 않는 답: 모델 호출을 붙잡고 있지 않는다
-                task.cancel()
-        asyncio.get_running_loop().call_later(UNOPENED_SECONDS, abandoned)
+        # 답을 만드는 일은 연결과 떼어 둔다: 다른 대화로 옮기거나 창을 닫아도 끝까지 만들어 저장하고, 다시 붙으면(/api/chat/stream) 이어 받는다
+        def settled(_: asyncio.Task) -> None:
+            if answer_run.running:                       # 시작하기도 전에 멈춘 일(work 의 마무리가 돌지 않았다)
+                if answered is not None:
+                    answered['ask']['answered'] = False
+                failed({'type': 'stopped'}, False)
+                answer_run.close()
+        runs.add(answer_run)
+        answer_run.task = start_job(work())              # 서버가 내려갈 때 거둔다
+        answer_run.task.add_done_callback(settled)
+        return StreamingResponse(relay(answer_run), media_type='text/event-stream', headers={'x-accel-buffering': 'no'})
 
-        async def stream():
-            nonlocal opened
-            opened = True
-            try:
-                while True:
-                    try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15)
-                    except asyncio.TimeoutError:
-                        yield ': keep-alive\n\n'     # 터널·프록시가 조용한 연결을 끊지 않게
-                        continue
-                    if event is None:
-                        break
-                    yield f'data: {json.dumps(event, ensure_ascii=False)}\n\n'
-            finally:
-                if not task.done():                  # 브라우저가 떠나면 모델 호출도 멈춘다
-                    task.cancel()
-        return StreamingResponse(stream(), media_type='text/event-stream', headers={'x-accel-buffering': 'no'})
+    async def chat_stream(request: Request) -> Response:
+        """GET ?conversation_id=: 그 대화에서 만들고 있는(또는 방금 끝난) 답의 이벤트를 처음부터 다시 받고, 끝날 때까지 이어 받는다."""
+        session = api_guard(request, write=False)
+        if isinstance(session, Response):
+            return session
+        answer = runs.get(session.user, request.query_params.get('conversation_id', ''))
+        if answer is None:
+            return JSONResponse({'error': '답하고 있는 질문이 없습니다.'}, status_code=404)
+        return StreamingResponse(relay(answer), media_type='text/event-stream', headers={'x-accel-buffering': 'no'})
+
+    async def chat_stop(request: Request) -> Response:
+        """POST {conversation_id}: 그 대화의 답만 멈춘다(다른 대화의 답은 그대로)."""
+        session = api_guard(request, write=True)
+        if isinstance(session, Response):
+            return session
+        try:
+            conversation_id = str(json.loads(await request.body() or b'{}').get('conversation_id') or '')
+        except (ValueError, AttributeError):
+            return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
+        if not runs.busy(session.user, conversation_id):
+            return JSONResponse({'error': '답하고 있는 질문이 없습니다.'}, status_code=404)
+        await runs.stop(session.user, {conversation_id})
+        return JSONResponse({'stopped': conversation_id})
 
     def download(name: str, kind: str, data: bytes) -> Response:
         # 항상 내려받기로만 준다(브라우저가 열어서 실행하지 않게). 이름은 한글이 깨지지 않게 RFC 5987 로 적는다.
@@ -1779,7 +2221,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         mine = database.tasks(user) if desk_on else []
         item = conversations.assistant(user) if desk_on else None
         return {'available': desk_on, 'conversation_id': item['id'] if item else '', 'updated': item['updated'] if item else 0,
-                'started': bool(mine or (item and item['messages'])), 'fields': list(conditions.FIELDS),      # started 가 거짓이면 화면이 첫 만남을 띄운다
+                'started': bool(mine or (item and item['messages'])), 'fields': interests.names(),      # started 가 거짓이면 화면이 첫 만남을 띄운다. fields: 관심 분야 자동 완성
                 'tasks': [tasks.shown(task, (user, task['id']) in running) for task in mine], 'max_tasks': briefing.max_tasks, 'time': briefing.time,
                 'notes': [{key: entry.get(key, '') for key in ('id', 'text', 'by', 'at')} for entry in notes_of(user)] if desk_on else [], 'max_notes': tasks.MAX_NOTES,
                 'today': today_of(user) if desk_on else None, 'checklists': checklists.summaries(user),
@@ -1788,24 +2230,27 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                                   if (task.get(key) or {}).get('status') == 'done'), default=0)}
 
     async def start_agent(user: str, body: dict[str, Any]) -> None:
-        """첫 만남: 검색 조건을 저장하고, 고른 것을 메모 한 줄로 적고, 데일리 보고를 만들어(다시 부르면 고쳐) 첫 보고를 바로 시작한다."""
-        region = body.get('region') if body.get('region') in conditions.REGIONS else ''
-        chosen = conditions.clean({**conditions_of(user), 'region': region, 'nationwide': body.get('nationwide') is not False,
-                                   'applicant': body.get('applicant')})
-        fields = [field for field in body.get('fields') or [] if field in conditions.FIELDS] if isinstance(body.get('fields'), list) else []
-        topics = tasks.clean_topics([*fields, *tasks.clean_topics(str(body.get('extra') or '')[:300])])
+        """첫 만남: 지역(검색 조건)·관심 분야(태그)·기업 형태(내 정보)를 저장하고, 데일리 보고를 만들어(다시 부르면 고쳐) 첫 보고를 바로 시작한다.
+        관심 분야는 tags 로 받는다(예전 화면의 fields·extra 도 받는다). 고른 것은 검색 조건·내 정보로 모델에 가므로 메모로 따로 적지 않고,
+        예전 첫 만남이 적어 둔 메모 줄은 지운다(내 정보를 고친 뒤 메모와 어긋나지 않게)."""
+        if isinstance(body.get('tags'), list):
+            topics = interests.clean_tags(body['tags'])
+        else:
+            fields = [field for field in body.get('fields') or [] if isinstance(field, str)] if isinstance(body.get('fields'), list) else []
+            topics = interests.clean_tags([*fields, *interests.clean_tags(str(body.get('extra') or '')[:300])])
+        # 지역은 여러 시도(regions)를 고를 수 있다. 예전 화면이 보내는 한 지역(region)도 받는다
+        chosen = conditions.clean({**conditions_of(user), 'region': body.get('regions') if 'regions' in body else body.get('region'),
+                                   'nationwide': body.get('nationwide') is not False}, topics)
+        places = '·'.join(chosen['region'])
+        keep_conditions(user, chosen)
+        if 'applicant' in body:                                  # 기업 형태는 내 정보에 둔다(비우면 모름)
+            keep_company(user, {**company_of(user), 'applicant': body['applicant'] if body['applicant'] in interests.APPLICANTS else ''})
         profile, notes = profile_of(user), notes_of(user)
-        line = ' · '.join(part for part in ((f'관심 분야: {", ".join(topics)}' if topics else ''), chosen['region'], chosen['applicant']) if part)
-        earlier = profile.get('start_note') if any(entry['id'] == profile.get('start_note') for entry in notes) else ''
-        noted = earlier
-        if line:
-            notes, entry = tasks.put_note(notes, line, earlier, by='user')
-            noted = entry['id']
-        elif earlier:                                            # 이번에는 고른 것이 없다: 지난번에 적은 줄을 지운다
-            notes, noted = [entry for entry in notes if entry['id'] != earlier], ''
-        keep_profile(user, conditions=chosen, notes=notes, start_note=noted)
+        if profile.get('start_note'):
+            keep_profile(user, notes=[entry for entry in notes if entry['id'] != profile['start_note']], start_note='')
+        topics = keep_tags(user, topics)
         daily = daily_of(user)
-        task = tasks.clean({'title': tasks.DAILY_TITLE, 'what': tasks.daily_what(topics, chosen['region'], chosen['applicant']), 'topics': topics,
+        task = tasks.clean({'title': tasks.DAILY_TITLE, 'what': tasks.daily_what(topics, places), 'topics': topics,
                             'kind': tasks.DAILY, 'mail': mail_ok(user), 'paused': False, **({} if daily else {'time': briefing.time})}, daily, briefing.time)
         database.save_task(user, task)
         log.info('agent started user=%s topics=%d again=%s', user, len(topics), daily is not None)
@@ -1830,7 +2275,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         """GET: 에이전트 대화의 id, 맡긴 일, 메모, 오늘 화면에 보일 것. POST {id, action, …}: 화면에서 하나를 다룬다 —
         일: run | pause | resume | delete | mail_on | mail_off | up | down(day 와 함께, 그날 결과에 대한 반응)
         메모: note_save(text, id 가 있으면 고치기) | note_delete
-        첫 만남: start(region, nationwide, fields, extra, applicant)      데일리 보고의 주제: topic_remove(topic)
+        첫 만남: start(regions, nationwide, fields, extra, applicant)      데일리 보고의 주제: topic_remove(topic)
         지우기: message_delete(index) | clear(에이전트 대화의 글 모두) | reset(처음부터 다시)"""
         session = api_guard(request, write=request.method != 'GET')
         if isinstance(session, Response):
@@ -1858,16 +2303,16 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 conversations.clear(user, conversations.assistant(user)['id'])
                 return JSONResponse(desk_state(user))
             if action == 'reset':
-                if session.busy:
+                if runs.running(user):                   # 어느 대화든(다른 창·탭 포함) 답하는 중이면 지우지 않는다
                     return JSONResponse({'error': '답하는 중에는 지울 수 없습니다. 답이 끝난 뒤 다시 해 주세요.'}, status_code=409)
                 reset_account(user)
                 return JSONResponse(desk_state(user))
-            if action == 'topic_remove':                         # 데일리 보고에서 주제를 뺀다(에이전트가 다시 더하지 않는다)
-                daily, topic = daily_of(user), ' '.join(str(body.get('topic') or '').split())
-                kept = [entry for entry in (daily or {}).get('topics') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
-                if daily is None or not topic or len(kept) == len(daily.get('topics') or []):
+            if action == 'topic_remove':                         # 데일리 보고에서 주제를 뺀다(관심 분야 태그에서도 빠지고, 에이전트가 다시 더하지 않는다)
+                daily, topic, before = daily_of(user), ' '.join(str(body.get('topic') or '').split()), tags_of(user)
+                kept = [entry for entry in before if tasks.same_topic(entry) != tasks.same_topic(topic)]
+                if daily is None or not topic or len(kept) == len(before):
                     return JSONResponse({'error': '그 주제를 찾지 못했습니다.'}, status_code=404)
-                database.save_task(user, {**daily, 'topics': kept, 'added': tasks.added_topics({**daily, 'topics': kept})})
+                keep_tags(user, kept)
                 muted = [entry for entry in profile_of(user).get('muted') or [] if tasks.same_topic(entry) != tasks.same_topic(topic)]
                 keep_profile(user, muted=[*muted, topic][-30:])
                 return JSONResponse(desk_state(user))
@@ -1970,9 +2415,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
               Route('/api/files/{file_id}/info', file_info), Route('/api/files/{file_id}/pages/{page}', file_page),
               Route('/api/conversations/{conversation_id}/export', export), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
               Route('/logout', logout, methods=['POST']), Route('/api/me', me), Route('/api/conditions', conditions_api, methods=['POST']),
+              Route('/api/profile', profile_api, methods=['GET', 'POST']),
               Route('/api/conversations', conversation_list, methods=['GET', 'DELETE']),
               Route('/api/conversations/{conversation_id}', conversation, methods=['GET', 'DELETE', 'PATCH']),
-              Route('/api/chat', chat, methods=['POST']),
+              Route('/api/chat', chat, methods=['POST']), Route('/api/chat/stream', chat_stream), Route('/api/chat/stop', chat_stop, methods=['POST']),
               Route('/api/checklists', checklists_api), Route('/api/checklists/{checklist_id}', checklists_api, methods=['GET', 'POST'])]
     @contextlib.asynccontextmanager
     async def lifespan(app):

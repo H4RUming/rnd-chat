@@ -237,7 +237,8 @@ class AccountTests(unittest.TestCase):
     def member(self, name='park', email='park@example.org'):
         """회원가입 신청 → 관리자 승인으로 계정을 하나 만든다."""
         guest = self.client()
-        self.assertEqual(guest.post('/api/signup', json={'username': name, 'email': email, 'password': PASSWORDS['park']}, headers=API).json(), {'ok': True})
+        self.assertEqual(guest.post('/api/signup', json={'username': name, 'email': email, 'password': PASSWORDS['park']}, headers=API).json(), {'ok': True, 'verify': True})
+        self.assertEqual(guest.post('/api/signup', json={'username': name, 'code': self.sent[-1][1].rsplit(' ', 1)[1]}, headers=API).json(), {'ok': True})
         kim = self.client('kim')
         self.assertEqual([entry['name'] for entry in self.admin(kim, name, 'approve').json()['active'] if entry['name'] == name], [name])
         self.sent.clear()
@@ -400,7 +401,13 @@ class AccountTests(unittest.TestCase):
     def test_password_reset_requests_are_limited(self):
         guest = self.client()
         self.assertEqual([guest.post('/api/reset', json={'name': 'kim'}, headers=API).status_code for _ in range(6)], [200] * 5 + [429])
-        self.assertEqual(len(self.sent), 5)
+        self.assertEqual(len(self.sent), 3)                                            # 한 계정에는 한 시간에 3통까지(답은 같다)
+        # 접속 주소를 바꿔 가며 보내도 그 계정으로 가는 메일은 늘지 않는다
+        self.start(web=dataclasses.replace(self.settings.web, trust_forwarded=True))
+        self.sent.clear()
+        tunnel = TestClient(self.app, base_url='http://localhost', follow_redirects=False, client=('127.0.0.1', 50000))
+        answers = [tunnel.post('/api/reset', json={'name': 'kim'}, headers={**API, 'cf-connecting-ip': f'2001:db8:{number:x}::1'}).status_code for number in range(8)]
+        self.assertEqual((answers, len(self.sent)), ([200] * 8, 3))
         self.start(mail=Mail())                                                        # 메일 설정이 없으면 비밀번호 찾기도 없다
         guest = self.client()
         self.assertEqual((guest.get('/reset').status_code, guest.post('/api/reset', json={'name': 'kim'}, headers=API).status_code,
@@ -510,10 +517,14 @@ class AccountTests(unittest.TestCase):
         # 로그인하지 않은 사람이 패스키로 들어온다
         guest = self.client()
         offered = ask({'step': 'login_options'}, client=guest).json()
+        for _ in range(2100):                                                          # 남이 확인 값을 쏟아 받아 가도 먼저 받은 것이 밀려나지 않는다
+            ask({'step': 'login_options'}, client=guest)
         assertion = device.sign(offered['options'], user_handle=options['user']['id'])
         signed = ask({'step': 'login', 'token': offered['token'], 'credential': assertion}, client=guest)
         self.assertEqual((signed.status_code, web.COOKIE in signed.headers.get('set-cookie', '')), (200, True))
         self.assertEqual(guest.get('/api/me').json()['name'], 'kim')
+        self.assertEqual(ask({'step': 'login', 'token': offered['token'], 'credential': assertion}, client=self.client()).status_code, 400)      # 쓴 확인 값은 다시 못 쓴다
+        self.assertEqual(ask({'step': 'login', 'token': offered['token'][:-2] + 'AA', 'credential': assertion}, client=self.client()).status_code, 400)
         stored = self.database().passkey(b64(device.id))
         self.assertEqual((stored['sign_count'], stored['used'] > 0), (1, True))
         # 같은 서명을 다시 쓰거나, 다른 사이트의 서명이거나, 다른 열쇠로 서명하면 받지 않는다
@@ -563,7 +574,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual((people['kim']['kind'], people['kim']['verified'], people['kim']['email'], people['lee']['email']), ('config', True, 'kim@example.org', ''))
         mine = people['park']
         self.assertEqual((mine['kind'], mine['status'], mine['email'], mine['verified'], mine['passkeys'], mine['passkey_only'], mine['files']),
-                         ('signup', 'active', 'park@example.org', False, 0, False, 0))
+                         ('signup', 'active', 'park@example.org', True, 0, False, 0))      # 가입할 때 메일 주소를 확인했다
         self.assertEqual((mine['last']['place'], mine['last']['ip'], mine['last']['agent'], mine['last']['hits'] >= 1), ('서울 Seoul', 'testclient', 'testclient', True))
         self.assertEqual((mine['today']['questions'], mine['today']['prompt_tokens'], mine['today']['completion_tokens'], mine['month']['questions']), (1, 120, 30, 1))
         self.assertEqual((people['lee']['today']['questions'], listing['credit'], listing['located'], 'password_hash' in str(listing)), (0, geo.CREDIT, False, False))

@@ -16,6 +16,7 @@ import sqlite3
 import time
 from typing import Any, Callable
 
+from . import interests
 from .tools import ToolResult
 
 ASK, CHECKLIST = 'ask_user', 'save_checklist'
@@ -33,12 +34,13 @@ SPECS = [
         'description': '''사용자에게 질문 카드를 띄워 고를 수 있는 답과 함께 묻는다. 부르면 이번 차례는 여기서 끝나고, 사용자의 답은 다음 메시지로 온다.
 공고에 신청할 수 있는지 따질 때처럼, 사용자의 사정을 알아야만 정할 수 있는 것을 물을 때 쓴다.
 
-- 메모·검색 조건·공고문으로 이미 정할 수 있는 것은 묻지 않는다. 그런 것은 답에서 근거와 함께 판정한다.
+- 내 정보·메모·검색 조건·공고문으로 이미 정할 수 있는 것은 묻지 않는다. 그런 것은 답에서 근거와 함께 판정한다.
 - 기준 하나에 질문 하나. 한 번에 1~4개.
 - why 에는 이 질문이 공고문의 어느 대목에서 나왔는지 적는다(예: "공고문 2쪽 · 공고일 기준 횡성군 소재").
 - options 는 짧은 답 문구 2~5개(예: "예, 횡성군에 있음", "아니오", "모름"). 여럿을 고를 수 있으면 multi 를 true 로.
   사용자는 고르지 않고 직접 써서 답하거나 건너뛸 수도 있다.
-- 답에 앞으로도 쓸 사실(소재지, 업종, 업력, 기업 규모 등)이 있으면, 다음에 다시 묻지 않게 save_note 로 메모해 둔다(그 도구가 있는 대화에서).
+- 답이 내 정보 항목(소재지, 기업 형태, 설립일, 상시근로자 수, 매출, 업종, 인증·보유, 대표자)이면 다음에 다시 묻지 않게 update_profile 로 저장한다.
+  그 밖에 앞으로도 쓸 사정은 save_note 로 메모해 둔다(그 도구가 있는 대화에서).
 - 카드 앞에 쓰는 글은 한두 문장으로 짧게 한다. 질문을 글로 되풀이하지 않는다.''',
         'parameters': {'type': 'object', 'properties': {
             'questions': {'type': 'array', 'minItems': 1, 'maxItems': MAX_QUESTIONS, 'items': {'type': 'object', 'properties': {
@@ -375,17 +377,21 @@ def _action(value: Any, text: str, has_file: Callable[[Any], bool]) -> dict[str,
 class Tools:
     """질문 카드·체크리스트 도구. LocalTools 의 extra 자리에 들어가고, 그 대화에만 더 주는 도구(inner: 에이전트 대화의 맡긴 일 도구)를 감싼다."""
 
-    def __init__(self, user: str, checklists: Checklists, has_file: Callable[[str, Any], bool], inner: Any = None, conversation_id: str = ''):
+    def __init__(self, user: str, checklists: Checklists, has_file: Callable[[str, Any], bool], inner: Any = None, conversation_id: str = '',
+                 profile: tuple[Callable[[], dict[str, Any]], Callable[[dict[str, Any]], None]] | None = None):
         self.user, self.checklists, self.has_file, self.inner, self.conversation_id = user, checklists, has_file, inner, conversation_id
+        self.profile = profile                           # (내 정보의 기업 정보를 읽는 함수, 저장하는 함수). 있으면 update_profile 을 준다
 
     def specs(self) -> list[dict[str, Any]]:
-        return SPECS + (self.inner.specs() if self.inner else [])
+        return SPECS + ([interests.SPEC] if self.profile else []) + (self.inner.specs() if self.inner else [])
 
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult | None:
         if name == ASK:
             return ask_result(arguments)
         if name == CHECKLIST:
             return self._checklist(arguments)
+        if name == interests.NAME and self.profile:
+            return interests.update(arguments if isinstance(arguments, dict) else {}, *self.profile)
         return await self.inner.call(name, arguments) if self.inner else None
 
     def _checklist(self, arguments: dict[str, Any]) -> ToolResult:

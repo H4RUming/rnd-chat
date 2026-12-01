@@ -19,6 +19,7 @@ import secrets
 import time
 from typing import Any, Awaitable, Callable
 
+from . import interests
 from .tools import ToolResult
 
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
@@ -33,7 +34,7 @@ STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added') 
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
-MAX_TOPICS, TOPIC_CHARS = 12, 40 # 데일리 보고가 챙겨 보는 주제의 수와 길이
+MAX_TOPICS, TOPIC_CHARS = interests.MAX_TAGS, interests.TAG_CHARS      # 데일리 보고가 챙겨 보는 주제의 수와 길이(= 내 정보의 관심 분야 태그)
 
 SPECS = [
     {'type': 'function', 'function': {
@@ -53,8 +54,8 @@ SPECS = [
 - notify: "always" 면 할 때마다 결과를 올리고, "new" 면 새로 올라온 것이 있을 때만 올린다. "새로 뜨면", "변동 있으면" 같은 말이면 "new".
 - mail: 결과를 메일로도 보낼지. 사용자가 메일로 받겠다고 했을 때만 true.
 - paused: 잠시 멈춰 달라고 하면 true, 다시 해 달라고 하면 false.
-- topics: 데일리 보고에서만 쓴다. 챙겨 볼 분야·주제의 전체 목록(예: ["AI·SW", "드론 실증"]). 사용자가 주제를 더하거나 빼 달라고 하면
-  지금 목록에 반영한 전체를 준다.
+- topics: 데일리 보고에서만 쓴다. 챙겨 볼 분야·주제의 전체 목록(예: ["인공지능", "드론 실증"]). 사용자의 관심 분야(내 정보의 태그)와 같은 것이라
+  고치면 관심 분야도 함께 바뀐다. 사용자가 주제를 더하거나 빼 달라고 하면 지금 목록에 반영한 전체를 준다.
 고칠 때는 바꿀 값만 주면 나머지는 그대로 남는다. 사용자가 결과를 보고 "이건 빼줘", "더 자세히" 라고 하면 그 일의 what 을 고쳐 저장한다.''',
         'parameters': {'type': 'object', 'properties': {
             'task_id': {'type': 'string', 'description': '고칠 일의 id(새로 맡길 때는 생략)'},
@@ -135,20 +136,13 @@ def _date(value: Any) -> str:
 
 
 def clean_topics(value: Any) -> list[str]:
-    """챙겨 볼 주제 목록을 다듬는다(겹치는 것은 하나만, 길이와 수에 상한)."""
-    if isinstance(value, str):
-        value = re.split(r'[,\n]+', value)
-    found: list[str] = []
-    for entry in value if isinstance(value, list) else []:
-        topic = ' '.join(str(entry or '').split())[:TOPIC_CHARS]
-        if topic and same_topic(topic) not in {same_topic(known) for known in found}:
-            found.append(topic)
-    return found[:MAX_TOPICS]
+    """챙겨 볼 주제 목록을 다듬는다(겹치는 것은 하나만, 길이와 수에 상한). 관심 분야 태그와 같은 규칙이다(정해 둔 분야는 그 이름으로)."""
+    return interests.clean_tags(value)
 
 
 def same_topic(topic: str) -> str:
-    """주제를 견줄 때 쓰는 모양(띄어쓰기·대소문자를 가리지 않는다)."""
-    return ''.join(str(topic).split()).lower()
+    """주제를 견줄 때 쓰는 모양(띄어쓰기·대소문자·가운뎃점을 가리지 않는다)."""
+    return interests.same(topic)
 
 
 def clean(entry: dict[str, Any], known: dict[str, Any] | None = None, default_time: str = '10:00') -> dict[str, Any]:
@@ -363,14 +357,14 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 고르는 법(가장 중요합니다. 많이 싣는 것보다 맞는 것만 싣는 것이 낫습니다):
 - 분야·주제가 공고의 지원 대상·내용과 직접 맞는 것만 싣습니다. 제목에 낱말이 스치기만 한 것(전시회 참가, 정부 포상, 학위과정 모집,
   분야와 무관한 인증·장비 사업 등)은 싣지 않습니다.
-- 검색 조건에 신청 주체가 있으면 공고문의 신청 대상으로 판단해 신청할 수 없는 것(불가)은 싣지 않고, 확인이 필요한 것은 이유를 적어 싣습니다.
+- 내 정보(기업 정보)가 있으면 공고문의 신청 자격과 대조해 신청할 수 없는 것(불가)은 싣지 않고, 확인이 필요한 것은 이유를 적어 싣습니다.
 - 한 공고는 한 부분에만 싣습니다(이번 주 마감 > 새 공고 > 지금 신청할 수 있는 공고 순으로 먼저 해당하는 곳). 같은 공고의 재공고·수정 공고는 최신 것 하나만.
 - 부분마다 7건까지 싣고, 넘으면 맞는 정도가 높은 것부터 고른 뒤 표 아래에 "그 밖에 N건"이라고만 적습니다.
 
 쓰는 법:
 - 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 건수 확인 문장("확인한 N건 가운데 …")은 이 보고에서는 쓰지 않습니다.
 - 그 아래에 부분마다 굵은 제목("**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**챙길 일**")을 달고 표로 정리합니다.
-  공고 표의 칸: 공고명 · 지역 · 신청 마감 · 신청 주체(공고문) · 내 조건(가능 / 확인 필요 — 이유). 신청 주체를 고르지 않았으면 마지막 두 칸 대신 소관.
+  공고 표의 칸: 공고명 · 지역 · 신청 마감 · 신청 자격(공고문 요약) · 내 정보 기준(가능 / 확인 필요 — 이유). 내 정보가 비어 있으면 마지막 칸 대신 소관.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
 - 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
@@ -485,7 +479,7 @@ def note(tasks: list[dict[str, Any]], limit: int, mail_ok: bool, default_time: s
 - 사용자가 계속 챙겨 달라고 하는 일은 save_task 로 맡아 두고, 무엇을 언제 알려 줄지 한두 문장으로 확인해 줍니다. 시각을 말하지 않았으면 {default_time} 입니다.
 - 정한 날에 한 번만 알려 달라는 말(예: "마감 사흘 전에 알려줘")은 save_task 에 date 를 주어 맡습니다. 공고의 마감일에서 날을 셈해 정합니다.
 - 맡아 둔 일의 결과는 이 대화에 "[맡긴 일 실행]"으로 시작하는 차례 뒤에 올라옵니다. 사용자가 그 결과를 보고 바꿔 달라고 하면 그 일의 what 을 고쳐 저장합니다.
-- 데일리 보고에 분야·주제를 더하거나 빼 달라고 하면 그 일의 topics 를 고쳐 저장합니다.
+- 데일리 보고에 분야·주제를 더하거나 빼 달라고 하면 그 일의 topics 를 고쳐 저장합니다(사용자의 관심 분야도 함께 바뀝니다).
 - 맡아 둔 일을 지금 한 번 해 보라거나 어떻게 오는지 받아 보고 싶다고 하면 run_task_now 를 부릅니다.
 - 한 번만 찾아 달라는 말이나 보통 질문에는 평소처럼 도구로 찾아 답합니다. 일을 저장하지 않습니다.
 - 맡을 수 있는 일은 데일리 보고 말고 {limit}개까지입니다.{"" if mail_ok else " 이 계정은 메일을 받을 수 없어(주소가 없거나 메일 받기를 꺼 둠) 결과를 메일로는 보낼 수 없습니다."}

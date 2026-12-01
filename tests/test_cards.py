@@ -32,7 +32,8 @@ class AskLoopTests(unittest.TestCase):
     def run_agent(self, replies, local=None, hub=None):
         llm, events = ScriptedLlm(replies), []
         messages = [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '이 공고 신청할 수 있어?'}]
-        outcome = asyncio.run(agent.run(llm, hub or FakeHub({}), messages, Limits(), events.append, local or local_tools()))
+        listen = lambda event: None if event['type'] == 'context' else events.append(event)      # 문맥 크기 알림은 여기서 보지 않는다
+        outcome = asyncio.run(agent.run(llm, hub or FakeHub({}), messages, Limits(), listen, local or local_tools()))
         return outcome, llm, events
 
     def test_the_turn_ends_after_the_card_and_the_text_so_far_is_the_answer(self):
@@ -76,7 +77,11 @@ class AskLoopTests(unittest.TestCase):
         # 사용자도 답할 수 없는 기준뿐이면 같은 판정이 그대로 답이 된다(한 번만 돌려보낸다)
         outcome, llm, _ = self.run_agent([{'content': verdict}, {'content': verdict}])
         self.assertEqual((len(llm.requests), outcome.answer), (2, verdict))
-        # 신청 가능 판정, 그리고 카드 도구가 없는 곳에서는 돌려보내지 않는다
+        # "신청 가능"이라 써 놓고 확인할 기준(!)을 남긴 판정도 한 번 돌려보낸다
+        contradicting = '**신청 가능**\n\n- ✓ 강원 소재(메모)\n- ! **지원 대상 업종** — 의료기기에 해당하면 가능'
+        outcome, llm, _ = self.run_agent([{'content': contradicting}, {'tool_calls': [call('ask_user', {'questions': QUESTIONS[:1]})]}])
+        self.assertEqual((len(llm.requests), outcome.answer), (2, '확인할 것이 하나 있습니다.'))
+        # 확인할 것이 남지 않은 신청 가능 판정, 그리고 카드 도구가 없는 곳에서는 돌려보내지 않는다
         outcome, llm, _ = self.run_agent([{'content': '**신청 가능**\n\n- ✓ 강원 소재'}])
         self.assertEqual(len(llm.requests), 1)
         llm, events = ScriptedLlm([{'content': verdict}]), []
@@ -123,14 +128,14 @@ class CardWebTests(unittest.TestCase):
         self.llm.replies = list(replies)
         response = client.post('/api/chat', json=body, headers=API)
         events = [json.loads(line[6:]) for line in response.text.split('\n') if line.startswith('data: ')] if response.status_code == 200 else []
-        return response, events
+        return response, [event for event in events if event['type'] != 'context']      # 문맥 크기 알림은 여기서 보지 않는다
 
     def test_a_card_ends_the_turn_and_its_answers_come_back_as_the_next_message(self):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
         response, events = self.post(kim, [{'content': '공고문 기준으로 두 가지를 확인할게요.', 'tool_calls': [call('ask_user', {'questions': QUESTIONS})]}],
                                      message='횡성 스타트업 공고 신청할 수 있어?')
-        self.assertEqual([event['type'] for event in events], ['stage', 'delta', 'reset', 'tool_call', 'tool_result', 'ask', 'answer', 'done'])
-        ask, done = events[5]['ask'], events[-1]
+        self.assertEqual([event['type'] for event in events], ['conversation', 'stage', 'delta', 'reset', 'tool_call', 'tool_result', 'ask', 'answer', 'done'])      # 첫 이벤트: 대화 id(다시 붙을 때 쓴다)
+        ask, done = events[6]['ask'], events[-1]
         self.assertEqual((len(self.llm.requests), {'ask_user', 'save_checklist'} <= {spec['function']['name'] for spec in self.locals[-1].specs()}), (1, True))
         thread = kim.get('/api/conversations/' + done['conversation_id']).json()
         self.assertEqual((thread['messages'][-1]['content'], thread['messages'][-1]['ask']), ('공고문 기준으로 두 가지를 확인할게요.', ask))
@@ -153,7 +158,8 @@ class CardWebTests(unittest.TestCase):
         self.assertEqual((response.status_code, events[-1]['type']), (200, 'done'))
         sent = self.llm.requests[requests][0]
         self.assertEqual(sent[-1], {'role': 'user', 'content': '[질문 카드에 대한 답]\n- 공고일 기준 사업장이 횡성군에 있나요? → 예, 횡성군에 있음\n- 업력이 7년 이내인가요? → 건너뜀'})
-        self.assertEqual(sent[-2]['content'], '공고문 기준으로 두 가지를 확인할게요.\n\n[띄운 질문 카드: 공고일 기준 사업장이 횡성군에 있나요?; 업력이 7년 이내인가요?]')
+        self.assertEqual(sent[-2]['content'], '공고문 기준으로 두 가지를 확인할게요.')        # 카드는 답의 글에 붙이지 않고 안내문 끝의 기록으로 알린다
+        self.assertIn('에 대한 답에서 띄운 질문 카드: 공고일 기준 사업장이 횡성군에 있나요?; 업력이 7년 이내인가요?', sent[0]['content'])
         thread = kim.get('/api/conversations/' + conversation).json()
         asked, answered, reply = thread['messages'][-3:]
         self.assertEqual((asked['ask']['answered'], answered['answers'], reply['content']),
@@ -182,8 +188,8 @@ class CardWebTests(unittest.TestCase):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
         response, events = self.post(kim, [{'tool_calls': [call('save_checklist', self.checklist_arguments())]}, {'content': '준비할 것 3가지를 정리했습니다.'}],
                                      message='서류 준비 도와줘')
-        self.assertEqual([event['type'] for event in events], ['tool_call', 'tool_result', 'checklist', 'stage', 'delta', 'answer', 'done'])
-        shown = events[2]['checklist']
+        self.assertEqual([event['type'] for event in events], ['conversation', 'tool_call', 'tool_result', 'checklist', 'stage', 'delta', 'answer', 'done'])
+        shown = events[3]['checklist']
         self.assertEqual({key: shown[key] for key in ('title', 'due', 'done', 'total')}, {'title': '횡성 스타트업 지원', 'due': '2026-12-10T18:00', 'done': 1, 'total': 3})
         conversation = events[-1]['conversation_id']
         thread = kim.get('/api/conversations/' + conversation).json()
