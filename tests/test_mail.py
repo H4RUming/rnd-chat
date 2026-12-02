@@ -62,8 +62,10 @@ class CardTests(unittest.TestCase):
         page, plain = self.render(body, [source(1, URL, '강원 AI 바우처'), source(2, URL2, '디지털헬스 실증')])
         first, second = cards_of(page)
         # 칸마다(공고명·지역과 마감·요약·내 조건) 같은 공고로 가는 링크이고, 링크 안에 링크가 없다
-        self.assertEqual(re.findall(r'<a href="([^"]+)"', first), [URL.replace('&', '&amp;')] * 4)
-        self.assertEqual(re.findall(r'<a href="([^"]+)"', second), [URL2] * 4)
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', first), [URL.replace('&', '&amp;')] * 5)     # 블록 넷 + "공고문 보기"
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', second), [URL2] * 5)
+        self.assertIn(f'font-weight:700;line-height:1.45;color:{mailer._LINK}', first)              # 링크라는 표시: 공고명은 링크 색
+        self.assertIn('공고문 보기 &rsaquo;</a>', first)
         self.assertNotIn('<a ', ''.join(re.findall(r'<a [^>]*>(.*?)</a>', first, re.S)))
         self.assertIn('display:block', first)
         self.assertIn('font-size:18px;font-weight:700', first)                                  # 공고명
@@ -104,6 +106,7 @@ class CardTests(unittest.TestCase):
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt; 공고', first)
         self.assertIn('<strong>핵심</strong>', first)
         self.assertNotIn('<a ', bare)                                                             # 출처가 없는 줄은 링크 없이
+        self.assertNotIn("공고문 보기", bare)                                                      # 링크가 없으면 링크 표시도 없다
         self.assertNotIn('evil.example"', page)                                                   # 모델이 쓴 주소는 링크가 되지 않는다
         self.assertNotIn('<a ', risky)
         self.assertNotIn('javascript:', page)

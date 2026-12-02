@@ -68,7 +68,7 @@ class CompanyTests(unittest.TestCase):
         company = interests.clean_company({'region': '강원', 'city': '춘천', 'applicant': '법인 중소기업', 'founded': '2022-03', 'certs': ['벤처기업']}, today=TODAY)
         note = interests.note(company, ['인공지능', '디지털헬스'], TODAY)
         for expected in ('- 소재지: 강원 춘천', '- 기업 형태: 법인 중소기업', '- 업력 4년 9개월(2022-03 설립)', '벤처기업 (그 밖의 인증·보유는 없음)',
-                         '- 관심 분야: 인공지능, 디지털헬스', '- 비어 있음(모름): 상시근로자 수, 최근 매출, 업종, 대표자', '"내 정보 기준"',
+                         '- 관심 분야: 인공지능, 디지털헬스', '- 비어 있음(모름): 상시근로자 수, 최근 매출, 업종, 대표자', '"내 조건"',
                          'my_info_check', '"확인 필요"는 판단에 필요한 항목이 비어 있거나', '신청 자격에 없는 조건을 이유로 만들지 않습니다', 'update_profile', 'get_history_requirements'):
             self.assertIn(expected, note)
         self.assertEqual(interests.note(interests.EMPTY, ['인공지능']), '')                # 적어 둔 것이 없으면 판정 칸도 쓰지 않는다
@@ -168,8 +168,9 @@ class JudgementTests(unittest.TestCase):
         self.assertEqual(len(llm.requests), 1)
 
     def test_system_prompt_asks_for_the_requirement_columns(self):
-        for expected in ('공고명 · 기관 · 접수 기간 · 지원 내용 · 신청 자격', '내 정보 기준', '20건까지', 'export_notices', '지어내지 않습니다', 'update_profile'):
+        for expected in ('공고명 · 기관 · 접수 기간 · 지원 내용 · 신청 자격', '마지막에 내 조건을', '20건까지', 'export_notices', '지어내지 않습니다', 'update_profile'):
             self.assertIn(expected, agent.SYSTEM)
+        self.assertNotIn('내 정보 기준', agent.SYSTEM)          # 표·메일·패널이 모두 "내 조건"이라 부른다
 
 
 class MatchingTests(unittest.TestCase):

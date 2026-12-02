@@ -128,6 +128,25 @@ td { font-variant-numeric: tabular-nums; }
 td.tight { white-space: nowrap; }
 td:not(.tight) { min-width: 11em; }                         /* 긴 글이 든 칸은 좁은 화면에서도 읽을 만한 너비를 지킨다(표가 옆으로 넘겨진다) */
 th, td { overflow-wrap: break-word; }                    /* 표의 칸은 낱말 한가운데에서 끊지 않는다(좁으면 표가 옆으로 넘겨진다) */
+/* 내 조건 칸의 판정 배지 */
+.verdict { display: inline-block; margin-right: 7px; padding: 0 8px; border-radius: 10px; font-size: 12.5px; font-weight: 700; line-height: 20px; white-space: nowrap; vertical-align: 1px; }
+.verdict.v-ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.verdict.v-check { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
+.verdict.v-no { background: var(--sunken); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line); }
+/* 넓은 화면: 본문보다 넓은 표는 대화 영역 안에서 펼친다(폭·위치는 fitTables 가 정한다) */
+.table.wide { position: relative; }
+/* 좁은 화면: 다 들어가지 않는 표는 줄마다 카드 하나. 첫 칸이 제목, 나머지는 칸 이름 아래에 값 */
+.table.cards { width: 100%; max-width: 100%; overflow: visible; border: 0; border-radius: 0; background: none; }
+.table.cards table, .table.cards tbody, .table.cards tr, .table.cards td { display: block; }
+.table.cards thead { display: none; }
+.table.cards tr { margin: 0 0 10px; padding: 14px 16px 12px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); }
+.table.cards td { min-width: 0; padding: 0; border: 0; white-space: normal; font-size: 15px; line-height: 1.55; }
+.table.cards td + td { margin-top: 9px; }
+.table.cards td::before { content: attr(data-label); display: block; margin-bottom: 1px; font-size: 12.5px; color: var(--ink-3); }
+.table.cards td:first-child { font-size: 16px; font-weight: 700; line-height: 1.45; }
+.table.cards td:first-child::before, .table.cards td[data-label=""]::before { content: none; }
+.table.cards td:empty { display: none; }
+.table.cards tbody tr:hover td { background: none; }
 .thinking { display: flex; align-items: center; gap: 9px; margin: 2px 0; color: var(--ink-2); }
 .clock { font: 11.5px var(--mono); color: var(--ink-3); }
 .note { font-size: 13px; color: var(--ink-3); }
@@ -321,11 +340,20 @@ body.empty #counter { grid-row: 4; }
 .selpop .switchrow { width: 100%; margin-top: 10px; padding: 10px 2px 0; }
 .selpop .choices { padding: 0; }
 .selpop .menu-link { width: 100%; }
+/* 좁은 화면: 고르기 셋은 입력창 아래 한 묶음의 줄(이름 · 값 · ›). 값이 잘리지 않고, 줄 높이는 정해져 있다 */
+.selslot { display: none; }
 @media (max-width: 600px) {
-  .sel { flex: 1 1 0; width: auto; min-width: 0; padding: 0 20px 0 9px; }
-  .sel > svg { right: 5px; }
-  body.empty .selectors { gap: 4px; padding: 0 2px; }
+  body.empty .selslot { display: block; margin-top: 12px; }
+  body.empty .selslot .selectors { display: flex; flex-direction: column; gap: 0; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); overflow: hidden; }
+  .selslot .sel { flex-direction: row; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; height: 48px; padding: 0 36px 0 16px; border-radius: 0; background: none; }
+  .selslot .sel + .sel { border-top: 1px solid var(--line); }
+  .selslot .sel:hover, .selslot .sel[aria-expanded="true"] { background: var(--sunken); }
+  .selslot .sel small { flex: none; width: 3em; font-size: 14px; color: var(--ink-2); }
+  .selslot .sel .sel-value { flex: 1; min-width: 0; font-size: 15px; }
+  .selslot .sel > svg { right: 14px; transform: rotate(-90deg); }
+  body.empty .send { grid-column: 3; }
   .suggestions { grid-template-columns: 1fr; }
+  .mine { margin-top: 10px; }
 }
 /* 내 회사: 첫 화면 입력창 아래 한 줄. 누르면 설문 시트 */
 .mine { display: none; align-items: center; gap: 10px; width: 100%; margin-top: 14px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper);
@@ -882,4 +910,20 @@ body.desk .float { bottom: 136px; }
   .actions .remove, .msg.user .user-actions { opacity: 0; pointer-events: none; }        /* 투명할 뿐이라 Tab 으로 닿으면 보인다 */
   .msg.touched .actions .remove, .msg:focus-within .actions .remove, .actions .remove.hot,
   .msg.user.touched .user-actions, .msg.user:focus-within .user-actions, .msg.user .user-actions:has(.hot) { opacity: 1; pointer-events: auto; }
+}
+/* 아이폰 사파리는 16px 보다 작은 입력칸을 누르면 화면을 키운다: 손가락 화면·좁은 화면의 입력칸은 16px */
+@media (pointer: coarse), (max-width: 600px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]), textarea, select { font-size: 16px !important; }
+}
+/* 손가락 화면: 누르는 곳은 높이 40px 이상(칩 사이 간격까지 치면 44~48px). 크기는 골라도 바뀌지 않는다. 설문 칩은 profile.css */
+@media (pointer: coarse) {
+  .conds .chips button { height: 40px; border-radius: 20px; }
+  .conds .chips .add { width: 44px; }
+  .seg button { height: 40px; }
+  .grid-chips button, .menu .grid-chips button { height: 40px; border-radius: 20px; }
+  .menu .choices button { height: 40px; border-radius: 20px; }
+  .actions { min-height: 40px; }
+  .actions .icon, .code-head .icon, .conds-head .icon { width: 40px; height: 40px; }
+  .conds .link { padding: 10px 8px; }
+  .condstrip { min-height: 44px; }
 }

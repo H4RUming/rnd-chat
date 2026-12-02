@@ -8,7 +8,7 @@
   데일리 보고의 주제(topics)와 같은 것이다(web.py 가 둘을 맞춘다). 설문에서는 TAG_GROUPS 의 묶음으로 보인다.
 - 계정의 onboarding: 첫 설문을 어떻게 했는지(done = 고르고 찾기 시작, later = 나중에, 없음 = 아직). 없고 아는 기업 정보가 3개보다 적으면
   에이전트 대화 끝에 설문을 띄운다(needs_questionnaire).
-- 모델에는 내 정보를 짧은 한국어로 알리고(note), 공고의 신청 자격을 이것과 대조해 "내 정보 기준" 칸을 쓰게 한다. 판단에 필요한 정보가
+- 모델에는 내 정보를 짧은 한국어로 알리고(note), 공고의 신청 자격을 이것과 대조해 "내 조건" 칸을 쓰게 한다. 판단에 필요한 정보가
   비어 있는데 "가능"이라 쓴 줄은 답을 내보내기 전에 "확인 필요"로 바로잡는다(fix_judgements).
 - update_profile 도구: 질문 카드의 답처럼 사용자가 확인해 준 사실을 내 정보에 저장한다(다음에 다시 묻지 않게).
 """
@@ -384,7 +384,7 @@ def summary(company: dict[str, Any], today: date | None = None) -> str:
 
 
 def note(company: dict[str, Any], tags: list[str] | None = None, today: date | None = None) -> str:
-    """모델에 덧붙이는 내 정보. 적어 둔 것이 없으면 빈 글(그때는 "내 정보 기준" 칸을 쓰지 않는다)."""
+    """모델에 덧붙이는 내 정보. 적어 둔 것이 없으면 빈 글(그때는 "내 조건" 칸을 쓰지 않는다)."""
     today = today or date.today()
     lines = facts(company, today)
     if not lines:
@@ -399,7 +399,7 @@ def note(company: dict[str, Any], tags: list[str] | None = None, today: date | N
 
 사용자가 "내 정보"에 적어 둔 기업 정보입니다(오늘 {today.isoformat()} 기준, 업력은 셈해 둔 값). 공고의 신청 자격을 이것과 대조합니다.
 {listing}
-- 공고를 표로 정리할 때 마지막 칸 "내 정보 기준"에 공고문의 신청 자격(get_history_requirements 발췌)을 위 정보와 대조한 결과를 가능 / 불가 / 확인 필요 가운데 하나로 적고,
+- 공고를 표로 정리할 때 마지막 칸 "내 조건"에 공고문의 신청 자격(get_history_requirements 발췌)을 위 정보와 대조한 결과를 가능 / 불가 / 확인 필요 가운데 하나로 적고,
   이유를 30자 안팎으로 붙입니다(예: "가능 — 춘천 소재·중소기업·업력 4년", "불가 — 예비창업자 전용", "확인 필요 — 매출 미입력"). 불가인 공고도 표에서 빼지 않습니다.
 - 발췌의 공고마다 붙은 my_info_check 는 코드가 자격 글을 위 정보와 글자로 맞춰 본 결과입니다(충족 · 어긋남 · 미입력). 충족으로 나온 항목은 확인 필요의
   이유로 쓰지 않습니다(예: 춘천 회사에 "춘천·강릉 소재" 조건은 충족). 글자로만 맞춘 것이라 발췌 글과 다르면 발췌를 따릅니다.
@@ -466,7 +466,7 @@ def age_check(requirement: str, founded: str, today: date | None = None) -> bool
 
 
 def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, Any] | None = None, today: date | None = None) -> tuple[str, int]:
-    """표의 "내 정보 기준" 칸을 내 정보와 기계적으로 맞춘다. 바꾼 줄 수를 함께 돌려준다. missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
+    """표의 "내 조건" 칸을 내 정보와 기계적으로 맞춘다. 바꾼 줄 수를 함께 돌려준다. missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
     - "가능"인데 그 줄의 신청 자격이나 이유가 비어 있는 항목에 기대면 "확인 필요 — ○○ 미입력"(모르는 사실로 가능이라 하지 않는다).
     - 공고가 제품·기술을 정해 두었는데(의료기기 제조기업 등) 주력 제품·기술이 비어 있으면 "가능"을 "확인 필요 — 주력 제품·기술 미입력"으로.
     - 업력 조건은 설립일로 셈해 본다: 조건을 못 채우는데 "가능"이거나, 채우는데 업력을 이유로 "불가"라 했으면 "확인 필요"로 낮추고 셈한 업력을 적는다
@@ -611,7 +611,7 @@ ASK_AT = 3                                         # 표의 이만큼 줄이 같
 
 
 def common_gap(answer: str, missing: list[str] | None) -> tuple[str, int] | None:
-    """표의 "내 정보 기준" 칸에서 "확인 필요 — ○○ 미입력"이 가장 많은 빈 항목과 그 줄 수(ASK_AT 줄 이상일 때만). 내 정보에서 실제로 비어 있는
+    """표의 "내 조건" 칸에서 "확인 필요 — ○○ 미입력"이 가장 많은 빈 항목과 그 줄 수(ASK_AT 줄 이상일 때만). 내 정보에서 실제로 비어 있는
     항목만 센다(missing 이 None 이면 보지 않는다)."""
     if missing is None:
         return None

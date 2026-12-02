@@ -570,7 +570,7 @@ class LocalTools:
                 statuses[status or '모름'] += 1
                 judgement = judged.get(key, '')
                 if judgement and profile_missing is not None:     # 답의 표와 같은 장치: 모르는 사실로 "가능"이라 하지 않는다
-                    mini = f'| 신청 자격 | 내 정보 기준 |\n|---|---|\n| {eligibility.replace("|", "/")} | {judgement.replace("|", "/")} |'
+                    mini = f'| 신청 자격 | 내 조건 |\n|---|---|\n| {eligibility.replace("|", "/")} | {judgement.replace("|", "/")} |'
                     fixed, changed = interests.fix_judgements(mini, profile_missing, profile_company)
                     if changed:
                         judgement = fixed.split('\n')[2].strip().strip('|').split('|')[-1].strip()

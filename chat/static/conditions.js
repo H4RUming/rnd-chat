@@ -102,15 +102,28 @@ function buildSelectors() {
     entry.menu = menu;
   }
   addEventListener('resize', () => { for (const entry of SELECTORS) if (!entry.menu.hidden) placePop(entry.button, entry.menu); });
+  // 좁은 화면(600px 이하)에서는 셋이 입력창 안에 들어가면 값이 잘린다: 입력창 아래에 한 줄씩 놓는다(#selslot)
+  const narrow = matchMedia('(max-width: 600px)');
+  const place = () => {
+    const home = row.parentNode, spot = narrow.matches ? $('selslot') : $('composer').querySelector('.composer-foot');
+    if (home === spot) return;
+    closeMenus();
+    if (narrow.matches) spot.append(row); else spot.insertBefore(row, spot.querySelector('.spacer'));
+  };
+  narrow.addEventListener('change', place);
+  place();
   condUi.built = true;
 }
 
-function placePop(button, menu) {                          // 고르기 줄 바로 아래, 입력창 폭 안에(폭은 정해져 있다)
-  const dock = $('dock').getBoundingClientRect(), box = $('composer').getBoundingClientRect(), at = button.getBoundingClientRect();
-  const width = menu.offsetWidth;
-  const left = Math.max(box.left, Math.min(at.left, box.right - width)) - dock.left;
-  menu.style.left = left + 'px';
-  menu.style.top = (box.bottom - dock.top + 6) + 'px';
+function placePop(button, menu) {                          // 넓은 화면: 고르기 줄 바로 아래, 입력창 폭 안에. 좁은 화면: 누른 줄 바로 아래(모자라면 위)
+  const dock = $('dock').getBoundingClientRect(), at = button.getBoundingClientRect();
+  const listed = button.parentNode.parentNode === $('selslot');
+  const box = (listed ? $('selslot') : $('composer')).getBoundingClientRect();
+  const width = menu.offsetWidth, height = menu.offsetHeight;
+  menu.style.left = (Math.max(box.left, Math.min(at.left, box.right - width)) - dock.left) + 'px';
+  let top = (listed ? at.bottom : box.bottom) + 6;
+  if (listed && top + height > innerHeight - 8 && at.top - 6 - height > 8) top = at.top - 6 - height;
+  menu.style.top = (top - dock.top) + 'px';
 }
 
 function regionChoices(className) {
@@ -199,7 +212,7 @@ function paintPanel() {
                      rows.length ? el('dl', {class: 'kv'}, ...rows.flatMap(([label, value]) => [el('dt', {text: label}), el('dd', {text: value})]))
                        : el('span', {text: '고르기'}));
   company.addEventListener('click', edit());
-  // 관심 분야: 이번 검색에 쓸 것을 켜고 끈다(아무것도 켜지 않으면 분야를 가리지 않는다). ＋ 는 설문의 관심 분야로
+  // 찾을 분야: 관심 분야 가운데 이번 검색에 쓸 것을 켜고 끈다(아무것도 켜지 않으면 분야를 가리지 않는다). ＋ 는 설문의 관심 분야로
   const more = (key, label, handler) => {
     const button = el('button', {type: 'button', class: 'add', 'data-k': key, 'aria-label': label, title: label}, icon('plus'));
     button.addEventListener('click', handler);
@@ -223,7 +236,7 @@ function paintPanel() {
   const block = (title, ...children) => el('section', {class: 'blk'}, el('p', null, el('span', {text: title}), ...(title === '찾을 지역' && fold ? [fold] : [])), ...children);
   keepFocus(box, () => {
     const scroll = box.scrollTop;
-    box.replaceChildren(head, block('회사', company), block('관심 분야', fieldBox), block('찾을 지역', regionBox, scope),
+    box.replaceChildren(head, block('회사', company), block('찾을 분야', fieldBox), block('찾을 지역', regionBox, scope),
                         block('기간', periods, custom ? periodRange(period) : ''));
     box.scrollTop = scroll;
   });

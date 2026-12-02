@@ -25,7 +25,7 @@ _CITE = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
 _BOLD = re.compile(r'\*\*(.+?)\*\*')
 _BREAK = re.compile(r'<br\s*/?>', re.I)                  # 모델이 표 칸 안에서 줄을 바꾸려고 적는 태그(글자 그대로 두지 않고 줄바꿈으로)
 _INK, _SOFT, _MUTED, _LINE, _ACCENT = '#18181b', '#55555d', '#8e8e97', '#e9e9ec', '#5a3df0'
-_PAGE, _CARD_LINE, _CARD_RULE = '#f4f4f6', '#e4e4e8', '#efeff2'
+_PAGE, _CARD_LINE, _CARD_RULE, _LINK = '#f4f4f6', '#e4e4e8', '#efeff2', '#4a33d4'
 _FONT = "font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',sans-serif"
 # 배지 색(배경, 글자): 마감까지 남은 날(코드가 셈한다)과 내 조건
 _SOON, _LATER, _PAST = ('#fde8ea', '#c22a35'), ('#f1f1f4', '#55555d'), ('#efeff2', '#8e8e97')
@@ -152,7 +152,8 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     meta = ' · '.join(part for part in (_plain(cell('region'), cite=False), when) if part)
     badge = dday(end, today) if end else None
     label, reason = verdict(cell('verdict'))
-    blocks = [(_inline(cell('title'), links, cite=False), f'font-size:18px;font-weight:700;line-height:1.45;color:{_INK}', 18)]
+    # 링크라는 표시: 메일 앱 대부분은 마우스를 올린 효과(hover)를 지원하지 않으므로 늘 보이게 한다 — 공고명은 링크 색, 카드 끝에 "공고문 보기 ›"
+    blocks = [(_inline(cell('title'), links, cite=False), f'font-size:18px;font-weight:700;line-height:1.45;color:{_LINK if url else _INK}', 18)]
     if meta or badge:
         blocks.append((html.escape(meta) + (' ' + _badge(*badge) if badge else ''), f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
     if _plain(cell('summary'), cite=False):
@@ -171,7 +172,9 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     if judged:
         rows.append(f'<tr><td style="padding:0 18px"><div style="height:1px;line-height:1px;font-size:1px;background:{_CARD_RULE}">&nbsp;</div></td></tr>')
         shown = (_badge(label, VERDICTS[label], '14px', '2px 10px') + '&nbsp; ' if label else '') + _inline(reason, links, cite=False)
-        rows.append(f'<tr><td>{block(shown, f"font-size:15px;line-height:1.6;color:{_INK};padding:12px 18px 16px")}</td></tr>')
+        rows.append(f'<tr><td>{block(shown, f"font-size:15px;line-height:1.6;color:{_INK};padding:12px 18px {4 if url else 16}px")}</td></tr>')
+    if url:
+        rows.append(f'<tr><td>{block("공고문 보기 &rsaquo;", f"font-size:14px;font-weight:700;line-height:1.5;color:{_LINK};text-align:right;padding:{6 if judged else 0}px 18px 14px")}</td></tr>')
     page = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border-collapse:separate;'
             f'background:#ffffff;border:1px solid {_CARD_LINE};border-radius:14px;margin:0 0 12px">{"".join(rows)}</table>')
     lines = [_plain(cell('title'), cite=False), meta + (f' ({badge[0]})' if badge else ''), _plain(cell('summary'), cite=False),

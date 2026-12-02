@@ -62,6 +62,18 @@ function companyLine(data) {                                // 춘천 · 법인 
 
 function companyShort(data) { return [data.company.city || data.company.region, data.company.applicant].filter(Boolean).join(' · '); }
 
+// ── 설문 임시 저장: 고르는 대로 브라우저에 남겨, 새로고침하거나 창을 잘못 닫아도 다시 열면 이어서 고른다(하루 동안). 저장하면 지운다 ──
+const DRAFT_HOURS = 24;
+const qDraftKey = () => `qdraft:${state.name}`;               // 이름을 아직 모르면 남기지도 읽지도 않는다
+function readQDraft() {
+  if (!state.name) return null;
+  try {
+    const draft = JSON.parse(localStorage.getItem(qDraftKey()) || 'null');
+    return draft && Date.now() - draft.at < DRAFT_HOURS * 3600e3 ? draft : null;
+  } catch { return null; }
+}
+function writeQDraft(draft) { if (!state.name) return; try { if (draft) localStorage.setItem(qDraftKey(), JSON.stringify({...draft, at: Date.now()})); else localStorage.removeItem(qDraftKey()); } catch { /* 저장 못 해도 설문은 된다 */ } }
+
 // ── 설문 ──
 // mode: inline(에이전트 대화 안) | sheet. submit(kind, payload) → [답, 실패 문구]. kind: go(이대로 찾기) | later | save
 function questionnaire(data, mode, submit) {
@@ -74,6 +86,17 @@ function questionnaire(data, mode, submit) {
   const born = /^(\d{4})-(\d{2})(-\d{2})?$/.exec(company.founded || '');
   const when = {year: born ? born[1] : '', month: born ? String(Number(born[2])) : '', day: born && born[3] ? born[3] : ''};
   const errors = {}, paints = [];
+  const snapshot = () => JSON.stringify({company: {...company, product: (company.product || '').trim()}, tags, time: pick.time, mail: pick.mail, year: when.year, month: when.month});
+  const saved = snapshot();
+  const draft = readQDraft();
+  if (draft) {
+    for (const key of Object.keys(company)) if (key in (draft.company || {})) company[key] = Array.isArray(company[key]) ? [...(draft.company[key] || [])] : draft.company[key] || '';
+    if (Array.isArray(draft.tags)) tags = [...draft.tags];
+    if (receive.available && (draft.time !== pick.time || draft.mail !== pick.mail)) Object.assign(pick, {time: draft.time || '', mail: Boolean(draft.mail && receive.mail_ok), touched: true});
+    when.year = draft.year || ''; when.month = draft.month || '';
+  }
+  const dirty = () => snapshot() !== saved;
+  const keepDraft = () => writeQDraft(dirty() ? JSON.parse(snapshot()) : null);
   const known = new Set(choices.taxonomy.map((entry) => tagKey(entry.name)));
   const grouped = new Set(choices.tag_groups.flatMap((group) => group.tags.map(tagKey)));
   const hasTag = (name) => tags.some((tag) => tagKey(tag) === tagKey(name));
@@ -255,6 +278,7 @@ function questionnaire(data, mode, submit) {
     SECTIONS.forEach((section, index) => stepButtons[index].classList.toggle('done', section.rows.some((key) => answered[key]())));
     const total = Object.keys(answered).filter((key) => answered[key]()).length;
     count.textContent = total ? `${total}개 항목 고름` : '';
+    keepDraft();
   };
   paints.push(paintProgress);
   const sections = SECTIONS.map((section) => el('section', {class: 'qsec', 'data-sec': section.key},
@@ -277,7 +301,7 @@ function questionnaire(data, mode, submit) {
     busy(button, true);
     const [reply, failed] = await submit(kind, kind === 'later' ? {} : collect());
     busy(button, false);
-    if (!failed) return;
+    if (!failed) { writeQDraft(null); return; }
     const field = reply && reply.field === 'city' ? 'region' : reply && reply.field === 'receive' ? 'time' : reply && rows[reply.field] ? reply.field : 'form';
     errors[field] = failed;
     repaint();
@@ -294,6 +318,9 @@ function questionnaire(data, mode, submit) {
   foot.append(el('span', {class: 'spacer'}), count);
   form.append(steps, ...sections, formError, foot);
   repaint();
+  form.isDirty = dirty;
+  form.forgetDraft = () => writeQDraft(null);
+  form.nudge = () => { main.classList.remove('nudge'); void main.offsetWidth; main.classList.add('nudge'); main.focus({preventScroll: true}); };
   form.scrollToSection = (key) => { const target = form.querySelector(`[data-sec="${key}"]`); if (target) target.scrollIntoView({block: 'start'}); };
   return form;
 }
@@ -340,7 +367,7 @@ function dropQuestionnaire() {                              // 대화 끝의 설
 }
 
 // ── 시트: 어디서 열든 같은 설문. 저장만 한다 ──
-const sheetUi = {back: null};
+const sheetUi = {back: null, form: null};
 
 async function openSheet(section) {
   const sheet = $('qsheet'), body = $('qsheetbody');
@@ -362,6 +389,7 @@ async function openSheet(section) {
     watchDesk().catch(() => {});                             // 데일리 보고의 시각·메일, 대화 끝의 설문을 다시 본다
     return [reply, ''];
   });
+  sheetUi.form = form;
   body.replaceChildren(form);
   body.scrollTop = 0;
   if (section) form.scrollToSection(section);
@@ -370,6 +398,7 @@ async function openSheet(section) {
 function closeSheet() {
   const sheet = $('qsheet');
   if (sheet.hidden) return;
+  sheetUi.form = null;
   sheet.hidden = true;
   document.body.classList.remove('sheet-open');
   $('qsheetbody').replaceChildren();
@@ -377,13 +406,16 @@ function closeSheet() {
   sheetUi.back = null;
 }
 
-$('qsheetclose').addEventListener('click', closeSheet);
-$('qsheet').addEventListener('click', (event) => { if (event.target === $('qsheet')) closeSheet(); });
+function softClose() {                                      // 바깥 누르기 · Esc: 고친 것이 있으면 닫지 않고 저장 단추를 흔든다
+  if (sheetUi.form && sheetUi.form.isDirty()) sheetUi.form.nudge(); else closeSheet();
+}
+$('qsheetclose').addEventListener('click', () => { if (sheetUi.form) sheetUi.form.forgetDraft(); closeSheet(); });
+$('qsheet').addEventListener('click', (event) => { if (event.target === $('qsheet')) softClose(); });
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || $('qsheet').hidden || (document.activeElement && document.activeElement.classList.contains('tagfield'))) return;
   event.stopPropagation();
   event.preventDefault();
-  closeSheet();
+  softClose();
 }, true);
 $('profile-open').addEventListener('click', () => {
   $('usermenu').hidden = true;

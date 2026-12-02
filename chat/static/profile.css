@@ -49,6 +49,9 @@
 .qfoot .pill { height: 42px; padding: 0 20px; border-radius: 21px; font-size: 15px; }
 .qfoot .ghost { border-color: transparent; font-weight: 400; color: var(--ink-2); }
 .qfoot .waiting { opacity: .6; }
+.qfoot .nudge { animation: nudge .42s ease-in-out; }
+@keyframes nudge { 20% { transform: translateX(-5px); } 45% { transform: translateX(5px); } 70% { transform: translateX(-3px); } 90% { transform: translateX(2px); } }
+@media (prefers-reduced-motion: reduce) { .qfoot .nudge { animation: none; box-shadow: var(--ring); } }
 .qcount { font-size: 14px; color: var(--ink-3); white-space: nowrap; }
 @media (max-width: 700px) {
   .qrow { grid-template-columns: 1fr; gap: 6px; }
@@ -86,3 +89,10 @@ body.sheet-open { overflow: hidden; }
 .period-range .dash { color: var(--ink-3); font-size: 13px; }
 .period-range .pill, .menu .period-range .pill { width: auto; height: 30px; padding: 0 12px; font-size: 13px; }
 .period-range .pill:disabled { opacity: .4; }
+
+/* 손가락 화면: 누르는 곳은 높이 40px 이상(app.css 의 같은 규칙과 짝) */
+@media (pointer: coarse) {
+  .qchip, .qsub .qchip, .qgroup .qchip { height: 40px; border-radius: 20px; }
+  .qinput.tagfield { height: 40px; border-radius: 20px; }
+  .period-range input, .period-range .pill, .menu .period-range .pill { height: 40px; }
+}

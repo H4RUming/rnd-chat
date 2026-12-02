@@ -177,6 +177,48 @@ function inline(parent, text) {
   return parent;
 }
 
+// 내 조건 칸의 앞머리(가능 · 확인 필요 · 불가)를 배지로. 뒤의 " — " 는 배지가 대신한다
+const VERDICTS = [['가능', 'ok'], ['확인 필요', 'check'], ['불가', 'no']];
+function markVerdict(td) {
+  const first = td.firstChild;
+  if (!first || first.nodeType !== Node.TEXT_NODE) return;
+  const found = /^\s*(가능|확인\s*필요|불가)(?:\s*[—–-]+\s*|\s+|$)/.exec(first.textContent);
+  if (!found) return;
+  const word = found[1].replace(/\s+/g, ' '), kind = VERDICTS.find(([name]) => name === word)[1];
+  first.textContent = first.textContent.slice(found[0].length);
+  td.insertBefore(el('span', {class: 'verdict v-' + kind, text: word}), first);
+}
+
+// 표가 본문 폭에 다 들어가지 않으면: 좁은 화면(600px 이하)에서는 줄마다 카드로, 넓은 화면에서는 대화 영역 안에서 오른쪽(모자라면 왼쪽)으로 펼친다
+const tableFit = {frame: 0};
+function fitTables() {
+  cancelAnimationFrame(tableFit.frame);
+  tableFit.frame = requestAnimationFrame(() => {
+    const scroll = $('scroll');
+    if (!scroll || !scroll.offsetParent) return;
+    const area = scroll.getBoundingClientRect(), narrow = matchMedia('(max-width: 600px)').matches;
+    const leftBound = area.left + 22, rightBound = area.left + scroll.clientWidth - 22;
+    for (const box of $('thread').querySelectorAll('.body > .table')) {
+      const table = box.firstElementChild;
+      box.classList.remove('cards', 'wide');
+      box.style.maxWidth = box.style.marginLeft = '';
+      const column = box.parentElement.getBoundingClientRect();
+      if (table.scrollWidth <= box.clientWidth + 1) continue;
+      if (narrow) { if (table.rows[0] && table.rows[0].cells.length >= 3) box.classList.add('cards'); continue; }
+      const room = Math.min(rightBound - leftBound, 1240);
+      if (room <= column.width + 8) continue;
+      box.classList.add('wide');
+      box.style.maxWidth = room + 'px';
+      const width = box.getBoundingClientRect().width;
+      const left = Math.max(leftBound, Math.min(column.left, rightBound - width));
+      box.style.marginLeft = Math.round(left - column.left) + 'px';
+    }
+  });
+}
+
+new MutationObserver(fitTables).observe($('thread'), {childList: true, subtree: true});
+new ResizeObserver(fitTables).observe($('scroll'));
+
 const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
 const isRule = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
 const LIST = /^\s*([-*•]|\d+[.)])\s+/;
@@ -207,12 +249,17 @@ function markdown(text) {
     } else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {       // 가로줄
       fragment.append(el('hr')); i++;
     } else if (line.includes('|') && i + 1 < lines.length && isRule(lines[i + 1])) {   // 표
-      const head = el('tr');
-      for (const cell of cells(line)) head.append(inline(el('th'), cell));
+      const head = el('tr'), labels = [];
+      for (const cell of cells(line)) { const th = inline(el('th'), cell); head.append(th); labels.push(th.textContent.trim()); }
+      const judged = labels.findIndex((label) => /내\s*(?:정보|조건)/.test(label));
       const body = el('tbody');
       for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) {
         const row = el('tr');
-        for (const cell of cells(lines[i])) row.append(inline(el('td', columns(cell) <= 26 ? {class: 'tight'} : null), cell));   // 짧은 칸(날짜·금액)은 줄을 바꾸지 않는다
+        cells(lines[i]).forEach((cell, at) => {
+          const td = inline(el('td', {class: columns(cell) <= 26 ? 'tight' : '', 'data-label': labels[at] || ''}), cell);   // 짧은 칸(날짜·금액)은 줄을 바꾸지 않는다
+          if (at === judged) markVerdict(td);
+          row.append(td);
+        });
         body.append(row);
       }
       fragment.append(el('div', {class: 'table'}, el('table', null, el('thead', null, head), body)));
