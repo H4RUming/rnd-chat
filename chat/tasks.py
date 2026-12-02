@@ -35,7 +35,8 @@ STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added') 
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
-NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '내용 요약', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다)
+NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다)
+# 신청 대상은 칸으로 두지 않는다(받는 공고가 이미 사용자에게 맞춘 것이라, 판정을 가르는 조건만 내 조건의 이유에 적는다)
 NOTICE_HEADER = '| ' + ' | '.join(NOTICE_COLUMNS) + ' |'
 MAX_TOPICS, TOPIC_CHARS = interests.MAX_TAGS, interests.TAG_CHARS      # 데일리 보고가 챙겨 보는 주제의 수와 길이(= 내 정보의 관심 분야 태그)
 
@@ -377,7 +378,8 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 쓰는 법:
 - 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 건수 확인 문장("확인한 N건 가운데 …")은 이 보고에서는 쓰지 않습니다.
 - 그 아래에 부분마다 굵은 제목("**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**챙길 일**")을 달고 표로 정리합니다.
-  공고 표의 칸은 이 다섯 개를 이 차례로 씁니다(내 정보가 비어 있어도 같습니다): {NOTICE_HEADER}
+  공고 표의 칸은 이 여섯 개를 이 차례로 씁니다(내 정보가 비어 있어도 같습니다): {NOTICE_HEADER}
+  신청 대상(누가 신청하는지)은 칸으로 따로 두지 않습니다. 내 조건은 늘 맨 끝 칸입니다.
   - 공고명: 공고 제목을 글자 그대로 적고 끝에 출처 번호(예: [3])를 붙입니다.
   - 지역: 공고의 대상 지역(전국 공고면 "전국").
   - 신청 마감: 접수 마감일을 YYYY-MM-DD 로만 적습니다(남은 날수는 적지 않습니다). 마감일이 없는 공고는 "상시".
@@ -385,14 +387,24 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
     get_history_requirements 발췌(support·eligibility)에 적힌 대로 줄여 쓰고, 발췌에 없는 금액·대상·조건은 쓰지 않습니다.
     금액은 공고문의 단위 그대로 옮깁니다(예: "10,000천원"은 그대로 적거나 "1천만 원"으로. 천원 단위를 만 원으로 바꾸다 10배 틀리기 쉽습니다).
     발췌에 지원 내용이 없으면 사업개요에서 옮기고, 그것도 없으면 "지원 내용 공고문 확인 필요"라고 적습니다.
-  - 내 조건: 가능 / 확인 필요 / 불가 가운데 하나로 시작해 " — 이유"를 붙입니다(예: "가능 — 강원 소재·중소기업", "확인 필요 — 업종 미입력").
+  - 준비할 것: 신청할 때 내거나 갖춰야 할 것(제출 서류·사전 요건)을 짧은 명사로 2~5개, " · "로 이어 적습니다
+    (예: "사업계획서 · 중소기업확인서 · 사업자등록증 · 국세·지방세 납세증명서").
+    제출 서류는 발췌의 documents 에서, 사전 요건(예: 사전 진단 완료, 기업부설연구소 보유)은 eligibility 에서 공고문에 적힌 말 그대로 옮깁니다.
+    서식 번호·비고·부수는 적지 않습니다. 발췌에서 찾지 못하면 "공고문 확인"이라고만 적습니다. 흔히 내는 서류라도 발췌에 없으면 넣지 않습니다.
+  - 내 조건: 가능 / 확인 필요 / 불가 가운데 하나로 시작해 " — 이유"를 붙입니다. 이유는 110자 이내로, 그 공고의 판정을 가르는 신청 자격
+    (발췌의 eligibility)과 내 정보가 그에 비해 어떤지를 함께 적습니다. 예:
+    "가능 — 강원 소재 중소기업 대상, 춘천 소재 법인 중소기업으로 충족"
+    "확인 필요 — 제조업·정보통신업 중소기업만 신청 가능, 업종 미입력"
+    "확인 필요 — AI 탑재 의료기기(SW) 제조기업 대상, 주력 제품·기술 미입력"
+    "불가 — 사업자등록(법인설립) 완료 기업 대상, 예비창업자(미등록)는 해당 없음"
+    "업종 미입력"처럼 빈 항목 이름만 적지 않고 공고의 조건을 앞에 둡니다. 이 칸의 길이와 예는 내 정보 안내의 "30자 안팎"과 그 예보다 이 설명을 따릅니다.
     판정하는 법은 내 정보 안내의 "내 조건" 칸 설명을 따릅니다. 내 정보가 비어 있거나 판정에 필요한 항목을
-    모르면 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 30자 안팎으로 적습니다(예: "확인 필요 — 강원 소재 중소기업 대상").
+    모르면 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 적습니다(예: "확인 필요 — 강원 소재 제조업 중소기업 대상").
     내 정보가 비어 있다는 안내나 정보를 알려 달라는 말은 따로 쓰지 않습니다(메일에 회사 정보를 고르는 단추가 따로 붙습니다).
-- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 내용 요약과 내 조건을 그 발췌대로 씁니다.
+- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 내용 요약·준비할 것·내 조건을 그 발췌대로 씁니다.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
-- 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
+- 인사, 맺음말, 되묻기, 출처 주소 목록은 쓰지 않습니다(출처는 번호만 붙입니다).'''
 
 
 def instruction(task: dict[str, Any], day: str, since: str = '', notes: list[dict[str, Any]] | None = None, **daily: Any) -> str:
@@ -521,7 +533,7 @@ def _unbacked(summary: str, backing: str) -> str:
 
 
 SUMMARY_CHARS, SUMMARY_MAX = 70, 110                       # 내용 요약: 이보다 길면 쉼표로 나뉜 앞 대목만(금액이 든 대목은 SUMMARY_MAX 까지 남긴다)
-REASON_CHARS = 60                                        # 내 조건의 이유도 같게
+REASON_CHARS = 110                                       # 내 조건의 이유: 공고의 조건과 내 정보의 대조를 함께 적을 만큼(7라운드, 60자로는 "○○ 미입력"만 남았다)
 _EXCLUSION = re.compile(r'제외|불가|우선|제한|예외')
 
 
@@ -548,6 +560,149 @@ def short_summary(text: str, limit: int = SUMMARY_CHARS, money_limit: int = 0) -
         elif not money_limit:                            # 이유는 앞에서부터 차례대로만(가운데를 건너뛰지 않는다)
             break
     return kept
+
+
+# ── 준비할 것: 발췌에 적힌 서류·요건만 남기기 ───────────────────────
+# 모델이 "흔히 내는 서류"(사업자등록증, 재무제표 …)를 발췌에 없는데도 적을 수 있다. 글자로 발췌에 있는 것만 남기고, 하나도 없으면 "공고문 확인".
+UNKNOWN_PREPARE = '공고문 확인'
+PREPARE_ITEMS, PREPARE_CHARS = 5, 90
+PREPARE_KEYS = ('documents', 'eligibility', 'support', 'overview')      # 근거로 보는 발췌
+_PREPARE_SPLIT = re.compile(r'\s+·\s+|\s*[,;/]\s*|\s*、\s*')            # 항목 사이(" · ")와 모델이 쓰곤 하는 쉼표. "국세·지방세"처럼 붙은 가운뎃점은 항목 안이다
+_PARTICLE = re.compile(r'(?:으로|에서|이나|이며|및|등|을|를|이|가|은|는|의|와|과|로|에|도)$')
+_GUARD, _UNGUARD = str.maketrans(',;/·、', '\x01\x02\x03\x04\x05'), str.maketrans('\x01\x02\x03\x04\x05', ',;/·、')
+_FILLER = {'등', '및', '각', '각종', '또는', '그리고', '1부', '사본', '원본'}
+
+
+def _bare(text: str) -> str:
+    """견줄 때 쓰는 모양: 띄어쓰기·문장부호를 뺀 글(한글·영문·숫자만)."""
+    return re.sub(r'[^0-9A-Za-z가-힣]', '', str(text or '')).lower()
+
+
+def _backed_item(item: str, backing: str) -> bool:
+    """항목이 근거 글(_bare 모양)에 글자로 있는가. 통째로 있거나, 띄어 쓴 낱말마다(끝의 조사는 떼고) 있으면 있는 것으로 본다
+    (예: "국세·지방세 납세증명서" ↔ "국세 및 지방세 납세증명서", "사전 진단 완료" ↔ "사전진단을 완료한 기업")."""
+    whole = _bare(item)
+    if len(whole) < 2:
+        return False
+    if whole in backing:
+        return True
+    words = [_bare(word) for word in re.split(r'[\s·・‧]+', item)]
+    words = [word for word in words if word and word not in _FILLER]
+    if len(words) < 2:
+        return False
+    for word in words:
+        if word in backing:
+            continue
+        stem = _PARTICLE.sub('', word)
+        if len(stem) < 2 or stem not in backing:
+            return False
+    return True
+
+
+def checked_prepare(cell: str, excerpt: dict[str, Any] | None) -> str:
+    """준비할 것 칸을 발췌로 맞춘다. 발췌(documents·eligibility·support·overview)에 글자로 있는 항목만 앞에서부터 PREPARE_ITEMS 개,
+    PREPARE_CHARS 자까지 남긴다. 괄호 안 비고(서식 번호 등)는 발췌에 있을 때만 남긴다. 발췌가 없거나 남는 항목이 없으면 "공고문 확인".
+    글을 지어 넣지 않고 모델이 쓴 항목을 덜어 낼 뿐이다."""
+    texts = [str(part) for key in PREPARE_KEYS for value in [(excerpt or {}).get(key)]
+             for part in (value if isinstance(value, list) else [value]) if isinstance(part, str) and part.strip()]
+    backing = _bare(' '.join(texts))
+    text = ' '.join(re.sub(r'\[\d{1,3}(?:\s*,\s*\d{1,3})*\]|\*\*|<br\s*/?>', ' ', str(cell or '')).split())
+    if not backing or not text:
+        return UNKNOWN_PREPARE
+    kept: list[str] = []
+    seen: set[str] = set()
+    guarded = re.sub(r'\([^()]*\)', lambda found: found.group(0).translate(_GUARD), text)      # 괄호 안의 쉼표·가운뎃점에서는 나누지 않는다
+    for raw in (piece.translate(_UNGUARD) for piece in _PREPARE_SPLIT.split(guarded)):
+        notes = re.findall(r'\(([^()]*)\)', raw)
+        item = ' '.join(re.sub(r'\([^()]*\)', ' ', raw).split()).strip(' .·-')
+        if not item or _bare(item) == _bare(UNKNOWN_PREPARE) or not _backed_item(item, backing) or _bare(item) in seen:
+            continue
+        shown = item + ''.join(f'({note.strip()})' for note in notes if note.strip() and _bare(note) and _bare(note) in backing)
+        if len(kept) >= PREPARE_ITEMS or len(' · '.join([*kept, shown])) > PREPARE_CHARS:
+            break
+        kept.append(shown)
+        seen.add(_bare(item))
+    return ' · '.join(kept) or UNKNOWN_PREPARE
+
+
+def _prepare_at(columns: dict[str, Any], header: list[str]) -> int | None:
+    """준비할 것 칸의 자리. mailer.notice_columns 의 prepare 를 먼저 보고, 없으면 머리글에서 찾는다(옛 보고는 None)."""
+    if columns.get('prepare') is not None:
+        return columns['prepare']
+    taken = {value for key, value in columns.items() if key != 'extra' and isinstance(value, int)}
+    return next((at for at, cell in enumerate(header) if at not in taken and re.search(r'준비|서류', re.sub(r'[\s*_]', '', cell))), None)
+
+
+# ── 내 조건: 코드가 짧게 바꾼 이유에 공고의 조건을 되살리기 ────────────
+# interests.fix_judgements 는 모르는 사실로 "가능"이라 한 칸을 "확인 필요 — 업종 미입력"처럼 바꾼다. 판정은 맞지만 공고의 조건이 사라져
+# 메일에서 쓸모가 줄었다(7라운드 소유자 지적). 모델이 쓴 이유 가운데 공고의 조건을 말한 대목만 앞에 되살린다. 채팅 답에는 손대지 않는다.
+_TERSE = re.compile(r'^(확인\s*필요)\s*—\s*([^,—]{1,40})$')       # 코드가 쓴 짧은 이유("업종 미입력", "기업부설연구소 없음" 등)
+_AFFIRM = re.compile(r'충족|해당(?!\s*(?:없|안|않|아님))|맞음|맞다|부합|일치|만족|있음|(?:으로|로)\s*가능')
+_RULE_POSSIBLE = re.compile(r'(?:신청|지원|미만|이상|이하|이내|초과|만)\s*가능$')      # "…만 신청 가능"은 공고의 조건이다(단정이 아니다)
+_CONDITION = re.compile(r'대상|만\s*(?:신청|지원|가능|해당|$)|한정|전용|이상|이하|이내|미만|초과|제외|불가|우선|필요|요건|조건|자격|제한|소재\s*(?:기업|법인|업체)')
+
+
+def _reason_parts(reason: str) -> list[str]:
+    """이유를 괄호 밖 쉼표로 나눈 대목들. "업종 미입력(제조업 대상)"처럼 미입력 대목에 딸린 괄호 속 조건은 따로 대목으로 꺼낸다."""
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(reason):
+        depth += 1 if char in '([' else -1 if char in ')]' and depth else 0
+        if char in ',;' and depth == 0 and not (reason[at - 1:at].isdigit() and reason[at + 1:at + 2].isdigit()):
+            parts.append(reason[start:at].strip())
+            start = at + 1
+    parts.append(reason[start:].strip())
+    found = []
+    for part in parts:
+        if '미입력' in re.sub(r'\([^()]*\)', '', part):
+            found.extend(inner.strip() for inner in re.findall(r'\(([^()]*)\)', part))
+        else:
+            found.append(part)
+    return [part for part in found if part]
+
+
+_UNFILLED = re.compile(r'([^,·(]{1,20}?)\s*미입력')
+
+
+def _keeps_reason(written: str, coded: str, missing: list[str], company: dict[str, Any] | None) -> bool:
+    """판정이 "확인 필요" 그대로인데 코드가 이유만 고쳐 쓴 경우(interests 의 _relax), 모델이 쓴 자세한 이유를 그대로 둘 것인가.
+    실측(7라운드): "제조업·정보통신업 중소기업만 신청 가능, 업종 미입력"이 "제조업·업종 미입력 · 기업 형태 충족(중소기업)"으로,
+    "AI 융합 의료기기 제조·R&D 중소기업 대상, 주력 제품·기술 미입력"이 "AI 융합 의료기기 제조·주력 제품·기술 미입력 · …"으로
+    가운뎃점에서 잘려 뜻이 망가졌다. 이유에 실제로 비어 있는 항목의 "미입력"이 들어 있으면 판정의 근거가 맞으므로 모델의 글을 둔다.
+    "미입력"이라 한 항목이 내 정보에 있으면(지난 정보로 쓴 것) 코드의 글을 따른다."""
+    if not (re.match(r'^[\s*_]*확인\s*필요', written or '') and re.match(r'^[\s*_]*확인\s*필요', coded or '')):
+        return False
+    named = [found.strip() for found in _UNFILLED.findall(written.partition('—')[2])]
+    if not named:
+        return False
+    for name in named:
+        if re.search(r'제품|기술', name):
+            if (company or {}).get('product'):
+                return False
+            continue
+        keys = [key for key, words in interests._FACT_WORDS.items() if re.search(words, name)]
+        if not keys or any(key not in missing for key in keys):
+            return False
+    return True
+
+
+def enrich_reason(original: str, changed: str, limit: int = REASON_CHARS) -> str:
+    """코드가 "확인 필요 — ○○ 미입력"으로 바꾼 칸(changed)에, 모델이 처음 쓴 이유(original)에서 공고의 조건을 말한 대목을 앞에 붙인다.
+    사실을 단정한 대목(충족·해당·맞음·부합·가능)과 다른 "미입력" 대목은 뺀다(코드가 그 단정을 믿지 않아 바꾼 것이다).
+    조건을 말하지 않는 대목(예: "강원 소재" 처럼 내 정보를 되풀이한 말)도 붙이지 않는다. 붙일 것이 없으면 changed 그대로.
+    예: "가능 — 의료기기 제조기업 대상, AI 진단 SW로 충족" → "확인 필요 — 의료기기 제조기업 대상, 주력 제품·기술 미입력"."""
+    terse = _TERSE.match(' '.join(str(changed or '').split()))
+    if not terse or '—' not in (original or '') or original.strip() == changed.strip():
+        return changed
+    tail = terse.group(2)
+    kept: list[str] = []
+    for part in _reason_parts(' '.join(original.partition('—')[2].split())):
+        affirms = bool(_AFFIRM.search(part)) or (part.endswith('가능') and not _RULE_POSSIBLE.search(part))
+        if '미입력' in part or affirms or not _CONDITION.search(part) or _bare(part) in {_bare(entry) for entry in kept}:
+            continue
+        if len(', '.join([*kept, part, tail])) > limit:
+            break
+        kept.append(part)
+    return f'확인 필요 — {", ".join([*kept, tail])}' if kept else changed
 
 
 def _source_end(item: dict[str, Any] | None, excerpt: dict[str, Any] | None) -> str:
@@ -600,15 +755,18 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
     - 신청 마감: 그 줄이 가리키는 출처의 접수 마감일과 다르면(또는 비었으면) 출처의 날짜로.
     - 내 조건: 공고문 발췌(excerpts: 공고 번호 → get_history_requirements 결과)의 신청 자격과 내용 요약을 근거로
       interests.fix_judgements 를 다시 돌린다(모르는 사실로 "가능"이라 하지 않는다). missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
-    - 내용 요약: 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다."""
+    - 내용 요약: 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다.
+    - 준비할 것: 발췌에 글자로 있는 항목만 남긴다(checked_prepare). 발췌가 없으면 "공고문 확인".
+    - 코드가 내 조건을 "확인 필요 — ○○ 미입력"으로 바꾸면 모델이 쓴 공고의 조건을 앞에 되살린다(enrich_reason)."""
     if '|' not in (answer or ''):
         return answer, 0
     today = date.fromisoformat(day)
     items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
-    lines, fixed, columns = (answer or '').split('\n'), 0, None
+    lines, fixed, columns, prepare_at = (answer or '').split('\n'), 0, None, None
     for index, line in enumerate(lines):
         if _TABLE_RULE.match(line) and index and _TABLE_ROW.match(lines[index - 1]):
             columns = mailer.notice_columns(_cells(lines[index - 1]))
+            prepare_at = _prepare_at(columns, _cells(lines[index - 1])) if columns is not None else None
             continue
         if not _TABLE_ROW.match(line):
             columns = None
@@ -642,7 +800,11 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
             mini = f'| 신청 자격 | 내 조건 |\n|---|---|\n| {requirement} | {cells[judge_at].replace("|", "/")} |'
             changed, count = interests.fix_judgements(mini, missing, company, today)
             if count:
-                cells[judge_at] = _cells(changed.split('\n')[2])[-1]
+                written = cells[judge_at]
+                coded = _cells(changed.split('\n')[2])[-1]
+                cells[judge_at] = written if _keeps_reason(written, coded, missing, company) else enrich_reason(written, coded)
+        if prepare_at is not None and prepare_at < len(cells):
+            cells[prepare_at] = checked_prepare(cells[prepare_at], excerpt)
         if judge_at is not None and judge_at < len(cells) and '—' in cells[judge_at]:
             head, _, reason = cells[judge_at].partition('—')        # 이유도 앞 대목만(실측: 조건을 줄줄이 적어 120자를 넘겼다)
             cells[judge_at] = f'{head.strip()} — {short_summary(reason.strip(), REASON_CHARS)}'
@@ -695,10 +857,25 @@ async def notice_excerpts(hub: Any, ids: list[str], timeout: float = 90.0) -> di
     return found
 
 
+_REFERENCE_LINE = re.compile(r'^\s*(?:[-*]\s*)?\[\d{1,3}\]\s*<?https?://\S+?>?\s*$')
+
+
+def trim_references(answer: str) -> str:
+    """보고 끝에 붙은 출처 주소 목록("[1] https://…" 줄들)을 뗀다. 출처는 앱의 출처 카드와 메일 카드의 링크가 따로 보여 준다
+    (실측 7라운드: 모델이 보고 끝에 주소 9줄을 적어 메일 아래에 주소가 줄줄이 실렸다). 끝에 이어진 주소만 있는 줄만 뗀다."""
+    lines = (answer or '').rstrip().split('\n')
+    end = len(lines)
+    while end and (not lines[end - 1].strip() or _REFERENCE_LINE.match(lines[end - 1])):
+        end -= 1
+    if not any(_REFERENCE_LINE.match(line) for line in lines[end:]):
+        return answer
+    return '\n'.join(lines[:end]).rstrip()
+
+
 async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, day: str) -> str:
     """데일리 보고를 내보내기 전에 공고 표를 원자료와 맞춘다(fix_report). 내 정보는 local.profile(interests.profile_state)로,
     발췌는 local.hub 의 자료 서버에서 직접 받는다."""
-    answer = trim_preamble(answer)
+    answer = trim_references(trim_preamble(answer))
     if '|' not in (answer or ''):
         return answer
     excerpts = await notice_excerpts(getattr(local, 'hub', None), report_notices(answer, sources))

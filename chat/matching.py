@@ -188,11 +188,21 @@ def _conditional(text: str, at: int) -> bool:
     return bool(re.search(r'[가-힣](?:은|는|인\s*경우|일\s*때|의\s*경우)\s', text[opened:at]))
 
 
+# 인증 이름이 나와도 신청 조건이 아닌 경우: 우대·가점, 제외 대상, 소재지 설명(실측: "기업부설연구소 소재지만으로 인정되지 않으며"를
+# 연구소가 있어야 하는 조건으로 읽어 맞게 쓴 "가능"을 "확인 필요 — 기업부설연구소 없음"으로 낮췄다)
+_CERT_AFTER = re.compile(r'^[^.\n]{0,12}?(?:소재|주소|만으로|인정되지)')
+_CERT_AROUND = re.compile(r'우대|가점|가산|제외')
+
+
+def _mention_only(text: str, match: re.Match) -> bool:
+    return bool(_CERT_AFTER.search(text[match.end():match.end() + 16]) or _CERT_AROUND.search(text[max(0, match.start() - 20):match.end() + 20]))
+
+
 def _cert_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:
     held = company.get('certs') or []
     found = []
     for cert, pattern in _CERT_WORDS.items():
-        hits = [match for match in re.finditer(pattern, text) if not _conditional(text, match.start())]
+        hits = [match for match in re.finditer(pattern, text) if not _conditional(text, match.start()) and not _mention_only(text, match)]
         if not hits:
             continue
         if cert in held:

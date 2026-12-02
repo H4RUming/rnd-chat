@@ -189,6 +189,10 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(self.said('이노비즈 인증 기업'), '이노비즈 없음')
         # 괄호 안의 "연구소는 …"은 연구소로 신청할 때만 붙는 조건이다(실측: "기업부설연구소 없음"으로 알려 확인 필요가 됐다)
         self.assertEqual(self.said('춘천·강릉 내 본사·연구소 소재(연구소는 기업부설연구소 인정서 필수)'), '소재지 충족(춘천)')                 # 인증을 적어 두었으면 적힌 것만 있다
+        # 인증 이름이 나와도 조건이 아닌 말(소재지 설명·우대·제외)은 "없음"으로 알리지 않는다(실측: 맞게 쓴 가능을 확인 필요로 낮췄다)
+        self.assertNotIn('없음', self.said('사업자등록증 주소지가 확인되어야 함(기업부설연구소 소재지만으로 인정되지 않음)'))
+        self.assertNotIn('없음', self.said('국내 중소기업(이노비즈 인증 기업 우대)'))
+        self.assertNotIn('없음', self.said('국내 중소기업, 사회적기업 제외'))
         self.assertEqual(self.said('수도권 제외 지방 소재 중소기업'), '소재지 충족(강원, 비수도권) · 기업 형태 충족(중소기업)')
         self.assertEqual(self.said('국내 중소·중견 제조기업'), '기업 형태 충족(중소기업) · 업종 미입력')
 

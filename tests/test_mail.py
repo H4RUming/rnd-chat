@@ -16,6 +16,7 @@ URL = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_0
 URL2 = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_000000000000002'
 HERE_ROW = '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 내 조건 |\n|---|---|---|---|---|\n| 공고[1] | 전국 | 2026-12-05 | 요약 | {} |\n'
 HEADER = '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 내 조건 |\n|---|---|---|---|---|\n'
+SIX = '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 준비할 것 | 내 조건 |\n|---|---|---|---|---|---|\n'          # 7라운드부터의 공고 표
 
 
 def source(number, url, title, window=''):
@@ -62,7 +63,7 @@ class CardTests(unittest.TestCase):
         page, plain = self.render(body, [source(1, URL, '강원 AI 바우처'), source(2, URL2, '디지털헬스 실증')])
         first, second = cards_of(page)
         # 칸마다(공고명·지역과 마감·요약·내 조건) 같은 공고로 가는 링크이고, 링크 안에 링크가 없다
-        self.assertEqual(re.findall(r'<a href="([^"]+)"', first), [URL.replace('&', '&amp;')] * 5)     # 블록 넷 + "공고문 보기"
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', first), [URL.replace('&', '&amp;')] * 5)     # 블록 넷 + "공고문 보기"(준비할 것 칸이 없던 옛 보고)
         self.assertEqual(re.findall(r'<a href="([^"]+)"', second), [URL2] * 5)
         self.assertIn(f'font-weight:700;line-height:1.45;color:{mailer._LINK}', first)              # 링크라는 표시: 공고명은 링크 색
         self.assertIn('공고문 보기 &rsaquo;</a>', first)
@@ -81,6 +82,42 @@ class CardTests(unittest.TestCase):
         self.assertIn('font-size:16px', page)
         self.assertIn('강원 AI 바우처\n강원 · 12월 5일 마감 (D-4)\nAI 솔루션 도입비를 기업당 최대 5천만 원 지원\n내 조건: 확인 필요 — 업종 미입력\n' + URL, plain)
         self.assertIn('디지털헬스 실증\n전국 · 12월 1일 마감 (오늘 마감)', plain)
+
+    def test_prepare_column_becomes_chips_under_my_conditions(self):
+        body = SIX + ('| 강원 AI 바우처[1] | 강원 | 2026-12-05 | 도입비 지원 | 사업계획서 · 중소기업확인서 · 국세·지방세 납세증명서[1] | '
+                      '확인 필요 — 제조업·정보통신업 중소기업만 신청 가능, 업종 미입력 |\n'
+                      '| 디지털헬스 실증[2] | 전국 | 2026-12-20 | 실증 비용 지원 | 공고문 확인 | 가능 — 강원 소재 중소기업 대상, 춘천 소재 법인으로 충족 |\n')
+        page, plain = self.render(body, [source(1, URL, 'a'), source(2, URL2, 'b')])
+        first, second = cards_of(page)
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', first), [URL.replace('&', '&amp;')] * 6)     # 블록 넷 + 준비할 것 + "공고문 보기"
+        self.assertEqual(re.findall(r'<a href="([^"]+)"', second), [URL2] * 5)                      # "공고문 확인"은 싣지 않는다
+        chips = re.findall(r'<span style="display:inline-block;margin:0 2px 6px 0[^"]*">([^<]*)</span>', first)
+        self.assertEqual(chips, ['사업계획서', '중소기업확인서', '국세·지방세 납세증명서'])          # 빈칸 없는 가운뎃점은 한 낱말
+        self.assertIn('>준비할 것</span>', first)
+        self.assertLess(first.index('업종 미입력'), first.index('>준비할 것</span>'))               # 내 조건 아래에
+        self.assertNotIn('준비할 것', second)
+        self.assertNotIn('공고문 확인', page)
+        self.assertNotIn('준비할 것 · ', page)                                                      # 회색 덧붙임 줄(extra)이 아니다
+        self.assertIn('font-size:15.5px;line-height:1.65;color:#18181b', first)                     # 긴 이유는 본문 글자로
+        self.assertIn('내 조건: 확인 필요 — 제조업·정보통신업 중소기업만 신청 가능, 업종 미입력\n'
+                      '준비할 것: 사업계획서 · 중소기업확인서 · 국세·지방세 납세증명서\n' + URL, plain)
+        self.assertIn('내 조건: 가능 — 강원 소재 중소기업 대상, 춘천 소재 법인으로 충족\n' + URL2, plain)
+
+    def test_prepare_column_is_found_and_unknown_items_are_dropped(self):
+        columns = mailer.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건'])
+        self.assertEqual({key: columns[key] for key in ('summary', 'prepare', 'verdict')}, {'summary': 3, 'prepare': 4, 'verdict': 5})
+        self.assertEqual(columns['extra'], [])
+        self.assertEqual(mailer.notice_columns(['공고명', '마감', '제출 서류'])['prepare'], 2)
+        self.assertIsNone(mailer.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '내 조건'])['prepare'])
+        for unknown in ('공고문 확인', '**공고문 확인**', '공고문 확인 필요', '', ' · '):
+            self.assertEqual(mailer.prepare_items(unknown), [], unknown)
+        self.assertEqual(mailer.prepare_items('사업계획서<br>사전 진단 완료 · 사업자등록증[3]'), ['사업계획서', '사전 진단 완료', '사업자등록증'])
+        # 칸이 비어도 카드는 그대로, 링크 없는 줄의 칩은 링크 없이 이스케이프된다
+        page, _ = self.render(SIX + '| 번호 없는 공고 | 전국 | 2026-12-10 | 요약 | <b>서식</b> · 확인서 | |\n', [])
+        card, = cards_of(page)
+        self.assertNotIn('<a ', card)
+        self.assertNotIn('<b>', card)
+        self.assertIn('&lt;b&gt;서식&lt;/b&gt;</span>', card)
 
     def test_verdict_badges_and_past_or_unreadable_deadlines(self):
         body = HEADER + ('| 마감된 공고[1] | 전국 | 2026-11-28 | 요약 | 불가 — 예비창업자 전용 |\n'
@@ -163,15 +200,15 @@ class CardTests(unittest.TestCase):
 
 
 class ReportPromptTests(unittest.TestCase):
-    def test_daily_prompt_asks_for_the_five_notice_columns(self):
+    def test_daily_prompt_asks_for_the_six_notice_columns(self):
         order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
-        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 내 조건 |')
+        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 준비할 것 | 내 조건 |')
         self.assertIn(tasks.NOTICE_HEADER, order)
         for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 금액·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가',
                          '"가능"이라 쓰지 않고', '맨 첫 줄에는 오늘 보고의 요점', '**이번 주 마감**', '**새 공고**', '**지금 신청할 수 있는 공고**'):
             self.assertIn(expected, order)
         self.assertNotIn('소관', order)
-        self.assertIsNotNone(mailer.notice_columns(tasks.NOTICE_HEADER.strip('|').split('|')))
+        self.assertEqual(mailer.notice_columns(tasks.NOTICE_HEADER.strip('|').split('|'))['extra'], [])      # 메일이 칸마다 자리를 안다
 
     def test_tally_counts_only_notice_tables(self):
         answer = ('요점\n\n**이번 주 마감**\n\n' + HEADER + '| a | 전국 | 2026-12-02 | s | 가능 — x |\n\n| 참고 | 값 |\n|---|---|\n| x | y |\n| z | w |\n\n'
@@ -219,9 +256,13 @@ class SummaryLengthTests(unittest.TestCase):
         answer = HEADER + f'| 공고[1] | 전국 | 2026-12-05 | {long} | 확인 필요 — x |\n'
         fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})
         self.assertIn('| AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원 |', fixed)
+        # 내 조건의 이유는 REASON_CHARS(110자)까지 그대로 두고(7라운드: 공고의 조건과 내 정보를 함께 적는다), 넘으면 앞 대목만
         reason = '확인 필요 — 강원 소재 중소기업, 제조업·정보통신업·침해사고 피해기업, 24~25년 선정기업 재신청 불가(피해기업 제외), 대표자 동일 다수 기업 1개만'
         fixed, _ = tasks.fix_report(HERE_ROW.format(reason), [source(1, URL, '공고')], DAY, None, None, {})
-        self.assertIn('| 확인 필요 — 강원 소재 중소기업, 제조업·정보통신업·침해사고 피해기업, 24~25년 선정기업 재신청 불가(피해기업 제외) |', fixed)
+        self.assertIn(f'| {reason} |', fixed)
+        longer = reason + ', 휴·폐업 기업과 국세·지방세 체납 기업은 신청 제외, 최근 3년 내 부정수급 이력 기업 제외'
+        fixed, _ = tasks.fix_report(HERE_ROW.format(longer), [source(1, URL, '공고')], DAY, None, None, {})
+        self.assertIn(f'| {reason}, 휴·폐업 기업과 국세·지방세 체납 기업은 신청 제외 |', fixed)
 
 
 class SettleReportTests(unittest.TestCase):

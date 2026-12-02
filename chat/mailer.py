@@ -78,7 +78,8 @@ def verdict(text: str) -> tuple[str, str]:
 
 
 def notice_columns(header: list[str]) -> dict[str, Any] | None:
-    """공고 표(머리글에 공고명과 마감이 있다)면 칸의 자리, 아니면 None. extra: 어느 자리에도 들지 않은 칸들."""
+    """공고 표(머리글에 공고명과 마감이 있다)면 칸의 자리, 아니면 None. prepare: 준비할 것(제출 서류·사전 요건, 없던 옛 보고는 None).
+    extra: 어느 자리에도 들지 않은 칸들."""
     names = [re.sub(r'[\s*_]', '', str(cell)) for cell in header]
     title = next((at for at, name in enumerate(names) if '공고' in name or '사업명' in name), None)
     due = next((at for at, name in enumerate(names) if '마감' in name and at != title), None)
@@ -91,7 +92,8 @@ def notice_columns(header: list[str]) -> dict[str, Any] | None:
         if at is not None:
             used.add(at)
         return at
-    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'summary': find(r'요약|내용|지원')}
+    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'summary': find(r'요약|내용|지원'),
+               'prepare': find(r'준비|서류')}
     return {**columns, 'extra': [at for at in range(len(names)) if at not in used]}
 
 
@@ -134,6 +136,17 @@ def _badge(label: str, colors: tuple[str, str], size: str = '13.5px', pad: str =
             f'font-size:{size};line-height:1.5;white-space:nowrap">{html.escape(label)}</span>')
 
 
+def prepare_items(text: str) -> list[str]:
+    """준비할 것 칸 → 낱낱의 목록(" · " 로 이어 쓴다. "국세·지방세" 처럼 빈칸 없는 가운뎃점은 한 낱말로 둔다).
+    모르면 보고에 "공고문 확인"이라 적히는데, 카드 전체가 공고문 링크라 따로 싣지 않는다(빈 목록)."""
+    text = _CITE.sub(' ', _BREAK.sub('\n', str(text or '')))
+    items = [re.sub(r'\s+', ' ', part).strip(' ,') for part in re.split(r'\s+[·•ㆍ]\s+|\n|\s*;\s*', text)]
+    items = [item for item in items if _plain(item) and _plain(item).strip('*_ ')]
+    if not items or re.fullmatch(r'공고문\s*확인(?:\s*필요)?', _plain(' '.join(items)).strip('*_ .')):
+        return []
+    return items
+
+
 def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dict[int, str], today: date) -> tuple[str, str, int | None]:
     """공고 표의 한 줄 → (카드 HTML, 글, 링크로 쓴 출처 번호). 카드는 칸마다 그 공고로 가는 링크로 감싸 어디를 눌러도 공고가 열린다
     (메일 프로그램마다 블록 링크를 다루는 법이 달라, 블록 하나하나를 링크로 감싼다). 출처에 http(s) 주소가 없으면 링크 없이."""
@@ -162,24 +175,41 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     for name, value in extras:
         blocks.append((f'{html.escape(name)} · {_inline(value, links, cite=False)}', f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
     judged = bool(label or reason)
+    items = prepare_items(cell('prepare'))
 
     def block(inner: str, style: str) -> str:
+        style += ';word-break:keep-all;overflow-wrap:break-word'     # 한글 낱말이 줄 끝에서 쪼개지지 않게("예\n비창업자")
         if url:
             return f'<a href="{html.escape(url)}" target="_blank" style="display:block;text-decoration:none;{style}">{inner}</a>'
         return f'<div style="{style}">{inner}</div>'
-    rows = [f'<tr><td>{block(inner, f"{style};padding:{top}px 18px {(12 if judged else 16) if at == len(blocks) - 1 else 0}px")}</td></tr>'
+    lower = judged or bool(items)                          # 나뉨 선 아래: 내 조건, 준비할 것
+    rows = [f'<tr><td>{block(inner, f"{style};padding:{top}px 18px {(12 if lower else 16) if at == len(blocks) - 1 else 0}px")}</td></tr>'
             for at, (inner, style, top) in enumerate(blocks)]
-    if judged:
+    if lower:
         rows.append(f'<tr><td style="padding:0 18px"><div style="height:1px;line-height:1px;font-size:1px;background:{_CARD_RULE}">&nbsp;</div></td></tr>')
-        shown = (_badge(label, VERDICTS[label], '14px', '2px 10px') + '&nbsp; ' if label else '') + _inline(reason, links, cite=False)
-        rows.append(f'<tr><td>{block(shown, f"font-size:15px;line-height:1.6;color:{_INK};padding:12px 18px {4 if url else 16}px")}</td></tr>')
+        below = []
+        if judged:
+            # 이유는 공고의 조건과 내 정보를 견준 긴 글(110자 안팎)이라 회색으로 줄이지 않고 본문 글자로 읽히게 둔다
+            shown = (_badge(label, VERDICTS[label], '14px', '2px 10px') + '&nbsp; ' if label else '') + _inline(reason, links, cite=False)
+            below.append((shown, f'font-size:15.5px;line-height:1.65;color:{_INK}', 0))
+        if items:
+            # 낱낱을 작은 칩으로: 메일 프로그램이 flex·grid 를 버리므로 inline-block 칸을 빈칸으로 이어 줄이 알아서 넘어가게 한다
+            chips = ' '.join(f'<span style="display:inline-block;margin:0 2px 6px 0;padding:3px 10px;border-radius:8px;background:{_PAGE};'
+                             f'border:1px solid {_CARD_LINE};color:{_INK};font-size:14px;line-height:1.45">{_inline(item, links, cite=False)}</span>'
+                             for item in items)
+            below.append((f'<span style="display:block;margin:0 0 7px;font-size:13px;font-weight:700;line-height:1.4;color:{_MUTED}">준비할 것</span>{chips}',
+                          'font-size:14px;line-height:1.45', 6))                # 칩 아래 여백(6px)만큼 칸의 아래 여백을 줄인다
+        for at, (inner, style, trim) in enumerate(below):
+            bottom = max((4 if url else 16) - trim, 0) if at == len(below) - 1 else 0
+            rows.append(f'<tr><td>{block(inner, f"{style};padding:{12 if at == 0 else 14}px 18px {bottom}px")}</td></tr>')
     if url:
-        rows.append(f'<tr><td>{block("공고문 보기 &rsaquo;", f"font-size:14px;font-weight:700;line-height:1.5;color:{_LINK};text-align:right;padding:{6 if judged else 0}px 18px 14px")}</td></tr>')
+        rows.append(f'<tr><td>{block("공고문 보기 &rsaquo;", f"font-size:14px;font-weight:700;line-height:1.5;color:{_LINK};text-align:right;padding:{6 if lower else 0}px 18px 14px")}</td></tr>')
     page = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border-collapse:separate;'
             f'background:#ffffff;border:1px solid {_CARD_LINE};border-radius:14px;margin:0 0 12px">{"".join(rows)}</table>')
     lines = [_plain(cell('title'), cite=False), meta + (f' ({badge[0]})' if badge else ''), _plain(cell('summary'), cite=False),
              *(f'{name}: {_plain(value, cite=False)}' for name, value in extras),
-             ('내 조건: ' + ' — '.join(part for part in (label, _plain(reason, cite=False)) if part)) if judged else '', url]
+             ('내 조건: ' + ' — '.join(part for part in (label, _plain(reason, cite=False)) if part)) if judged else '',
+             ('준비할 것: ' + ' · '.join(_plain(item, cite=False) for item in items)) if items else '', url]
     return page, '\n'.join(line for line in lines if line), used
 
 
@@ -193,7 +223,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
            scope: str = '', setup: str = '') -> tuple[str, str]:
     """(HTML 본문, 글 본문). 답의 [번호] 는 처음 나온 순서로 다시 매긴다.
     - 공고 표(머리글에 공고명과 마감)는 공고마다 카드로 싣는다: 공고명, "지역 · M월 D일 마감" 과 남은 날 배지(day 기준으로 코드가 셈한다),
-      내용 요약, 내 조건 배지와 이유. 카드 전체가 그 줄의 출처 주소로 가는 링크다. 다른 표·문단은 그대로 싣는다.
+      내용 요약, 내 조건 배지와 이유, 준비할 것(낱낱을 칩으로). 카드 전체가 그 줄의 출처 주소로 가는 링크다. 다른 표·문단은 그대로 싣는다.
     - kind: DAILY 면 머리에 "R&D 검색 · 데일리 보고", 날짜, 요점(부분별 공고 수, 없으면 첫 줄)과 scope(검색 조건 한 줄)를 둔다.
     - setup: "회사 정보 고르기" 단추의 주소(비우면 단추가 없다). link: 끝의 "이어서 보기" 단추 주소.
     출처 목록은 카드의 링크로 쓰이지 않은 번호만 끝에 붙인다."""
