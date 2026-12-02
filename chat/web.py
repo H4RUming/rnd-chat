@@ -71,6 +71,7 @@ PROFILE_CHOICES = {
     'regions': list(interests.REGIONS), 'cities': {region: list(names) for region, names in matching.CITIES.items()},
     'applicants': list(interests.APPLICANTS), 'certs': list(interests.CERTS), 'no_cert': interests.NO_CERT,
     'leaders': [{'value': key, 'name': name} for key, name in interests.LEADER_NAMES.items()], 'no_leader': interests.NO_LEADER,
+    # 상시근로자·매출은 수를 적는다. 구간 목록은 예전에 구간을 골라 둔 계정의 값을 이름으로 보이는 데만 쓴다
     'employees': [{'value': key, 'name': name} for key, name, _ in interests.EMPLOYEE_BANDS],
     'revenue': [{'value': key, 'name': name} for key, name, _ in interests.REVENUE_BANDS],
     'industries': list(interests.INDUSTRIES), 'product_chars': interests.PRODUCT_CHARS, 'max_tags': interests.MAX_TAGS,

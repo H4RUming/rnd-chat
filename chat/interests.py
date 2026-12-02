@@ -1,8 +1,8 @@
 """내 정보: 사용자가 한 번 적어 두는 기업 정보(company)와 관심 분야 태그(tags).
 
 - company: 소재지·기업 형태·설립일·상시근로자·최근 매출·업종·주력 제품·기술·인증·대표자. 모두 고르지 않아도 된다(비어 있으면 모름).
-  상시근로자와 매출은 구간(EMPLOYEE_BANDS·REVENUE_BANDS 의 키)으로 둔다: 설문에서 구간을 고르고, 예전에 저장한 숫자나 update_profile 로
-  들은 숫자도 그 구간으로 옮긴다. 업종은 정해 둔 12가지(INDUSTRIES) 가운데 하나를 고르되, 예전에 적은 글도 그대로 읽는다.
+  상시근로자(명, 정수)와 최근 매출(억 원, 소수 가능, 0 = 매출 없음)은 사용자가 적은 수 그대로 둔다. 한동안 구간(EMPLOYEE_BANDS·
+  REVENUE_BANDS 의 키, 예: '10-49')으로 고르게 했던 계정은 그 키를 그대로 읽고 보인다(구간에서 정확한 수를 지어내지 않는다). 업종은 정해 둔 12가지(INDUSTRIES) 가운데 하나를 고르되, 예전에 적은 글도 그대로 읽는다.
   업력은 저장하지 않고 설립일에서 그날그날 셈한다. 예전에 검색 조건에 두던 신청 주체(conditions.applicant)는 읽을 때 기업 형태로 옮긴다.
 - tags: 관심 분야. 정해 둔 분야(TAXONOMY)는 검색어로 쓸 같은 말(동의어)이 붙어 있고, 목록에 없는 태그는 적힌 그대로 찾는다.
   데일리 보고의 주제(topics)와 같은 것이다(web.py 가 둘을 맞춘다). 설문에서는 TAG_GROUPS 의 묶음으로 보인다.
@@ -29,8 +29,9 @@ NO_CERT, NO_LEADER = '없음', '해당 없음'        # 고르면 "목록의 것
 LEADER_NAMES = {'청년': '청년(만 39세 이하)', '여성': '여성'}
 MAX_TAGS, TAG_CHARS = 20, 40                   # 태그 수와 길이(화면에서 직접 적는 태그는 20자까지. 에이전트가 더한 주제는 조금 길 수 있다)
 CITY_CHARS, INDUSTRY_CHARS, PRODUCT_CHARS = 20, 40, 80
-MAX_EMPLOYEES, MAX_REVENUE = 1_000_000, 10_000_000      # 숫자로 들을 때의 상한: 상시근로자 수(명), 최근 매출(억 원)
-# 구간: (저장하는 키, 화면의 이름, 모델에 알리는 말). 숫자는 아래 경계로 구간을 정한다(경계값은 위 구간: 10억 → 10–50억)
+MAX_EMPLOYEES, MAX_REVENUE = 1_000_000, 10_000_000      # 상한: 상시근로자 수(명), 최근 매출(억 원)
+# 예전 구간: (저장된 키, 화면의 이름, 모델에 알리는 말). 새로 고르지는 않고, 이 키가 저장된 계정을 읽을 때와 사용자·모델이 구간으로만 답했을 때 쓴다.
+# 경계(_FLOORS)는 구간의 양 끝을 셈할 때 쓴다(경계값은 위 구간: 10억 → 10–50억)
 EMPLOYEE_BANDS: tuple[tuple[str, str, str], ...] = (
     ('1', '1인', '1인'), ('2-4', '2–4명', '2~4명'), ('5-9', '5–9명', '5~9명'), ('10-49', '10–49명', '10~49명'),
     ('50-99', '50–99명', '50~99명'), ('100-299', '100–299명', '100~299명'), ('300+', '300명 이상', '300명 이상'))
@@ -211,35 +212,85 @@ def _dash(text: str) -> str:
     return re.sub(r'[~–—−]', '-', re.sub(r'\s+', '', text))
 
 
-def _band(value: Any, field: str) -> str:
-    """상시근로자·최근 매출을 구간 키로. 구간 키나 이름(10–49명, 1–10억)을 받고, 숫자(12, "12명", "3.5억")는 그 숫자가 드는 구간으로 옮긴다.
-    상시근로자는 명, 매출은 억 원 단위. 비었거나 "모름"이면 ''."""
+_NUMBER = re.compile(r'(-?[\d,]*\d(?:\.\d+)?)\s*(?:명|인|억\s*원?|원)?')      # 12 · 12명 · 1,200 · 3.5억 · 3억 원(휴대폰에서 단위·쉼표까지 적는다)
+
+
+def _size(value: Any, field: str, spoken: bool = False) -> int | float | str:
+    """상시근로자(명, 정수)·최근 매출(억 원)을 수로. 숫자나 "12명"·"1,200"·"3.5억 원" 같은 글은 그 수로, 예전 구간 키나 이름(10-49, 10–49명)은
+    그 구간 키로 둔다. 비었거나 "모름"이면 ''. 글 "1"·"0" 은 예전 구간 키(1인·매출 없음)와 같아 구간으로 읽는데, spoken(update_profile 로
+    들은 말)이면 수로 읽는다(설문 화면은 적은 수를 숫자로 보내고, 예전 구간은 키 그대로 돌려보낸다)."""
     if value is None:
         return ''
     if isinstance(value, bool):
-        raise ProfileError(field, f'{FACTS[field]}는 구간이나 숫자여야 합니다.')
+        raise ProfileError(field, f'{FACTS[field]}는 숫자여야 합니다.')
     if isinstance(value, (int, float)):
         number = float(value)
     elif isinstance(value, str):
         text = value.strip()
         if text.lower() in _UNKNOWN:
             return ''
-        for key, name, said in _BANDS[field]:
-            if _dash(text) in (key, _dash(name), _dash(said)):
-                return key
-        found = re.fullmatch(r'(-?[\d,]+(?:\.\d+)?)\s*(?:명|인|억\s*원?|억)?', text)
+        found = _NUMBER.fullmatch(text)
+        if not (spoken and found):
+            for key, name, said in _BANDS[field]:
+                if _dash(text) in (key, _dash(name), _dash(said)):
+                    return key
         if not found:
-            names = ', '.join(name for _, name, _ in _BANDS[field])
-            raise ProfileError(field, f'{FACTS[field]}는 {names} 가운데 하나이거나 숫자여야 합니다.')
+            raise ProfileError(field, f'{FACTS[field]}는 숫자여야 합니다({"명" if field == "employees" else "억 원"} 단위).')
         number = float(found[1].replace(',', ''))
     else:
-        raise ProfileError(field, f'{FACTS[field]}는 구간이나 숫자여야 합니다.')
+        raise ProfileError(field, f'{FACTS[field]}는 숫자여야 합니다.')
     limit = MAX_EMPLOYEES if field == 'employees' else MAX_REVENUE
     if number != number or not 0 <= number <= limit:
         raise ProfileError(field, f'{FACTS[field]}는 0부터 {limit:,.0f}까지만 됩니다.')
-    if field == 'employees' and number != int(number):
-        raise ProfileError(field, f'{FACTS[field]}는 정수여야 합니다.')
-    return next(key for floor, key in _FLOORS[field] if number >= floor)
+    if field == 'employees':
+        if number != int(number):
+            raise ProfileError(field, f'{FACTS[field]}는 정수여야 합니다.')
+        return int(number)
+    rounded = round(number, 4) or (0.0001 if number else 0.0)      # 만 원 단위까지. 아주 적어도 0(매출 없음)으로 만들지 않는다
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def is_band(field: str, value: Any) -> bool:
+    """저장된 값이 예전 구간 키인지(정확한 수가 아니다)."""
+    return isinstance(value, str) and any(key == value for key, _, _ in _BANDS.get(field, ()))
+
+
+def _figure(number: float) -> str:
+    """1200 → "1,200", 3.5 → "3.5", 0.3 → "0.3"."""
+    return f'{number:,.4f}'.rstrip('0').rstrip('.')
+
+
+def size_name(field: str, value: Any) -> str:
+    """화면·판정 칸에 적을 값: "12명", "3.5억 원", "매출 없음". 예전 구간이면 구간 이름("10–49명", "1–10억 원"). 모르면 빈 글."""
+    if is_band(field, value):
+        name = band_name(field, value)
+        if field == 'employees':
+            return name
+        return name + ' 원' if name.endswith('억') else name.replace('억 ', '억 원 ')      # 1–10억 원 · 1억 원 미만 · 매출 없음
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ''
+    if field == 'employees':
+        return f'{_figure(value)}명'
+    return '매출 없음' if value == 0 else f'{_figure(value)}억 원'
+
+
+def size_said(field: str, value: Any) -> str:
+    """모델에 알리는 값: 정확한 수는 size_name 과 같고, 예전 구간은 경계를 풀어 쓴 말(1억 원 이상 10억 원 미만)."""
+    return band_said(field, value) if is_band(field, value) else size_name(field, value)
+
+
+def size_range(field: str, value: Any) -> tuple[float, float] | None:
+    """(가장 작은 값, 가장 큰 값). 정확한 수면 둘이 같고, 예전 구간이면 그 구간의 양 끝(매출은 위 경계 바로 아래, 맨 위 구간은 끝이 없다).
+    공고의 "N인 이상" 같은 기준과 견줄 때 쓴다. 모르면 None."""
+    if is_band(field, value):
+        floors = sorted(_FLOORS[field])
+        at = next(index for index, (_, key) in enumerate(floors) if key == value)
+        step = 1 if field == 'employees' else 1e-9
+        top = floors[at + 1][0] - step if at + 1 < len(floors) else float('inf')
+        return float(floors[at][0]), float(top)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value), float(value)
 
 
 def band_name(field: str, key: Any) -> str:
@@ -296,8 +347,8 @@ def clean_company(raw: Any, strict: bool = True, today: date | None = None) -> d
         raise ProfileError('applicant', f'기업 형태는 {", ".join(APPLICANTS)} 가운데 하나입니다.')
     company['applicant'] = applicant if applicant in APPLICANTS else ''
     pick('founded', lambda: _founded(raw.get('founded'), today))
-    pick('employees', lambda: _band(raw.get('employees'), 'employees'))
-    pick('revenue', lambda: _band(raw.get('revenue'), 'revenue'))
+    pick('employees', lambda: _size(raw.get('employees'), 'employees'))
+    pick('revenue', lambda: _size(raw.get('revenue'), 'revenue'))
     company['industry'] = _industry(raw.get('industry'))
     company['product'] = _short(raw.get('product'), PRODUCT_CHARS)
     pick('certs', lambda: _choices(raw.get('certs'), CERTS, NO_CERT, 'certs', strict))
@@ -361,10 +412,10 @@ def facts(company: dict[str, Any], today: date | None = None) -> list[str]:
         lines.append(f'기업 형태: {company["applicant"]}')
     if company['founded']:
         lines.append(age_text(company['founded'], today))
-    if band_said('employees', company['employees']):
-        lines.append(f'상시근로자: {band_said("employees", company["employees"])}')
-    if band_said('revenue', company['revenue']):
-        lines.append(f'최근 매출: {band_said("revenue", company["revenue"])}')
+    if size_said('employees', company['employees']):
+        lines.append(f'상시근로자: {size_said("employees", company["employees"])}')
+    if size_said('revenue', company['revenue']):
+        lines.append(f'최근 매출: {size_said("revenue", company["revenue"])}')
     if company['industry']:
         lines.append(f'업종: {company["industry"]}')
     if company.get('product'):
@@ -594,11 +645,8 @@ def _value(company: dict[str, Any], key: str, today: date | None = None) -> str:
     value = company.get(key)
     if key == 'founded':
         return age_text(value, today).split('(')[0]
-    if key == 'employees':
-        return band_name('employees', value)
-    if key == 'revenue':
-        name = band_name('revenue', value)                 # 1–10억 원 · 1억 원 미만 · 매출 없음
-        return name + ' 원' if name.endswith('억') else name.replace('억 ', '억 원 ')
+    if key in ('employees', 'revenue'):
+        return size_name(key, value)                       # 12명 · 3.5억 원 · 매출 없음 · 예전 구간이면 10–49명 · 1–10억 원
     if key == 'region':
         return ' '.join(part for part in (value, company.get('city')) if part)
     if isinstance(value, list):
@@ -649,8 +697,8 @@ SPEC = {'type': 'function', 'function': {
 - region: 소재지 시도({", ".join(REGIONS)}). city: 시·군·구(예: "춘천").
 - applicant: 기업 형태({", ".join(APPLICANTS)}).
 - founded: 설립일 "YYYY-MM-DD" 또는 달까지만 알면 "YYYY-MM". 업력은 여기서 셈하므로 업력만 들었으면 저장하지 않는다.
-- employees: 상시근로자. 구간({", ".join(name for _, name, _ in EMPLOYEE_BANDS)}) 가운데 하나, 또는 들은 수(명, 예: 12). 저장은 구간으로 한다.
-- revenue: 최근 매출. 구간({", ".join(name for _, name, _ in REVENUE_BANDS)}) 가운데 하나, 또는 들은 금액(억 원, 예: 3.5). 저장은 구간으로 한다.
+- employees: 상시근로자 수. 들은 수 그대로(명, 정수, 예: 12). 사용자가 구간으로만 답했으면({", ".join(name for _, name, _ in EMPLOYEE_BANDS)}) 그 구간 이름을 주고, 구간 안의 수를 지어내지 않는다.
+- revenue: 최근 매출. 들은 금액 그대로(억 원, 예: 3.5, 3천만 원이면 0.3, 매출이 없으면 0). 사용자가 구간으로만 답했으면({", ".join(name for _, name, _ in REVENUE_BANDS)}) 그 구간 이름을 주고, 금액을 지어내지 않는다.
 - industry: 업종. {", ".join(INDUSTRIES)} 가운데 가장 가까운 하나.
 - product: 주력 제품·기술 한 줄({PRODUCT_CHARS}자 이내, 예: "AI 기반 수면무호흡 진단 SW", "식품용 포장재 제조"). 공고의 제품·기술 조건을 대조하는 데 쓴다.
 - certs: 보유한 인증·자격의 전체 목록({", ".join(CERTS)}). 하나도 없으면 ["{NO_CERT}"].
@@ -659,7 +707,8 @@ SPEC = {'type': 'function', 'function': {
         'region': {'type': 'string', 'enum': list(REGIONS)}, 'city': {'type': 'string'},
         'applicant': {'type': 'string', 'enum': list(APPLICANTS)},
         'founded': {'type': 'string', 'description': '"YYYY-MM-DD" 또는 "YYYY-MM"'},
-        'employees': {'type': 'string', 'description': '구간 이름 또는 수(명)'}, 'revenue': {'type': 'string', 'description': '구간 이름 또는 금액(억 원)'},
+        'employees': {'type': 'string', 'description': '수(명, 예: "12"). 구간으로만 들었으면 구간 이름'},
+        'revenue': {'type': 'string', 'description': '금액(억 원, 예: "3.5"). 구간으로만 들었으면 구간 이름'},
         'industry': {'type': 'string', 'enum': list(INDUSTRIES)}, 'product': {'type': 'string'},
         'certs': {'type': 'array', 'items': {'type': 'string', 'enum': [*CERTS, NO_CERT]}},
         'leader': {'type': 'array', 'items': {'type': 'string', 'enum': [*LEADERS, NO_LEADER]}}}}}}
@@ -675,6 +724,9 @@ def update(arguments: dict[str, Any], load: Callable[[], dict[str, Any]], save: 
     if 'city' in given and not given.get('region') and not before.get('region'):
         return ToolResult('city 는 region(시도)과 함께 줍니다.', is_error=True)
     try:
+        for key in ('employees', 'revenue'):          # 모델이 준 "1"·"0" 은 들은 수다(예전 구간 키 1인·매출 없음으로 읽지 않는다)
+            if key in given:
+                given[key] = _size(given[key], key, spoken=True)
         company = clean_company({**before, **given}, strict=True, today=today)
     except ProfileError as exc:
         return ToolResult(f'{exc} 고쳐서 다시 호출하세요.', is_error=True)
@@ -686,6 +738,6 @@ def update(arguments: dict[str, Any], load: Callable[[], dict[str, Any]], save: 
 
 
 __all__ = ['REGIONS', 'APPLICANTS', 'CERTS', 'LEADERS', 'NO_CERT', 'NO_LEADER', 'TAXONOMY', 'TAG_GROUPS', 'MAX_TAGS', 'TAG_CHARS', 'FACTS', 'PRODUCT',
-           'EMPLOYEE_BANDS', 'REVENUE_BANDS', 'INDUSTRIES', 'ONBOARDING', 'NAME', 'SPEC', 'band_name', 'band_said', 'known', 'needs_questionnaire',
+           'EMPLOYEE_BANDS', 'REVENUE_BANDS', 'INDUSTRIES', 'ONBOARDING', 'NAME', 'SPEC', 'band_name', 'band_said', 'is_band', 'size_name', 'size_said', 'size_range', 'known', 'needs_questionnaire',
            'ProfileError', 'same', 'names', 'canonical', 'clean_tags', 'query_words', 'clean_company', 'company_of', 'age', 'age_text', 'gaps',
            'facts', 'summary', 'note', 'unknown_needs', 'age_check', 'fix_judgements', 'common_gap', 'ask_note', 'profile_state', 'update']

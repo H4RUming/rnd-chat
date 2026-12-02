@@ -35,7 +35,7 @@ class CompanyTests(unittest.TestCase):
         company = interests.clean_company({'region': '강원', 'city': ' 춘천시 ', 'applicant': '법인 중소기업', 'founded': '2022년 3월', 'employees': '12',
                                            'revenue': '3.456', 'industry': '  소프트웨어   개발 ', 'certs': ['특허 보유', '벤처기업'], 'leader': ['여성'],
                                            'extra': 'x'}, today=TODAY)
-        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': '10-49', 'revenue': '1-10',
+        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': 12, 'revenue': 3.456,
                                    'industry': '소프트웨어 개발', 'product': '', 'certs': ['벤처기업', '특허 보유'], 'leader': ['여성']})
         self.assertEqual(interests.clean_company({}, today=TODAY), interests.EMPTY)
         self.assertEqual(interests.clean_company({'certs': ['벤처기업', '없음']})['certs'], ['없음'])      # 없음은 다른 것과 함께 고를 수 없다
@@ -305,7 +305,7 @@ class ProfileToolTests(unittest.TestCase):
         result = asyncio.run(tools.call('update_profile', {'founded': '2022-03', 'revenue': 3, 'certs': ['벤처기업'], 'note': 'x'}))
         self.assertFalse(result.is_error, result.text)
         self.assertEqual((stored['company']['region'], stored['company']['founded'], stored['company']['revenue'], stored['company']['certs']),
-                         ('강원', '2022-03', '1-10', ['벤처기업']))                       # 들은 금액(3억 원)은 구간으로 둔다
+                         ('강원', '2022-03', 3, ['벤처기업']))                            # 들은 금액(3억 원) 그대로
         saved = json.loads(result.text)
         self.assertEqual(saved['saved'], ['설립일', '최근 매출', '인증·보유'])
         self.assertIn('상시근로자 수', saved['missing'])
@@ -367,7 +367,7 @@ class ProfileWebTests(unittest.TestCase):
         fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
         self.assertEqual(count, 2)
         self.assertIn('| 확인 필요 — 업종(소프트웨어 개발) 대조 |', fixed)
-        self.assertIn('| 확인 필요 — 상시근로자 수(10–49명) 대조, 최근 매출 미입력 |', fixed)
+        self.assertIn('| 확인 필요 — 상시근로자 수(12명) 대조, 최근 매출 미입력 |', fixed)
         local = SimpleNamespace(profile=lambda: company)
         self.assertEqual(interests.profile_state(local), (interests.gaps(company), company))
 
@@ -377,7 +377,7 @@ class ProfileWebTests(unittest.TestCase):
         self.ask(kim, '[질문 카드에 대한 답] 강원, 2022년 3월 설립, 7명')
         self.assertFalse(self.result.is_error, self.result.text)
         company = kim.get('/api/profile').json()['company']
-        self.assertEqual((company['region'], company['founded'], company['employees']), ('강원', '2022-03', '5-9'))
+        self.assertEqual((company['region'], company['founded'], company['employees']), ('강원', '2022-03', 7))
 
     def test_tags_are_the_daily_topics(self):
         kim = self.client()
@@ -414,43 +414,95 @@ class ProfileWebTests(unittest.TestCase):
         self.assertEqual(kim.get('/api/me').json()['tags'], ['인공지능', '드론 실증'])
 
 
-class BandTests(unittest.TestCase):
-    """상시근로자·매출은 구간으로 둔다. 예전 숫자와 update_profile 로 들은 숫자는 그 숫자가 드는 구간으로 옮긴다."""
+class SizeTests(unittest.TestCase):
+    """상시근로자·매출은 적은 수 그대로 둔다. 예전에 구간을 골라 둔 계정은 그 구간 키를 그대로 읽고 보이며, 수를 적기 전에는 정확한 수를 지어내지 않는다."""
 
-    def test_numbers_and_names_become_bands(self):
-        band = interests._band
-        for value, key in ((0, '1'), (1, '1'), (2, '2-4'), (4, '2-4'), (5, '5-9'), (9, '5-9'), (10, '10-49'), (49, '10-49'), (50, '50-99'), (99, '50-99'),
-                           (100, '100-299'), (299, '100-299'), (300, '300+'), (12000, '300+'), ('12', '10-49'), ('12명', '10-49'), ('1,200', '300+'),
-                           ('1인', '1'), ('2~4명', '2-4'), ('2–4명', '2-4'), ('10-49', '10-49'), ('300명 이상', '300+'), ('모름', ''), ('', ''), (None, '')):
-            self.assertEqual(band(value, 'employees'), key, value)
-        for value, key in ((0, '0'), (0.3, '<1'), (1, '1-10'), (9.99, '1-10'), (10, '10-50'), (49.9, '10-50'), (50, '50-120'), (119, '50-120'), (120, '120+'),
-                           ('3.5억', '1-10'), ('3억 원', '1-10'), ('매출 없음', '0'), ('1억 미만', '<1'), ('1–10억', '1-10'), ('120억 이상', '120+'), ('<1', '<1')):
-            self.assertEqual(band(value, 'revenue'), key, value)
-        for value, field in ((-1, 'employees'), (1.5, 'employees'), (True, 'employees'), ('많음', 'employees'), ('many', 'revenue'), (1e9, 'revenue'), ([3], 'revenue')):
+    def test_numbers_units_and_commas(self):
+        size = interests._size
+        for value, stored in ((0, 0), (12, 12), (12.0, 12), ('12', 12), ('12명', 12), (' 12 명 ', 12), ('1,200', 1200), ('1,200명', 1200), ('7인', 7),
+                              ('모름', ''), ('', ''), (None, '')):
+            self.assertEqual(size(value, 'employees'), stored, value)
+            self.assertIsInstance(size(value, 'employees'), type(stored))
+        for value, stored in ((0, 0), (0.3, 0.3), (3.5, 3.5), (3.0, 3), ('3억', 3), ('3억 원', 3), ('3.5억', 3.5), ('3.5억원', 3.5), ('1,200억', 1200),
+                              ('0.3', 0.3), (0.00001, 0.0001), (1.23456, 1.2346)):
+            self.assertEqual(size(value, 'revenue'), stored, value)
+        for value, field in ((-1, 'employees'), (1.5, 'employees'), ('1.5명', 'employees'), (True, 'employees'), ('많음', 'employees'), ('약 12명', 'employees'),
+                             ('many', 'revenue'), (1e9, 'revenue'), ([3], 'revenue'), (-0.5, 'revenue'), (float('nan'), 'revenue'), ('3억5천', 'revenue'),
+                             (interests.MAX_EMPLOYEES + 1, 'employees')):
             with self.assertRaises(interests.ProfileError) as caught:
-                band(value, field)
+                size(value, field)
             self.assertEqual(caught.exception.field, field)
 
-    def test_old_numbers_are_read_as_bands_and_shown_as_words(self):
-        company = interests.company_of({'company': {'region': '강원', 'employees': 12, 'revenue': 3.46, 'industry': '소프트웨어 개발'}})
-        self.assertEqual((company['employees'], company['revenue'], company['industry']), ('10-49', '1-10', '소프트웨어 개발'))      # 예전 자유 글 업종은 그대로
+    def test_old_bands_stay_bands(self):
+        size = interests._size
+        for value, key in (('1', '1'), ('10-49', '10-49'), ('10–49명', '10-49'), ('2~4명', '2-4'), ('300명 이상', '300+'), ('1인', '1')):
+            self.assertEqual(size(value, 'employees'), key, value)
+        for value, key in (('0', '0'), ('<1', '<1'), ('1-10', '1-10'), ('1–10억', '1-10'), ('매출 없음', '0'), ('120억 이상', '120+')):
+            self.assertEqual(size(value, 'revenue'), key, value)
+        self.assertEqual(size('1', 'employees', spoken=True), 1)                         # 모델이 들은 "1" 은 수
+        company = interests.company_of({'company': {'region': '강원', 'employees': '10-49', 'revenue': '1-10', 'industry': '소프트웨어 개발'}})
+        self.assertEqual((company['employees'], company['revenue']), ('10-49', '1-10'))      # 정확한 수로 바꾸지 않는다
         self.assertEqual(interests.facts(company)[1:3], ['상시근로자: 10~49명', '최근 매출: 1억 원 이상 10억 원 미만'])
         self.assertEqual((interests._value(company, 'employees'), interests._value(company, 'revenue')), ('10–49명', '1–10억 원'))
         self.assertEqual(interests._value({'revenue': '<1'}, 'revenue'), '1억 원 미만')
         self.assertEqual(interests._value({'revenue': '0'}, 'revenue'), '매출 없음')
+        self.assertEqual(interests.size_range('employees', '1'), (0, 1))
+        self.assertEqual(interests.size_range('employees', '300+'), (300, float('inf')))
+        low, high = interests.size_range('revenue', '1-10')
+        self.assertTrue(low == 1 and 9.99 < high < 10)
         self.assertEqual(interests.clean_company({'employees': '이상한 값', 'revenue': -4}, strict=False)['employees'], '')      # 읽을 때는 버린다
         self.assertEqual(interests.gaps({**interests.EMPTY, 'region': '강원', 'employees': '10-49'})[:3], ['applicant', 'founded', 'revenue'])
 
-    def test_matching_and_judgements_work_with_bands(self):
+    def test_exact_numbers_are_told_and_shown(self):
+        company = interests.company_of({'company': {'region': '강원', 'employees': 12, 'revenue': 3.5, 'industry': '소프트웨어 개발'}})
+        self.assertEqual((company['employees'], company['revenue'], company['industry']), (12, 3.5, '소프트웨어 개발'))      # 예전 자유 글 업종은 그대로
+        self.assertEqual(interests.facts(company)[1:3], ['상시근로자: 12명', '최근 매출: 3.5억 원'])
+        self.assertEqual((interests._value(company, 'employees'), interests._value(company, 'revenue')), ('12명', '3.5억 원'))
+        self.assertEqual(interests.size_name('employees', 1200), '1,200명')
+        self.assertEqual(interests.size_name('revenue', 0.3), '0.3억 원')
+        none = {**company, 'revenue': 0}
+        self.assertEqual(interests.facts(none)[2], '최근 매출: 매출 없음')
+        self.assertNotIn('revenue', interests.gaps(none))                                 # 0 은 모름이 아니다
+        self.assertEqual(interests.known(none), 4)
+        self.assertEqual(interests.size_range('revenue', 3.5), (3.5, 3.5))
+
+    def test_matching_uses_exact_numbers_and_whole_bands_only(self):
+        exact = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'employees': 3, 'revenue': 3.5}, today=TODAY)
+        band = {**exact, 'employees': '2-4', 'revenue': '1-10'}
+        said = matching.describe(matching.check('소상공인, 강원 소재, 매출 10억 원 이하', exact, TODAY))
+        self.assertIn('소상공인 기준과 대조(상시근로자 3명)', said)
+        self.assertIn('최근 매출 충족(3.5억 원, 10억 원 이하)', said)
+        self.assertIn('소상공인 기준과 대조(상시근로자 2–4명)', matching.describe(matching.check('소상공인', band, TODAY)))
+        self.assertIn('소상공인 여부: 상시근로자 미입력', matching.describe(matching.check('소상공인', {**exact, 'employees': ''}, TODAY)))
+        verdicts = lambda text, company: [(key, verdict) for key, verdict, _ in matching.check(text, company, TODAY) if key in ('employees', 'revenue')]
+        for text, on_exact, on_band in (
+                ('상시근로자 5인 이상', 'no', 'no'), ('상시근로자 수 10인 미만', 'ok', 'ok'), ('상시근로자 3인 이상', 'ok', 'value'),
+                ('상시근로자 4인 미만', 'ok', 'value'), ('매출액 3억 원 이상', 'ok', 'value'), ('매출 1억원 이상', 'ok', 'ok'), ('연매출 10억 원 이상', 'no', 'no'),
+                ('매출 5천만원 이상', 'ok', 'ok'), ('매출액 4억 원 미만', 'ok', 'value')):
+            self.assertEqual([verdict for key, verdict in verdicts(text, exact)], [on_exact], text)
+            self.assertEqual([verdict for key, verdict in verdicts(text, band)], [on_band], text)       # 구간이 기준에 걸치면 값만 알린다
+        for text in ('상시근로자 300인 이상인 대기업 및 중견기업 등은 지원 대상에서 제외', '상시근로자 10인 이상 기업 우대', '상시근로자 10인 이상 또는 매출 10억 원 이상',
+                     '최근 3년 평균 매출액 10억 원 이상', '월 매출 1천만 원 이상', '(상시근로자 10인 이상인 경우 대응자금 20%)'):
+            self.assertTrue(all(verdict == 'value' for _, verdict in verdicts(text, exact)), text)      # 뒤집히거나 자격이 아닌 기준은 셈하지 않는다
+        self.assertEqual(verdicts('신규 직원 2명 이상 채용', exact), [])
+        self.assertEqual(verdicts('상시근로자 5인 이상', {**exact, 'employees': ''}), [('employees', 'missing')])
+        self.assertIn('상시근로자 충족(3명, 2인 이상 5인 미만)', matching.describe(matching.check('상시근로자 2인 이상 5인 미만', exact, TODAY)))
+        self.assertIn('최근 매출 어긋남(매출 없음, 1억 원 이상)', matching.describe(matching.check('매출 1억 원 이상', {**exact, 'revenue': 0}, TODAY)))
+
+    def test_judgements_never_rise_on_size_checks(self):
         company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'employees': 3, 'revenue': '1-10'}, today=TODAY)
-        said = matching.describe(matching.check('소상공인, 강원 소재, 매출 10억 원 이하', company, TODAY))
-        self.assertIn('소상공인 기준과 대조(상시근로자 2–4명)', said)
-        self.assertIn('최근 매출(1–10억 원) 대조', said)
-        self.assertIn('소상공인 여부: 상시근로자 미입력', matching.describe(matching.check('소상공인', {**company, 'employees': ''}, TODAY)))
-        table = '| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n| A[1] | 상시근로자 5인 이상 | 확인 필요 — 상시근로자 미입력 |'
+        table = ('| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n'
+                 '| A[1] | 상시근로자 5인 이상 | 확인 필요 — 상시근로자 미입력 |\n'
+                 '| B[2] | 상시근로자 5인 이상 | 가능 — 중소기업 |\n'
+                 '| C[3] | 매출액 3억 원 이상 | 가능 — 중소기업 |\n'
+                 '| D[4] | 상시근로자 10인 미만 | 확인 필요 — 상시근로자 수 확인 |')
         fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
-        self.assertEqual(count, 1)
-        self.assertIn('| 확인 필요 — 상시근로자 수(2–4명) 대조 |', fixed)
+        rows = fixed.split('\n')[2:]
+        self.assertTrue(rows[0].endswith('| 확인 필요 — 상시근로자 수(3명) 대조 |'), rows[0])
+        self.assertTrue(rows[1].endswith('| 확인 필요 — 상시근로자 어긋남(3명, 5인 이상) |'), rows[1])        # 어긋나면 가능을 낮춘다
+        self.assertTrue(rows[2].endswith('| 가능 — 중소기업 |'), rows[2])                                     # 구간(1–10억)이 걸치면 모델의 판정을 둔다
+        self.assertTrue(rows[3].startswith('| D[4]') and '확인 필요' in rows[3] and '가능' not in rows[3], rows[3])     # 충족이어도 가능으로 올리지 않는다
+        self.assertEqual(count, 3)
 
     def test_industry_chips_product_and_tag_groups(self):
         self.assertEqual(len(interests.INDUSTRIES), 12)
@@ -506,13 +558,17 @@ class BandTests(unittest.TestCase):
                                   lambda company: stored.update(company=company))
         self.assertFalse(result.is_error, result.text)
         self.assertEqual({key: stored['company'][key] for key in ('employees', 'revenue', 'industry', 'product')},
-                         {'employees': '10-49', 'revenue': '1-10', 'industry': '제조업', 'product': '식품용 포장재'})
+                         {'employees': 12, 'revenue': 3.5, 'industry': '제조업', 'product': '식품용 포장재'})
         self.assertEqual(json.loads(result.text)['saved'], ['상시근로자 수', '최근 매출', '업종', '주력 제품·기술'])
         self.assertTrue(interests.update({'employees': -3}, lambda: stored['company'], lambda company: None).is_error)
         properties = interests.SPEC['function']['parameters']['properties']
         self.assertEqual(properties['industry']['enum'], list(interests.INDUSTRIES))
         self.assertIn('product', properties)
-        self.assertIn('10–49명', interests.SPEC['function']['description'])
+        self.assertIn('10–49명', interests.SPEC['function']['description'])          # 구간으로만 들었으면 구간 이름을 준다
+        self.assertIn('지어내지 않는다', interests.SPEC['function']['description'])
+        for spoken, key, value in (('1', 'employees', 1), ('0', 'revenue', 0), ('10~49명', 'employees', '10-49'), ('1–10억', 'revenue', '1-10'), ('1인', 'employees', 1)):
+            interests.update({key: spoken}, lambda: stored['company'], lambda company: stored.update(company=company))
+            self.assertEqual(stored['company'][key], value, spoken)                    # 모델의 "1"·"0" 은 들은 수, 구간 이름은 구간
 
 
 class QuestionnaireWebTests(unittest.TestCase):
@@ -549,7 +605,7 @@ class QuestionnaireWebTests(unittest.TestCase):
         kim = self.client()
         self.assertTrue(self.state(kim)['questionnaire'])
         profile = kim.get('/api/profile').json()
-        self.assertEqual((profile['company']['employees'], profile['company']['industry'], profile['tags']), ('10-49', '소프트웨어 개발', ['인공지능']))
+        self.assertEqual((profile['company']['employees'], profile['company']['industry'], profile['tags']), (12, '소프트웨어 개발', ['인공지능']))
         self.assertEqual((profile['receive']['time'], profile['receive']['mail']), ('09:00', True))
         lee = self.client('lee', 'plain-password')
         self.database().save_profile('lee', {'company': {'region': '강원', 'applicant': '법인 중소기업', 'employees': 7}}, 1.0)

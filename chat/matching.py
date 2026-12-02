@@ -152,7 +152,7 @@ def _applicant_check(text: str, company: dict[str, Any]) -> list[tuple[str, str,
     elif kind == '중견기업' and _SME.search(text) and not re.search(r'대기업\s*(?:은\s*)?제외', text):
         found.append(('applicant', 'no', '기업 형태 어긋남(중소기업 대상)'))
     if _SMALL.search(text):
-        employees = interests.band_name('employees', company.get('employees'))      # 상시근로자는 구간(예: 10–49명)
+        employees = interests.size_name('employees', company.get('employees'))      # 12명, 예전 구간이면 10–49명
         found.append(('employees', 'missing', '소상공인 여부: 상시근로자 미입력') if not employees else
                      ('employees', 'value', f'소상공인 기준과 대조(상시근로자 {employees})'))
     return found
@@ -226,6 +226,66 @@ def _leader_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, s
     return found
 
 
+# 상시근로자·매출 기준("상시근로자 5인 이상 50인 미만", "매출액 10억 원 이상"). 공고문은 기준 뒤에 "제외"·"우대"를 붙이거나(뜻이 뒤집히거나
+# 신청 자격이 아니다), "또는"으로 다른 기준과 엮거나, "~인 경우"처럼 어떤 때만의 조건으로 적고, 고용·채용 인원이나 평균·수출·월 매출도 같은
+# 모양으로 적는다. 그런 글은 셈하지 않고 값만 알린다(틀린 판정보다 판정 없음이 낫다)
+_LIMIT = r'(이상|이하|미만|초과)'
+_JOIN = r'\s*(?:~|-|–|,|및|이고|이면서|에서|부터)?\s*'
+_HEAD_BOUND = rf'(\d[\d,]*)\s*(?:인|명)\s*{_LIMIT}'
+_MONEY_BOUND = rf'(\d[\d,]*(?:\.\d+)?)\s*(조\s*원?|억\s*원?|천만\s*원?|백만\s*원?|만\s*원|원)\s*{_LIMIT}'
+_SIZE_RULES = {
+    'employees': (re.compile(rf'(?:상시\s*근로자|근로자|종업원|직원)(?:\s*수)?\s*(?:가|는|이|기준)?\s*({_HEAD_BOUND}(?:{_JOIN}{_HEAD_BOUND})?)'),
+                  re.compile(_HEAD_BOUND)),
+    'revenue': (re.compile(rf'(?:연\s*)?매출(?:액)?(?:\s*(?:규모|실적))?\s*(?:이|은|가|기준)?\s*({_MONEY_BOUND}(?:{_JOIN}{_MONEY_BOUND})?)'),
+                re.compile(_MONEY_BOUND)),
+}
+_SIZE_BEFORE = re.compile(r'신규|추가|채용|고용|평균|누적|합계|수출|해외|월\s*$')         # 바로 앞: 다른 인원·다른 매출
+_SIZE_AFTER = re.compile(r'채용|고용|창출|증가|감소|유지|이면')                               # 바로 뒤: 늘릴 인원, 어떤 때만
+# 같은 문장 어디에든: 뜻이 뒤집히거나(…은 제외, 신청 불가) 자격이 아니거나(우대·가점) 다른 기준과 엮였다(또는, 중 하나)
+_SIZE_SENTENCE = re.compile(r'제외|우대|가점|가산|불가|제한|않|아닌|경우|때|다만|단\s*,|또는|혹은|이거나|중\s*(?:하나|1|어느)|하나\s*이상')
+_BREAK = re.compile(r'(?<!\d)\.|\.(?!\d)|[;\n]')      # 문장 끝(3.5억의 점은 아니다)
+_UNIT_EOK = {'조': 10_000, '억': 1, '천만': 0.1, '백만': 0.01, '만': 0.0001, '원': 1e-8}      # 매출은 억 원으로 견준다
+_TESTS = {'이상': lambda value, limit: value >= limit, '초과': lambda value, limit: value > limit,
+          '이하': lambda value, limit: value <= limit, '미만': lambda value, limit: value < limit}
+
+
+def _size_checks(text: str, company: dict[str, Any], key: str) -> list[tuple[str, str, str]]:
+    """공고의 상시근로자·매출 기준을 내 정보와 견준다. 정확한 수면 그대로, 예전 구간이면 구간 전체가 기준의 한쪽에 있을 때만 충족·어긋남이라
+    하고 걸치면 값만 알린다. 기준이 없거나 셈할 수 없는 글이면 빈 목록."""
+    span = interests.size_range(key, company.get(key))
+    if span is None:
+        return []
+    rule, bound = _SIZE_RULES[key]
+    shown, name = interests.size_name(key, company.get(key)), '상시근로자' if key == 'employees' else '최근 매출'
+    found: list[tuple[str, str, str]] = []
+    for match in rule.finditer(text):
+        start, end = match.start(), match.end()
+        head = max((stop.end() for stop in _BREAK.finditer(text, 0, start)), default=0)
+        tail = next((stop.start() for stop in _BREAK.finditer(text, end)), len(text))
+        sentence = text[head:tail]
+        if (_SIZE_BEFORE.search(text[max(0, start - 12):start]) or _SIZE_AFTER.search(text[end:end + 15]) or _SIZE_SENTENCE.search(sentence)
+                or _conditional(text, start)):
+            continue
+        verdicts = []
+        for part in bound.finditer(match[1]):
+            if key == 'employees':
+                limit, word = float(part[1].replace(',', '')), part[2]
+            else:
+                limit, word = float(part[1].replace(',', '')) * _UNIT_EOK[next(unit for unit in _UNIT_EOK if part[2].startswith(unit))], part[3]
+            low, high = _TESTS[word](span[0], limit), _TESTS[word](span[1], limit)      # 기준은 한쪽으로만 커지므로 양 끝을 보면 된다
+            verdicts.append(low if low == high else None)
+        limit_text = ' '.join(match[1].split())
+        if False in verdicts:
+            entry = (key, 'no', f'{name} 어긋남({shown}, {limit_text})')
+        elif all(verdicts):
+            entry = (key, 'ok', f'{name} 충족({shown}, {limit_text})')
+        else:
+            entry = (key, 'value', f'{interests.FACTS[key]}({shown}) 대조')
+        if entry not in found:
+            found.append(entry)
+    return found
+
+
 def check(text: Any, company: dict[str, Any] | None, today: date | None = None) -> list[tuple[str, str, str]]:
     """자격 글과 내 정보의 대조. [(항목 키, ok|no|missing|value, 짧은 글)]. 내 정보가 비어 있으면 빈 목록."""
     if not company or not any(company.get(key) not in ('', None, []) for key in interests.FACTS):
@@ -243,6 +303,10 @@ def check(text: Any, company: dict[str, Any] | None, today: date | None = None) 
     if age:
         found.append(('founded', *age))
     for key in ('employees', 'revenue', 'industry'):
+        sized = _size_checks(text, company, key) if key != 'industry' else []
+        if sized:
+            found += sized
+            continue
         if key == 'employees' and any(entry[0] == 'employees' for entry in found):
             continue
         if not interests._NEEDS[key].search(text):

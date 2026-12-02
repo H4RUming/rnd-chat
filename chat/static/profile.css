@@ -34,6 +34,8 @@
 .qinput:focus { border-color: var(--accent); box-shadow: var(--ring); }
 .qinput.year { width: 76px; text-align: center; }
 .qinput.month { width: 54px; text-align: center; }
+.qinput.size { width: 132px; text-align: right; }      /* 예전 구간 이름(300명 이상)이 흐리게 들어갈 폭. 적어도 폭이 바뀌지 않는다 */
+.qinput::placeholder { color: var(--ink-3); }
 .qinput.wide { width: 100%; }
 .qinput.tagfield { width: 160px; height: 32px; border-radius: 16px; font-size: 14px; }
 .qadd { display: inline-flex; }

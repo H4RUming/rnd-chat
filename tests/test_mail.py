@@ -202,9 +202,9 @@ class CardTests(unittest.TestCase):
 class ReportPromptTests(unittest.TestCase):
     def test_daily_prompt_asks_for_the_six_notice_columns(self):
         order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
-        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 내용 요약 | 준비할 것 | 내 조건 |')
+        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 준비할 것 | 내 조건 |')
         self.assertIn(tasks.NOTICE_HEADER, order)
-        for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 금액·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가',
+        for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 목적·금액·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가',
                          '"가능"이라 쓰지 않고', '맨 첫 줄에는 오늘 보고의 요점', '**이번 주 마감**', '**새 공고**', '**지금 신청할 수 있는 공고**'):
             self.assertIn(expected, order)
         self.assertNotIn('소관', order)
@@ -244,6 +244,30 @@ class PreambleTests(unittest.TestCase):
         self.assertEqual(tasks._unbacked('샘플 구입·홍보 지원(기업당 40만 원 내외)', backing), '샘플 구입·홍보 지원(기업당 40만 원 내외)')
 
 
+class DescriptionTests(unittest.TestCase):
+    """8라운드: "사업 내용"은 어떤 사업인지 + 받는 것, 두 문장. 코드는 문장마다 덜어 낼 뿐 지어 넣지 않는다."""
+    def test_sentences_are_kept_whole(self):
+        two = '제조 중소기업이 공장 설비에 AI를 붙이도록 전문기관이 진단부터 실증까지 함께하는 사업. 기업당 최대 5천만 원, 사업비의 70% 지원.'
+        self.assertEqual(tasks.short_description(two), two)
+        three = '클라우드 보안 서비스를 써 보게 돕는 사업입니다.서비스 이용료의 90%, 기업당 최대 405만원 지원. 셋째 문장.'
+        self.assertEqual(tasks.short_description(three), '클라우드 보안 서비스를 써 보게 돕는 사업입니다. 서비스 이용료의 90%, 기업당 최대 405만원 지원.')
+        # 문장 안에서는 자르지 않는다(실측: 쉼표 대목으로 덜어 내니 목록 가운데서 끊겼다). 너무 길면 둘째 문장을 통째로 뺀다
+        listed = 'AI 데이터센터의 컴퓨팅자원을 쓸 이용자를 뽑는 사업. 선정 기업은 가속기·스토리지(기본 50TB), AI 개발도구, 보안서비스를 1년간 이용한다.'
+        self.assertEqual(tasks.short_description(listed), listed)
+        first = '가' * 120 + ' 사업.'
+        self.assertEqual(tasks.short_description(first + ' ' + '나' * 90 + ', 다 지원.'), first)
+        self.assertEqual(tasks.short_description('스마트공장 구축 지원, 회당 최대 2억원(50~70%)'), '스마트공장 구축 지원, 회당 최대 2억원(50~70%)')
+
+    def test_fix_report_trims_the_description_and_drops_unbacked_money(self):
+        header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
+        answer = header + '| 공고[1] | 전국 | 2026-12-05 | 의료기기 기업의 해외 인허가를 돕는 사업. 기업당 최대 9억 원 지원. | 공고문 확인 | 확인 필요 — x |\n'
+        excerpt = {'PBLN_000000000000001': {'support': ['해외 인허가 컨설팅 비용 지원'], 'eligibility': [], 'documents': [], 'overview': []}}
+        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
+        row = next(line for line in fixed.split('\n') if line.startswith('| 공고[1]'))
+        self.assertIn('의료기기 기업의 해외 인허가를 돕는 사업.', row)
+        self.assertNotIn('9억', row)                                                   # 발췌에 없는 금액은 뺀다
+
+
 class SummaryLengthTests(unittest.TestCase):
     def test_long_summaries_keep_only_leading_clauses(self):
         long = ('AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원, 펫 영양제·간식·사료(AI 기반 예측 돌봄, IoT 연동) 대상, '
@@ -255,7 +279,7 @@ class SummaryLengthTests(unittest.TestCase):
         self.assertEqual(tasks.short_summary('가' * 90), '가' * 90)                                    # 쉼표가 없으면 그대로(자르지 않는다)
         answer = HEADER + f'| 공고[1] | 전국 | 2026-12-05 | {long} | 확인 필요 — x |\n'
         fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})
-        self.assertIn('| AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원 |', fixed)
+        self.assertIn('| AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원, 펫 영양제·간식·사료(AI 기반 예측 돌봄, IoT 연동) 대상 |', fixed)   # 8라운드: 85자까지
         # 내 조건의 이유는 REASON_CHARS(110자)까지 그대로 두고(7라운드: 공고의 조건과 내 정보를 함께 적는다), 넘으면 앞 대목만
         reason = '확인 필요 — 강원 소재 중소기업, 제조업·정보통신업·침해사고 피해기업, 24~25년 선정기업 재신청 불가(피해기업 제외), 대표자 동일 다수 기업 1개만'
         fixed, _ = tasks.fix_report(HERE_ROW.format(reason), [source(1, URL, '공고')], DAY, None, None, {})

@@ -38,6 +38,20 @@ function ageText(founded) {                                 // "2022-03" · "202
 // ── 요약: 패널의 줄, 첫 화면의 "내 회사" 한 줄 ──
 const CERT_SHORT = {벤처기업: '벤처', 기업부설연구소: '연구소', 연구전담부서: '전담부서', '특허 보유': '특허'};
 const bandName = (list, value) => ((list || []).find((entry) => entry.value === value) || {}).name || '';
+// 상시근로자·매출: 적은 수(12 → "12명", 3.5 → "3.5억 원", 0 → "매출 없음"). 예전에 구간을 골라 둔 계정은 구간 키가 글로 남아 있어 그 이름(10–49명)
+function sizeText(choices, key, value) {
+  if (typeof value === 'string') return bandName(choices[key], value);
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
+  if (key === 'revenue' && value === 0) return '매출 없음';
+  return value.toLocaleString('ko-KR', {maximumFractionDigits: 4}) + (key === 'employees' ? '명' : '억 원');
+}
+function sizeNumber(text, key) {                            // "1,200명" · "3억" · "3.5억 원" → 수(휴대폰 자판으로 단위·쉼표까지 적는다). 비면 '', 읽을 수 없으면 null
+  const bare = String(text || '').replace(/[\s,]/g, '').replace(key === 'employees' ? /(?:명|인)$/ : /(?:억원|억|원)$/, '');
+  if (!bare) return '';
+  if (!/^\d+(?:\.\d+)?$/.test(bare)) return null;
+  const number = Number(bare);
+  return key === 'employees' && !Number.isInteger(number) ? null : number;
+}
 
 function companyRows(data) {                                // [[이름, 값]] — 아는 것만
   const company = data.company, choices = data.choices, rows = [];
@@ -45,8 +59,8 @@ function companyRows(data) {                                // [[이름, 값]] �
   add('소재지', [company.region, company.city].filter(Boolean).join(' '));
   add('형태', company.applicant);
   add('업력', ageText(company.founded).replace('업력 ', ''));
-  add('인원', bandName(choices.employees, company.employees));
-  add('매출', bandName(choices.revenue, company.revenue));
+  add('인원', sizeText(choices, 'employees', company.employees));
+  add('매출', sizeText(choices, 'revenue', company.revenue));
   add('업종', company.industry);
   add('제품', company.product);
   add('인증', company.certs.map((cert) => CERT_SHORT[cert] || cert).join(' · '));
@@ -56,7 +70,7 @@ function companyRows(data) {                                // [[이름, 값]] �
 
 function companyLine(data) {                                // 춘천 · 법인 중소기업 · 업력 4년 9개월 · 10–49명 · 벤처·연구소
   const company = data.company, choices = data.choices;
-  return [company.city || company.region, company.applicant, ageText(company.founded), bandName(choices.employees, company.employees),
+  return [company.city || company.region, company.applicant, ageText(company.founded), sizeText(choices, 'employees', company.employees),
           company.certs.filter((cert) => cert !== choices.no_cert).map((cert) => CERT_SHORT[cert] || cert).join('·')].filter(Boolean).join(' · ');
 }
 
@@ -90,7 +104,7 @@ function questionnaire(data, mode, submit) {
   const saved = snapshot();
   const draft = readQDraft();
   if (draft) {
-    for (const key of Object.keys(company)) if (key in (draft.company || {})) company[key] = Array.isArray(company[key]) ? [...(draft.company[key] || [])] : draft.company[key] || '';
+    for (const key of Object.keys(company)) if (key in (draft.company || {})) company[key] = Array.isArray(company[key]) ? [...(draft.company[key] || [])] : draft.company[key] ?? '';      // 매출 0(매출 없음)도 남긴다
     if (Array.isArray(draft.tags)) tags = [...draft.tags];
     if (receive.available && (draft.time !== pick.time || draft.mail !== pick.mail)) Object.assign(pick, {time: draft.time || '', mail: Boolean(draft.mail && receive.mail_ok), touched: true});
     when.year = draft.year || ''; when.month = draft.month || '';
@@ -115,12 +129,12 @@ function questionnaire(data, mode, submit) {
   };
   const answered = {
     region: () => Boolean(company.region), applicant: () => Boolean(company.applicant), founded: () => Boolean(foundedValue()),
-    employees: () => Boolean(company.employees), revenue: () => Boolean(company.revenue), industry: () => Boolean(company.industry),
+    employees: () => company.employees !== '', revenue: () => company.revenue !== '', industry: () => Boolean(company.industry),
     product: () => Boolean(company.product.trim()), certs: () => company.certs.length > 0, leader: () => company.leader.length > 0,
     tags: () => tags.length > 0, time: () => receive.available && pick.touched, mail: () => receive.available && pick.touched,
   };
   const SECTIONS = [
-    {key: 'company', title: '회사', rows: ['region', 'applicant', 'founded', 'employees', 'revenue']},
+    {key: 'company', title: '회사', rows: ['applicant', 'founded', 'employees', 'revenue', 'region']},      // 소재지 칩(17개)은 자리를 많이 차지해 맨 아래로
     {key: 'work', title: '하는 일', rows: ['industry', 'product']},
     {key: 'certs', title: '인증·대표자', rows: ['certs', 'leader']},
     {key: 'tags', title: '관심 분야', rows: ['tags']},
@@ -189,6 +203,35 @@ function questionnaire(data, mode, submit) {
   yearInput.addEventListener('input', () => { foundedChanged(); if (yearInput.value.length === 4 && !monthInput.value) monthInput.focus(); });
   monthInput.addEventListener('input', foundedChanged);
   ageLine.textContent = foundedValue() ? ageText(foundedValue()) : '';
+  // 상시근로자·매출: 수를 적는다(비우면 모름). 예전에 구간을 골라 둔 계정은 칸을 비우고 그 구간 이름을 흐리게 보인다: 비운 채 두면 구간을
+  // 그대로 두고, 수를 적으면 그 수로 바꾸며, 빈 칸에서 지우기 키를 누르면 구간도 지운다(모름). 읽을 수 없는 글은 그대로 두었다가 저장할 때 알린다
+  const isBand = (key, value) => typeof value === 'string' && Boolean(bandName(choices[key], value));
+  const sizeInputs = {};
+  const sizeRow = (key, unit, mode) => {
+    let band = isBand(key, company[key]) ? company[key] : company[key] !== '' && isBand(key, data.company[key]) ? data.company[key] : '';
+    const input = el('input', {type: 'text', inputmode: mode, maxlength: '14', class: 'qinput size', 'aria-label': key === 'employees' ? '상시근로자 수' : '최근 매출',
+                               autocomplete: 'off', 'data-k': key});
+    input.value = typeof company[key] === 'number' ? String(company[key]) : isBand(key, company[key]) ? '' : company[key];
+    input.placeholder = bandName(choices[key], band).replace(/\s*(?:명|인|억|억 원)$/, '');     // 단위는 칸 옆에 따로 있다("10–49명 명"이 되지 않게)
+    const changed = () => {
+      const number = sizeNumber(input.value, key);
+      company[key] = number === '' ? band : number === null ? input.value : number;
+      if (errors[key]) { delete errors[key]; repaint(); } else paintProgress();
+    };
+    input.addEventListener('input', changed);
+    input.addEventListener('blur', () => {                     // 적은 단위·쉼표는 칸에서 덜어 수만 남긴다("1,200명" 옆에 "명"이 겹치지 않게)
+      const number = sizeNumber(input.value, key);
+      if (typeof number === 'number') input.value = String(number);
+    });
+    input.addEventListener('keydown', (event) => {
+      if (!band || input.value || (event.key !== 'Backspace' && event.key !== 'Delete')) return;
+      band = '';
+      input.placeholder = '';
+      changed();
+    });
+    sizeInputs[key] = input;
+    return el('div', {class: 'qinline'}, input, el('span', {text: unit}));
+  };
   // 하는 일
   const industries = () => [...choices.industries, ...(company.industry && !choices.industries.includes(company.industry) ? [company.industry] : [])];
   const productInput = el('input', {type: 'text', class: 'qinput wide', maxlength: String(choices.product_chars || 80), 'aria-label': '주력 제품·기술', autocomplete: 'off', 'data-k': 'product'});
@@ -254,8 +297,8 @@ function questionnaire(data, mode, submit) {
     region: row('region', '소재지', regionChips, cityBox),
     applicant: row('applicant', '기업 형태', single('applicant', choices.applicants, '모름')),
     founded: row('founded', '설립', el('div', {class: 'qinline'}, yearInput, el('span', {text: '년'}), monthInput, el('span', {text: '월'}), ageLine)),
-    employees: row('employees', '상시근로자', single('employees', choices.employees, '모름')),
-    revenue: row('revenue', '최근 매출', single('revenue', choices.revenue, '모름')),
+    employees: row('employees', '상시근로자', sizeRow('employees', '명', 'numeric')),
+    revenue: row('revenue', '최근 매출', sizeRow('revenue', '억 원', 'decimal')),
     industry: row('industry', '업종', chips('industry', () => industries().map((name) => ({value: name, name})), (option) => company.industry === option.value,
                                             (option) => { company.industry = company.industry === option.value ? '' : option.value; })),
     product: row('product', '주력 제품·기술', productInput),
@@ -296,6 +339,13 @@ function questionnaire(data, mode, submit) {
       errors.founded = '설립 연월을 확인해 주세요.';
       repaint();
       rows.founded.scrollIntoView({block: 'center', behavior: 'smooth'});
+      return;
+    }
+    const unreadable = kind === 'later' ? '' : ['employees', 'revenue'].find((key) => sizeNumber(sizeInputs[key].value, key) === null);
+    if (unreadable) {
+      errors[unreadable] = unreadable === 'employees' ? '상시근로자 수를 확인해 주세요.' : '최근 매출을 확인해 주세요.';
+      repaint();
+      rows[unreadable].scrollIntoView({block: 'center', behavior: 'smooth'});
       return;
     }
     busy(button, true);

@@ -35,7 +35,8 @@ STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added') 
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
-NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다)
+NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '사업 내용', '준비할 것', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다).
+# 8라운드: "내용 요약" → "사업 내용"(제목만으로는 무슨 사업인지 모른다는 사용자 의견). 메일·화면은 칸을 머리글 이름으로 찾아 옛 보고도 읽는다
 # 신청 대상은 칸으로 두지 않는다(받는 공고가 이미 사용자에게 맞춘 것이라, 판정을 가르는 조건만 내 조건의 이유에 적는다)
 NOTICE_HEADER = '| ' + ' | '.join(NOTICE_COLUMNS) + ' |'
 MAX_TOPICS, TOPIC_CHARS = interests.MAX_TAGS, interests.TAG_CHARS      # 데일리 보고가 챙겨 보는 주제의 수와 길이(= 내 정보의 관심 분야 태그)
@@ -383,10 +384,14 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
   - 공고명: 공고 제목을 글자 그대로 적고 끝에 출처 번호(예: [3])를 붙입니다.
   - 지역: 공고의 대상 지역(전국 공고면 "전국").
   - 신청 마감: 접수 마감일을 YYYY-MM-DD 로만 적습니다(남은 날수는 적지 않습니다). 마감일이 없는 공고는 "상시".
-  - 내용 요약: 무엇을 누구에게 지원하는지 한 문장(40자 안팎, 예: "강원 중소기업의 AI 솔루션 도입비를 기업당 최대 5천만 원 지원").
-    get_history_requirements 발췌(support·eligibility)에 적힌 대로 줄여 쓰고, 발췌에 없는 금액·대상·조건은 쓰지 않습니다.
+  - 사업 내용: 제목만으로는 무슨 사업인지 알기 어려우므로 두 문장으로 풀어 씁니다(문장마다 70자 안팎, 합쳐 150자를 넘지 않게).
+    첫 문장은 어떤 사업인지 — 무엇을 하려는 사업이고 뽑힌 기업이 실제로 무엇을 받거나 하게 되는지(컨설팅을 받는다, 시제품을 만든다,
+    장비·서비스를 써 본다, 해외 전시에 나간다 등)를 쉬운 말로. 둘째 문장은 받는 것 — 지원 내용과 금액·비율·기간.
+    예: "제조 중소기업이 공장 설비에 AI를 붙이도록 전문기관이 진단부터 실증까지 함께하는 사업. 기업당 최대 5천만 원, 사업비의 70% 지원."
+    제목을 되풀이하지 않습니다. 약어·사업 이름(예: SECaaS, GRC)은 발췌에 풀이가 있을 때만 풀어 씁니다.
+    get_history_requirements 발췌(overview·support)에 적힌 대로 쓰고, 발췌에 없는 목적·금액·대상·조건은 쓰지 않습니다.
     금액은 공고문의 단위 그대로 옮깁니다(예: "10,000천원"은 그대로 적거나 "1천만 원"으로. 천원 단위를 만 원으로 바꾸다 10배 틀리기 쉽습니다).
-    발췌에 지원 내용이 없으면 사업개요에서 옮기고, 그것도 없으면 "지원 내용 공고문 확인 필요"라고 적습니다.
+    발췌에 지원 내용이 없으면 둘째 문장은 "지원 내용 공고문 확인 필요"라고 적습니다.
   - 준비할 것: 신청할 때 내거나 갖춰야 할 것(제출 서류·사전 요건)을 짧은 명사로 2~5개, " · "로 이어 적습니다
     (예: "사업계획서 · 중소기업확인서 · 사업자등록증 · 국세·지방세 납세증명서").
     제출 서류는 발췌의 documents 에서, 사전 요건(예: 사전 진단 완료, 기업부설연구소 보유)은 eligibility 에서 공고문에 적힌 말 그대로 옮깁니다.
@@ -401,7 +406,7 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
     판정하는 법은 내 정보 안내의 "내 조건" 칸 설명을 따릅니다. 내 정보가 비어 있거나 판정에 필요한 항목을
     모르면 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 적습니다(예: "확인 필요 — 강원 소재 제조업 중소기업 대상").
     내 정보가 비어 있다는 안내나 정보를 알려 달라는 말은 따로 쓰지 않습니다(메일에 회사 정보를 고르는 단추가 따로 붙습니다).
-- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 내용 요약·준비할 것·내 조건을 그 발췌대로 씁니다.
+- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 사업 내용·준비할 것·내 조건을 그 발췌대로 씁니다.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
 - 인사, 맺음말, 되묻기, 출처 주소 목록은 쓰지 않습니다(출처는 번호만 붙입니다).'''
@@ -472,7 +477,7 @@ def remember(task: dict[str, Any], cited: list[str]) -> list[str]:
 
 # ── 데일리 보고의 공고 표를 원자료와 맞추기 ──────────────────────────
 # 모델이 쓴 표를 그대로 믿지 않는다: 마감일은 출처(자료 서버의 접수 기간)대로, 내 조건은 공고문 발췌로 한 번 더 맞추고(interests.fix_judgements),
-# 내용 요약의 금액·비율이 발췌에 없으면 그 말만 뺀다(지어낸 숫자를 싣지 않는다).
+# 사업 내용의 금액·비율이 발췌에 없으면 그 말만 뺀다(지어낸 숫자를 싣지 않는다).
 REQUIREMENTS = 'get_history_requirements'
 REQUIREMENTS_BATCH = 30
 _PBLN = re.compile(r'PBLN_\d{6,20}')
@@ -507,7 +512,7 @@ def _money(text: str) -> set[int]:
 
 
 def _unbacked(summary: str, backing: str) -> str:
-    """내용 요약에서 근거 글(backing)에 없는 금액·비율을 뺀 글. 뺄 것이 없으면 그대로. 뺀 말이 괄호 안에 있었고 남은 말이 짧으면
+    """사업 내용(요약)에서 근거 글(backing)에 없는 금액·비율을 뺀 글. 뺄 것이 없으면 그대로. 뺀 말이 괄호 안에 있었고 남은 말이 짧으면
     (예: "(1개사 최대 2억 원)") 괄호째 뺀다."""
     known_money, known_rate = _money(backing), {float(rate) for rate in _PERCENT.findall(backing or '')}
     text = summary
@@ -560,6 +565,24 @@ def short_summary(text: str, limit: int = SUMMARY_CHARS, money_limit: int = 0) -
         elif not money_limit:                            # 이유는 앞에서부터 차례대로만(가운데를 건너뛰지 않는다)
             break
     return kept
+
+
+DESCRIBE_CHARS, DESCRIBE_ONE, DESCRIBE_MONEY = 200, 85, 110  # 사업 내용: 두 문장을 합친 상한, 한 문장뿐일 때(옛 보고)의 길이
+_SENTENCE_END = re.compile(r'(?<=[.!?。])\s+(?=\S)|(?<=[다요음함임])\.(?=\S)')
+
+
+def short_description(text: str) -> str:
+    """사업 내용(두 문장: 어떤 사업인지 + 받는 것)을 짧게. 문장 안에서는 자르지 않는다 — 실측(8라운드): 쉼표 대목으로 덜어 내니
+    "선정 기업은 가속기·스토리지(기본 50TB), AI 개발도구"처럼 문장이 목록 가운데서 끊겼다. 첫 문장은 늘 남기고, 둘째 문장은 합쳐
+    DESCRIBE_CHARS 를 넘지 않을 때만, 셋째 문장부터는 뺀다. 한 문장뿐인 옛 "내용 요약"은 예전처럼 쉼표 대목으로 줄인다.
+    글을 지어 넣지 않고 덜어 낼 뿐이다. "3.5억" 같은 수 안의 점에서는 나누지 않는다."""
+    text = ' '.join(str(text or '').split())
+    sentences = [part.strip() for part in _SENTENCE_END.split(text) if part.strip()]
+    if len(sentences) <= 1:
+        return short_summary(text, DESCRIBE_ONE, DESCRIBE_MONEY)
+    first = sentences[0] if sentences[0].endswith(('.', '!', '?')) else sentences[0] + '.'
+    return f'{first} {sentences[1]}' if len(first) + 1 + len(sentences[1]) <= DESCRIBE_CHARS else first
+
 
 
 # ── 준비할 것: 발췌에 적힌 서류·요건만 남기기 ───────────────────────
@@ -755,7 +778,7 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
     - 신청 마감: 그 줄이 가리키는 출처의 접수 마감일과 다르면(또는 비었으면) 출처의 날짜로.
     - 내 조건: 공고문 발췌(excerpts: 공고 번호 → get_history_requirements 결과)의 신청 자격과 내용 요약을 근거로
       interests.fix_judgements 를 다시 돌린다(모르는 사실로 "가능"이라 하지 않는다). missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
-    - 내용 요약: 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다.
+    - 사업 내용(옛 보고는 내용 요약): 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다. 문장마다 길이를 줄인다(short_description).
     - 준비할 것: 발췌에 글자로 있는 항목만 남긴다(checked_prepare). 발췌가 없으면 "공고문 확인".
     - 코드가 내 조건을 "확인 필요 — ○○ 미입력"으로 바꾸면 모델이 쓴 공고의 조건을 앞에 되살린다(enrich_reason)."""
     if '|' not in (answer or ''):
@@ -791,7 +814,7 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
             backing = ' '.join(str(part) for value in excerpt.values() for part in (value if isinstance(value, list) else [value]) if isinstance(part, (str, int, float)))
             cells[summary_at] = summary = _unbacked(summary, backing + ' ' + str((item or {}).get('snippet') or ''))
         if summary:
-            cells[summary_at] = short_summary(summary, SUMMARY_CHARS, SUMMARY_MAX)          # 내 조건 판정(아래)에는 줄이기 전의 글을 쓴다
+            cells[summary_at] = short_description(summary)          # 내 조건 판정(아래)에는 줄이기 전의 글을 쓴다
         if judge_at is not None and judge_at < len(cells) and missing is not None:
             if not cells[judge_at].strip():
                 cells[judge_at] = '확인 필요 — 신청 자격 공고문 확인'
