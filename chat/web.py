@@ -45,7 +45,7 @@ from starlette.routing import Route
 
 from . import agent, brief, conditions, configfile, docs, editing, files as filestore, geo, hwp, mailer, storage, sweep, tasks
 from . import cards
-from . import interests
+from . import interests, matching
 from .auth import Session, Sessions, Throttle, Users, hash_password
 from .llm import Client, LlmError
 from .localtools import NAMES as LOCAL_TOOLS, LocalTools
@@ -59,11 +59,23 @@ API_HEADER, API_HEADER_VALUE = 'x-requested-with', 'rnd-chat'
 STATIC = Path(__file__).resolve().parent / 'static'
 _JS, _CSS, _FONT = 'text/javascript; charset=utf-8', 'text/css; charset=utf-8', 'font/woff2'
 STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'reset.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS,
-                'profile.js': _JS, 'profile.css': _CSS,
+                'profile.js': _JS, 'profile.css': _CSS, 'conditions.js': _JS,
                 'd2coding-400.woff2': _FONT, 'd2coding-700.woff2': _FONT, 'd2coding-400-all.woff2': _FONT, 'd2coding-700-all.woff2': _FONT}
 MAX_CONVERSATIONS, MAX_MESSAGES, CONTEXT_MESSAGES = 50, 200, 20
 MAX_ATTACHMENTS, EARLIER_PDF_TEXT, EARLIER_OUTLINE = 3, 8000, 5000
 AGENT_TITLE = '에이전트'          # 에이전트 대화의 제목(대화 목록에 보인다)
+DAILY_TIMES = ('08:00', '09:00', '10:00', '13:00', '18:00')      # 설문의 "데일리 보고" 시각(받지 않음은 데일리 보고를 멈춰 둔다)
+ONWARD = {'accounts': '/?view=accounts', 'profile': '/?profile=1'}      # 로그인한 뒤 갈 곳(메일의 링크). 정해 둔 값만 받는다
+# 설문에서 고를 수 있는 값(내 정보 GET 이 함께 준다)
+PROFILE_CHOICES = {
+    'regions': list(interests.REGIONS), 'cities': {region: list(names) for region, names in matching.CITIES.items()},
+    'applicants': list(interests.APPLICANTS), 'certs': list(interests.CERTS), 'no_cert': interests.NO_CERT,
+    'leaders': [{'value': key, 'name': name} for key, name in interests.LEADER_NAMES.items()], 'no_leader': interests.NO_LEADER,
+    'employees': [{'value': key, 'name': name} for key, name, _ in interests.EMPLOYEE_BANDS],
+    'revenue': [{'value': key, 'name': name} for key, name, _ in interests.REVENUE_BANDS],
+    'industries': list(interests.INDUSTRIES), 'product_chars': interests.PRODUCT_CHARS, 'max_tags': interests.MAX_TAGS,
+    'tag_groups': [{'name': name, 'tags': list(tags)} for name, tags in interests.TAG_GROUPS],
+    'taxonomy': [{'name': name, 'words': list(words)} for name, words in interests.TAXONOMY]}      # 자동 완성(같은 말로도 찾는다)
 MAX_ADDED_TOPICS = 2             # 보통 대화에서 자주 물은 주제를 데일리 보고에 하루에 몇 개까지 더할지
 PAGE_WIDTHS = {'thumb': 420, 'full': 1500}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; "
@@ -645,7 +657,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     def profile_of(user: str) -> dict[str, Any]:
         """계정에 딸린 것: notes(에이전트의 메모), conditions(검색 조건), muted(데일리 보고에서 뺀 주제, 다시 더하지 않는다),
         topics_day·topics_at(자주 물은 주제를 마지막으로 살핀 날·때), start_note(예전 첫 만남이 적은 메모의 id), mail_off(메일 받기를 끔),
-        company(내 정보의 기업 정보), tags(관심 분야 태그 = 데일리 보고의 주제)."""
+        company(내 정보의 기업 정보), tags(관심 분야 태그 = 데일리 보고의 주제), onboarding(첫 설문: done | later | 없음)."""
         data = database.profile(user) if database is not None else {}
         data.pop('updated', None)
         return data
@@ -706,6 +718,62 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             database.save_task(user, {**daily, 'topics': tags, 'what': tasks.daily_what(tags, '·'.join(chosen['region'])),
                                       'added': tasks.added_topics({'topics': tags, 'added': [*(daily.get('added') or []), *added]})})
         return tags
+
+    def raw_profile(user: str) -> dict[str, Any]:
+        return profile_of(user) if database is not None else loose_profile.get(user, {})
+
+    def keep_onboarding(user: str, value: str) -> None:
+        """첫 설문을 어떻게 했는지(done | later). 한 번 정하면 설문이 저절로 뜨지 않는다."""
+        if database is None:
+            loose_profile.setdefault(user, {})['onboarding'] = value
+        else:
+            keep_profile(user, onboarding=value)
+
+    def receive_of(user: str) -> dict[str, Any]:
+        """설문의 "받아 보기": 데일리 보고의 시각·멈춤·메일(데일리 보고가 아직 없으면 만들 때의 기본값)."""
+        daily = daily_of(user) if desk_on else None
+        can_mail = desk_on and mail_ok(user)
+        return {'available': desk_on, 'times': list(DAILY_TIMES), 'time': str(daily['time']) if daily else briefing.time,
+                'off': bool(daily.get('paused')) if daily else False, 'mail': bool(daily.get('mail')) and can_mail if daily else can_mail, 'mail_ok': can_mail}
+
+    def clean_receive(raw: Any) -> dict[str, Any] | None:
+        """받은 "받아 보기": {time: "HH:MM" | ""(받지 않음), mail: bool}. 준 것만 남긴다. 형식이 틀리면 tasks.TaskError."""
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise tasks.TaskError('받아 보기의 형식이 잘못되었습니다')
+        chosen: dict[str, Any] = {}
+        if 'time' in raw:
+            if raw['time'] not in ('', None) and not (isinstance(raw['time'], str) and re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', raw['time'])):
+                raise tasks.TaskError('데일리 보고 시각은 "10:00" 같은 24시간 시각이어야 합니다')
+            chosen['time'] = raw['time'] or ''
+        if isinstance(raw.get('mail'), bool):
+            chosen['mail'] = raw['mail']
+        return chosen
+
+    def receive_changes(user: str, receive: dict[str, Any] | None) -> dict[str, Any]:
+        """데일리 보고에 덧씌울 값(시각·멈춤·메일). 메일은 받을 수 있는 계정일 때만 켠다."""
+        changes: dict[str, Any] = {}
+        if not receive:
+            return changes
+        if 'time' in receive:
+            changes.update({'paused': True} if not receive['time'] else {'time': receive['time'], 'paused': False})
+        if 'mail' in receive:
+            changes['mail'] = receive['mail'] and mail_ok(user)
+        return changes
+
+    def keep_receive(user: str, receive: dict[str, Any] | None) -> None:
+        """설문 시트의 저장: 데일리 보고의 시각·멈춤·메일을 고친다. 데일리 보고가 없고 받겠다고 했으면 만든다(지금 하지는 않는다)."""
+        changes = receive_changes(user, receive)
+        if not desk_on or not changes:
+            return
+        daily = daily_of(user)
+        if daily is not None:
+            database.save_task(user, tasks.clean(changes, daily, briefing.time))
+        elif not changes.get('paused'):
+            topics, places = tags_of(user), '·'.join(conditions_of(user)['region'])
+            database.save_task(user, tasks.clean({'title': tasks.DAILY_TITLE, 'what': tasks.daily_what(topics, places), 'topics': topics, 'kind': tasks.DAILY,
+                                                  'mail': mail_ok(user), **changes}, None, briefing.time))
 
     def profile_tools(user: str) -> tuple[Callable[[], dict[str, Any]], Callable[[dict[str, Any]], None]]:
         """update_profile 도구가 기업 정보를 읽고 쓰는 함수."""
@@ -824,6 +892,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             answer = outcome.answer.strip()
             if not answer:
                 raise RuntimeError('결과 글이 비어 있습니다')
+            if daily:                                            # 공고 표의 마감일·내 조건·요약의 숫자를 원자료(출처·공고문 발췌)와 맞춘다
+                answer = await tasks.settle_report(answer, sources.items, local, day)
             known = {source['n']: source['url'] for source in sources.items}
             cited = [known[number] for number in sorted(cited_numbers(answer)) if number in known]
             kept = {'last_ok': day, 'seen': tasks.remember(task, cited)}
@@ -845,7 +915,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             if (task.get('mail') or mail) and mail_ok(user):
                 try:
                     label = tasks.subject(task, day, answer)
-                    page, plain = mailer.render(answer, sources.items, label, briefing.app_url)
+                    page, plain = mailer.render(answer, sources.items, label, briefing.app_url, day=day, kind=mailer.DAILY if daily else mailer.TASK,
+                                                **(tasks.daily_mail(company_of(user), conditions.where(chosen), tags_of(user), briefing.app_url) if daily else {}))
                     await asyncio.to_thread(mailer.send, settings.mail, emails[user], label, page, plain)
                     note = 'mailed'
                     count_usage(user, mails=1)
@@ -1104,7 +1175,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         if current(request) is None:
             # 메일의 링크처럼 다른 사이트에서 넘어온 첫 요청에는 브라우저가 세션 쿠키를 싣지 않는다(SameSite=Strict). 그래서 로그인돼 있어도
             # 여기로 온다: 로그인 화면이 떠서 스스로 확인해 보고(login.js) 로그인돼 있으면 가려던 곳으로 돌아온다.
-            return RedirectResponse('/login' + ('?next=accounts' if request.query_params.get('view') == 'accounts' else ''), status_code=303)
+            onward = 'accounts' if request.query_params.get('view') == 'accounts' else 'profile' if request.query_params.get('profile') == '1' else ''
+            return RedirectResponse('/login' + (f'?next={onward}' if onward else ''), status_code=303)
         return Response((STATIC / 'index.html').read_bytes(), media_type='text/html; charset=utf-8')
 
     async def static(request: Request) -> Response:
@@ -1703,9 +1775,9 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return Response('요청이 너무 큽니다.', status_code=413)      # 본문을 읽기 전에 거른다(파일을 붙인 폼도 받지 않는다)
         form = await request.form(max_files=0, max_fields=8)
         name, password = str(form.get('username') or '').strip()[:64], str(form.get('password') or '')
-        onward = 'accounts' if form.get('next') == 'accounts' else ''      # 로그인한 뒤 갈 곳(알림 메일의 "검토하러 가기"). 정해 둔 값만 받는다
+        onward = str(form.get('next') or '') if form.get('next') in ONWARD else ''      # 로그인한 뒤 갈 곳(메일의 "검토하러 가기"·"회사 정보 고르기")
         ip, key = client_ip(request), limit_key(request)
-        locked = RedirectResponse('/login?error=locked' + ('&next=accounts' if onward else ''), status_code=303)
+        locked = RedirectResponse('/login?error=locked' + (f'&next={onward}' if onward else ''), status_code=303)
         if throttle.locked_for(name) or ip_throttle.locked_for(key):
             log.warning('login blocked (locked) name=%r ip=%s', name, ip)
             return locked
@@ -1721,11 +1793,11 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             throttle.failure(name)
             ip_throttle.failure(key)
             log.warning('login failed name=%r ip=%s', name, ip)
-            return RedirectResponse('/login?error=1' + ('&next=accounts' if onward else ''), status_code=303)
+            return RedirectResponse('/login?error=1' + (f'&next={onward}' if onward else ''), status_code=303)
         throttle.success(name)
         log.info('login ok user=%s ip=%s', name, ip)
         record_visit(name, request, force=True)
-        return signed_in(RedirectResponse('/?view=accounts' if onward else '/', status_code=303), name, request)
+        return signed_in(RedirectResponse(ONWARD.get(onward, '/'), status_code=303), name, request)
 
     def signed_in(response: Response, name: str, request: Request) -> Response:
         response.set_cookie(COOKIE, sessions.create(name, users.stamp(name)), max_age=int(sessions.lifetime), httponly=True, samesite='strict',
@@ -1765,14 +1837,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     def profile_state(user: str) -> dict[str, Any]:
         company = company_of(user)
         return {'company': company, 'tags': tags_of(user), 'age': interests.age_text(company['founded']), 'conditions': conditions_of(user),
-                'choices': {'regions': list(interests.REGIONS), 'applicants': list(interests.APPLICANTS), 'certs': list(interests.CERTS),
-                            'no_cert': interests.NO_CERT, 'leaders': [{'value': key, 'name': name} for key, name in interests.LEADER_NAMES.items()],
-                            'no_leader': interests.NO_LEADER, 'max_tags': interests.MAX_TAGS,
-                            'taxonomy': [{'name': name, 'words': list(words)} for name, words in interests.TAXONOMY]}}      # 자동 완성(같은 말로도 찾는다)
+                'onboarding': str(raw_profile(user).get('onboarding') or ''), 'receive': receive_of(user),
+                'choices': PROFILE_CHOICES}
 
     async def profile_api(request: Request) -> Response:
-        """GET: 내 정보(기업 정보, 관심 분야 태그, 셈한 업력, 고를 수 있는 값). POST {company?, tags?}: 준 것을 검사해 저장한다.
-        company 는 통째로 바꾼다(비운 칸은 모름). tags 를 바꾸면 데일리 보고의 주제와 검색 조건의 분야도 같게 맞춘다."""
+        """GET: 내 정보(기업 정보, 관심 분야 태그, 셈한 업력, 첫 설문 상태, 받아 보기, 고를 수 있는 값). POST {company?, tags?, receive?, onboarding?}:
+        준 것을 검사해 저장한다. company 는 통째로 바꾼다(비운 칸은 모름). tags 를 바꾸면 데일리 보고의 주제와 검색 조건의 분야도 같게 맞춘다.
+        receive {time: "HH:MM" | ""(받지 않음), mail} 는 데일리 보고의 시각·멈춤·메일을, onboarding(done | later)은 첫 설문을 다시 띄울지를 정한다."""
         session = api_guard(request, write=request.method != 'GET')
         if isinstance(session, Response):
             return session
@@ -1789,10 +1860,19 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 return JSONResponse({'error': str(exc), 'field': exc.field}, status_code=400)
             if 'tags' in body and not isinstance(body['tags'], list):
                 return JSONResponse({'error': '관심 분야는 목록이어야 합니다.', 'field': 'tags'}, status_code=400)
+            if 'onboarding' in body and body['onboarding'] not in interests.ONBOARDING:
+                return JSONResponse({'error': '첫 설문 상태가 잘못되었습니다.', 'field': 'onboarding'}, status_code=400)
+            try:
+                receive = clean_receive(body.get('receive'))
+            except tasks.TaskError as exc:
+                return JSONResponse({'error': str(exc), 'field': 'receive'}, status_code=400)
             if company is not None:
                 keep_company(session.user, company)
             if 'tags' in body:
                 keep_tags(session.user, body['tags'])
+            keep_receive(session.user, receive)
+            if 'onboarding' in body:
+                keep_onboarding(session.user, body['onboarding'])
         return JSONResponse(profile_state(session.user))
 
     async def conversation_list(request: Request) -> Response:
@@ -2221,7 +2301,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         mine = database.tasks(user) if desk_on else []
         item = conversations.assistant(user) if desk_on else None
         return {'available': desk_on, 'conversation_id': item['id'] if item else '', 'updated': item['updated'] if item else 0,
-                'started': bool(mine or (item and item['messages'])), 'fields': interests.names(),      # started 가 거짓이면 화면이 첫 만남을 띄운다. fields: 관심 분야 자동 완성
+                'started': bool(mine or (item and item['messages'])), 'fields': interests.names(),      # fields: 관심 분야 자동 완성
+                'questionnaire': desk_on and interests.needs_questionnaire(raw_profile(user)),      # 참이면 에이전트 대화 끝에 첫 설문을 띄운다
                 'tasks': [tasks.shown(task, (user, task['id']) in running) for task in mine], 'max_tasks': briefing.max_tasks, 'time': briefing.time,
                 'notes': [{key: entry.get(key, '') for key in ('id', 'text', 'by', 'at')} for entry in notes_of(user)] if desk_on else [], 'max_notes': tasks.MAX_NOTES,
                 'today': today_of(user) if desk_on else None, 'checklists': checklists.summaries(user),
@@ -2230,9 +2311,12 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                                   if (task.get(key) or {}).get('status') == 'done'), default=0)}
 
     async def start_agent(user: str, body: dict[str, Any]) -> None:
-        """첫 만남: 지역(검색 조건)·관심 분야(태그)·기업 형태(내 정보)를 저장하고, 데일리 보고를 만들어(다시 부르면 고쳐) 첫 보고를 바로 시작한다.
-        관심 분야는 tags 로 받는다(예전 화면의 fields·extra 도 받는다). 고른 것은 검색 조건·내 정보로 모델에 가므로 메모로 따로 적지 않고,
-        예전 첫 만남이 적어 둔 메모 줄은 지운다(내 정보를 고친 뒤 메모와 어긋나지 않게)."""
+        """첫 설문의 "이대로 찾기": 기업 정보(company, 통째로)·관심 분야(태그)·찾을 지역(검색 조건)·받아 보기(receive)를 저장하고, 데일리 보고를
+        만들어(다시 부르면 고쳐) 첫 보고를 바로 시작한다. company 를 받으면 첫 설문을 끝낸 것으로 둔다(onboarding = done).
+        관심 분야는 tags 로 받는다(예전 화면의 fields·extra 도, 예전 첫 만남의 applicant 도 받는다). 고른 것은 검색 조건·내 정보로 모델에 가므로
+        메모로 따로 적지 않고, 예전 첫 만남이 적어 둔 메모 줄은 지운다(내 정보를 고친 뒤 메모와 어긋나지 않게)."""
+        company = interests.clean_company(body['company']) if isinstance(body.get('company'), dict) else None      # 틀린 값은 ProfileError(저장 전에)
+        receive = clean_receive(body.get('receive'))
         if isinstance(body.get('tags'), list):
             topics = interests.clean_tags(body['tags'])
         else:
@@ -2243,7 +2327,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                                    'nationwide': body.get('nationwide') is not False}, topics)
         places = '·'.join(chosen['region'])
         keep_conditions(user, chosen)
-        if 'applicant' in body:                                  # 기업 형태는 내 정보에 둔다(비우면 모름)
+        if company is not None:
+            keep_company(user, company)
+            keep_onboarding(user, 'done')
+        elif 'applicant' in body:                                # 예전 첫 만남: 기업 형태만(비우면 모름)
             keep_company(user, {**company_of(user), 'applicant': body['applicant'] if body['applicant'] in interests.APPLICANTS else ''})
         profile, notes = profile_of(user), notes_of(user)
         if profile.get('start_note'):
@@ -2251,7 +2338,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         topics = keep_tags(user, topics)
         daily = daily_of(user)
         task = tasks.clean({'title': tasks.DAILY_TITLE, 'what': tasks.daily_what(topics, places), 'topics': topics,
-                            'kind': tasks.DAILY, 'mail': mail_ok(user), 'paused': False, **({} if daily else {'time': briefing.time})}, daily, briefing.time)
+                            'kind': tasks.DAILY, 'mail': mail_ok(user), 'paused': False, **({} if daily else {'time': briefing.time}),
+                            **receive_changes(user, receive)}, daily, briefing.time)
         database.save_task(user, task)
         log.info('agent started user=%s topics=%d again=%s', user, len(topics), daily is not None)
         if (user, task['id']) not in running:
@@ -2275,7 +2363,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         """GET: 에이전트 대화의 id, 맡긴 일, 메모, 오늘 화면에 보일 것. POST {id, action, …}: 화면에서 하나를 다룬다 —
         일: run | pause | resume | delete | mail_on | mail_off | up | down(day 와 함께, 그날 결과에 대한 반응)
         메모: note_save(text, id 가 있으면 고치기) | note_delete
-        첫 만남: start(regions, nationwide, fields, extra, applicant)      데일리 보고의 주제: topic_remove(topic)
+        첫 설문: start(company, tags, regions, nationwide, receive — 예전 화면의 fields, extra, applicant 도)      데일리 보고의 주제: topic_remove(topic)
         지우기: message_delete(index) | clear(에이전트 대화의 글 모두) | reset(처음부터 다시)"""
         session = api_guard(request, write=request.method != 'GET')
         if isinstance(session, Response):
@@ -2294,6 +2382,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                     await start_agent(user, body)
                 except tasks.TaskError as exc:
                     return JSONResponse({'error': str(exc)}, status_code=400)
+                except interests.ProfileError as exc:
+                    return JSONResponse({'error': str(exc), 'field': exc.field}, status_code=400)
                 return JSONResponse(desk_state(user))
             if action == 'message_delete':
                 if not conversations.remove_message(user, conversations.assistant(user)['id'], body.get('index')):

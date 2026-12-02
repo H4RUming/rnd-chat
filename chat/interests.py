@@ -1,9 +1,13 @@
 """내 정보: 사용자가 한 번 적어 두는 기업 정보(company)와 관심 분야 태그(tags).
 
-- company: 소재지·기업 형태·설립일·상시근로자 수·최근 매출·업종·인증·대표자. 모두 고르지 않아도 된다(비어 있으면 모름).
+- company: 소재지·기업 형태·설립일·상시근로자·최근 매출·업종·주력 제품·기술·인증·대표자. 모두 고르지 않아도 된다(비어 있으면 모름).
+  상시근로자와 매출은 구간(EMPLOYEE_BANDS·REVENUE_BANDS 의 키)으로 둔다: 설문에서 구간을 고르고, 예전에 저장한 숫자나 update_profile 로
+  들은 숫자도 그 구간으로 옮긴다. 업종은 정해 둔 12가지(INDUSTRIES) 가운데 하나를 고르되, 예전에 적은 글도 그대로 읽는다.
   업력은 저장하지 않고 설립일에서 그날그날 셈한다. 예전에 검색 조건에 두던 신청 주체(conditions.applicant)는 읽을 때 기업 형태로 옮긴다.
 - tags: 관심 분야. 정해 둔 분야(TAXONOMY)는 검색어로 쓸 같은 말(동의어)이 붙어 있고, 목록에 없는 태그는 적힌 그대로 찾는다.
-  데일리 보고의 주제(topics)와 같은 것이다(web.py 가 둘을 맞춘다).
+  데일리 보고의 주제(topics)와 같은 것이다(web.py 가 둘을 맞춘다). 설문에서는 TAG_GROUPS 의 묶음으로 보인다.
+- 계정의 onboarding: 첫 설문을 어떻게 했는지(done = 고르고 찾기 시작, later = 나중에, 없음 = 아직). 없고 아는 기업 정보가 3개보다 적으면
+  에이전트 대화 끝에 설문을 띄운다(needs_questionnaire).
 - 모델에는 내 정보를 짧은 한국어로 알리고(note), 공고의 신청 자격을 이것과 대조해 "내 정보 기준" 칸을 쓰게 한다. 판단에 필요한 정보가
   비어 있는데 "가능"이라 쓴 줄은 답을 내보내기 전에 "확인 필요"로 바로잡는다(fix_judgements).
 - update_profile 도구: 질문 카드의 답처럼 사용자가 확인해 준 사실을 내 정보에 저장한다(다음에 다시 묻지 않게).
@@ -24,8 +28,21 @@ LEADERS = ('청년', '여성')                     # 대표자: 청년(만 39세
 NO_CERT, NO_LEADER = '없음', '해당 없음'        # 고르면 "목록의 것이 하나도 없다"(비워 두면 모름)
 LEADER_NAMES = {'청년': '청년(만 39세 이하)', '여성': '여성'}
 MAX_TAGS, TAG_CHARS = 20, 40                   # 태그 수와 길이(화면에서 직접 적는 태그는 20자까지. 에이전트가 더한 주제는 조금 길 수 있다)
-CITY_CHARS, INDUSTRY_CHARS = 20, 40
-MAX_EMPLOYEES, MAX_REVENUE = 1_000_000, 10_000_000      # 상시근로자 수(명), 최근 매출(억 원)
+CITY_CHARS, INDUSTRY_CHARS, PRODUCT_CHARS = 20, 40, 80
+MAX_EMPLOYEES, MAX_REVENUE = 1_000_000, 10_000_000      # 숫자로 들을 때의 상한: 상시근로자 수(명), 최근 매출(억 원)
+# 구간: (저장하는 키, 화면의 이름, 모델에 알리는 말). 숫자는 아래 경계로 구간을 정한다(경계값은 위 구간: 10억 → 10–50억)
+EMPLOYEE_BANDS: tuple[tuple[str, str, str], ...] = (
+    ('1', '1인', '1인'), ('2-4', '2–4명', '2~4명'), ('5-9', '5–9명', '5~9명'), ('10-49', '10–49명', '10~49명'),
+    ('50-99', '50–99명', '50~99명'), ('100-299', '100–299명', '100~299명'), ('300+', '300명 이상', '300명 이상'))
+REVENUE_BANDS: tuple[tuple[str, str, str], ...] = (
+    ('0', '매출 없음', '매출 없음'), ('<1', '1억 미만', '1억 원 미만'), ('1-10', '1–10억', '1억 원 이상 10억 원 미만'),
+    ('10-50', '10–50억', '10억 원 이상 50억 원 미만'), ('50-120', '50–120억', '50억 원 이상 120억 원 미만'), ('120+', '120억 이상', '120억 원 이상'))
+_EMPLOYEE_FLOORS = ((300, '300+'), (100, '100-299'), (50, '50-99'), (10, '10-49'), (5, '5-9'), (2, '2-4'), (0, '1'))
+_REVENUE_FLOORS = ((120, '120+'), (50, '50-120'), (10, '10-50'), (1, '1-10'), (1e-9, '<1'), (0, '0'))
+INDUSTRIES = ('제조업', '정보통신업(SW)', '전문·과학·기술 서비스', '도소매', '보건·의료', '농림어업', '건설', '운수·물류', '교육', '문화·콘텐츠',
+              '숙박·음식', '그 밖의 업종')
+ONBOARDING = ('done', 'later')                 # 첫 설문: 고르고 찾기 시작 | 나중에
+ASK_BELOW = 3                                  # 아는 기업 정보가 이만큼보다 적으면 설문을 띄운다
 
 # 관심 분야 → 검색어로 쓸 같은 말(검색 도구는 낱말 일치라 표기가 다른 자료가 빠진다). 뜻이 더 넓은 말은 넣지 않는다
 TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -90,8 +107,21 @@ TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 # 예전 첫 만남의 분야 이름 → 지금 분야(글자 그대로 찾으면 잘 맞지 않는 것만)
 ALIASES = {'AI·SW': '인공지능', '제조·소부장': '소재·부품·장비', 'AI': '인공지능', '소부장': '소재·부품·장비'}
+# 설문에서 관심 분야를 보이는 묶음(TAXONOMY 의 이름을 모두 한 번씩)
+TAG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('디지털', ('인공지능', '생성형 AI', '소프트웨어', '빅데이터', '클라우드', '사이버보안', '메타버스', '블록체인', '양자', '통신·네트워크', '사물인터넷')),
+    ('바이오·헬스', ('바이오', '제약·신약', '의료기기', '디지털헬스', '화장품·뷰티')),
+    ('모빌리티·제조', ('미래 모빌리티', '자율주행', '전기차', '자동차부품', '반도체', '디스플레이', '이차전지', '로봇', '드론', '우주항공', '스마트제조',
+                  '소재·부품·장비', '기계·장비', '조선·해양플랜트', '방산')),
+    ('에너지·환경', ('수소', '신재생에너지', '에너지효율', '탄소중립', '자원순환', '원자력', '재난안전')),
+    ('농식품·생활', ('식품', '농식품', '스마트팜', '축산', '산림', '해양수산', '패션·섬유')),
+    ('문화·서비스', ('콘텐츠', '게임', '문화예술', '관광', '스포츠', '에듀테크', '핀테크', '전자상거래', '물류·유통', '스마트시티·건설')),
+    ('사업 단계', ('창업', '수출·해외진출', '사회적경제')),
+)
+# 신청 자격과 대조하는 기업 정보(gaps 가 비어 있는 것을 알리는 항목). 주력 제품·기술은 글자로 대조할 수 없어 따로 둔다(PRODUCT)
 FACTS = {'region': '소재지', 'applicant': '기업 형태', 'founded': '설립일', 'employees': '상시근로자 수', 'revenue': '최근 매출',
          'industry': '업종', 'certs': '인증·보유', 'leader': '대표자'}
+PRODUCT = '주력 제품·기술'
 
 
 def same(text: str) -> str:
@@ -144,7 +174,9 @@ class ProfileError(ValueError):
         self.field = field
 
 
-EMPTY: dict[str, Any] = {'region': '', 'city': '', 'applicant': '', 'founded': '', 'employees': None, 'revenue': None, 'industry': '', 'certs': [], 'leader': []}
+EMPTY: dict[str, Any] = {'region': '', 'city': '', 'applicant': '', 'founded': '', 'employees': '', 'revenue': '', 'industry': '', 'product': '',
+                         'certs': [], 'leader': []}
+LABELS = {**FACTS, 'city': '시군', 'product': PRODUCT}
 
 
 def _short(value: Any, limit: int) -> str:
@@ -169,22 +201,61 @@ def _founded(value: Any, today: date) -> str:
     return moment.isoformat() if found[3] else moment.isoformat()[:7]
 
 
-def _number(value: Any, field: str, limit: float, whole: bool) -> int | float | None:
-    if value in (None, ''):
-        return None
+_BANDS = {'employees': EMPLOYEE_BANDS, 'revenue': REVENUE_BANDS}
+_FLOORS = {'employees': _EMPLOYEE_FLOORS, 'revenue': _REVENUE_FLOORS}
+_UNKNOWN = {'', '모름', '알 수 없음', '미상', 'unknown'}
+
+
+def _dash(text: str) -> str:
+    """구간 이름을 견줄 모양: 띄어쓰기를 빼고 물결·대시를 '-' 로(2~4명 · 2–4명 · 2-4명)."""
+    return re.sub(r'[~–—−]', '-', re.sub(r'\s+', '', text))
+
+
+def _band(value: Any, field: str) -> str:
+    """상시근로자·최근 매출을 구간 키로. 구간 키나 이름(10–49명, 1–10억)을 받고, 숫자(12, "12명", "3.5억")는 그 숫자가 드는 구간으로 옮긴다.
+    상시근로자는 명, 매출은 억 원 단위. 비었거나 "모름"이면 ''."""
+    if value is None:
+        return ''
     if isinstance(value, bool):
-        raise ProfileError(field, f'{FACTS[field]}는 숫자여야 합니다.')
-    try:
-        number = float(str(value).replace(',', '').strip())
-    except ValueError:
-        raise ProfileError(field, f'{FACTS[field]}는 숫자여야 합니다.') from None
-    if not 0 <= number <= limit or number != number:
+        raise ProfileError(field, f'{FACTS[field]}는 구간이나 숫자여야 합니다.')
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.lower() in _UNKNOWN:
+            return ''
+        for key, name, said in _BANDS[field]:
+            if _dash(text) in (key, _dash(name), _dash(said)):
+                return key
+        found = re.fullmatch(r'(-?[\d,]+(?:\.\d+)?)\s*(?:명|인|억\s*원?|억)?', text)
+        if not found:
+            names = ', '.join(name for _, name, _ in _BANDS[field])
+            raise ProfileError(field, f'{FACTS[field]}는 {names} 가운데 하나이거나 숫자여야 합니다.')
+        number = float(found[1].replace(',', ''))
+    else:
+        raise ProfileError(field, f'{FACTS[field]}는 구간이나 숫자여야 합니다.')
+    limit = MAX_EMPLOYEES if field == 'employees' else MAX_REVENUE
+    if number != number or not 0 <= number <= limit:
         raise ProfileError(field, f'{FACTS[field]}는 0부터 {limit:,.0f}까지만 됩니다.')
-    if whole:
-        if number != int(number):
-            raise ProfileError(field, f'{FACTS[field]}는 정수여야 합니다.')
-        return int(number)
-    return round(number, 2)
+    if field == 'employees' and number != int(number):
+        raise ProfileError(field, f'{FACTS[field]}는 정수여야 합니다.')
+    return next(key for floor, key in _FLOORS[field] if number >= floor)
+
+
+def band_name(field: str, key: Any) -> str:
+    """구간 키 → 화면의 이름(10–49명). 모르는 키면 빈 글."""
+    return next((name for band, name, _ in _BANDS.get(field, ()) if band == key), '')
+
+
+def band_said(field: str, key: Any) -> str:
+    """구간 키 → 모델에 알리는 말(1억 원 이상 10억 원 미만)."""
+    return next((said for band, _, said in _BANDS.get(field, ()) if band == key), '')
+
+
+def _industry(value: Any) -> str:
+    """업종: 정해 둔 12가지와 같으면 그 이름으로, 아니면 적힌 글 그대로(예전에 자유롭게 적은 것)."""
+    text = _short(value, INDUSTRY_CHARS)
+    return next((name for name in INDUSTRIES if same(name) == same(text)), text)
 
 
 def _choices(value: Any, allowed: tuple[str, ...], none: str, field: str, strict: bool) -> list[str]:
@@ -225,9 +296,10 @@ def clean_company(raw: Any, strict: bool = True, today: date | None = None) -> d
         raise ProfileError('applicant', f'기업 형태는 {", ".join(APPLICANTS)} 가운데 하나입니다.')
     company['applicant'] = applicant if applicant in APPLICANTS else ''
     pick('founded', lambda: _founded(raw.get('founded'), today))
-    pick('employees', lambda: _number(raw.get('employees'), 'employees', MAX_EMPLOYEES, True))
-    pick('revenue', lambda: _number(raw.get('revenue'), 'revenue', MAX_REVENUE, False))
-    company['industry'] = _short(raw.get('industry'), INDUSTRY_CHARS)
+    pick('employees', lambda: _band(raw.get('employees'), 'employees'))
+    pick('revenue', lambda: _band(raw.get('revenue'), 'revenue'))
+    company['industry'] = _industry(raw.get('industry'))
+    company['product'] = _short(raw.get('product'), PRODUCT_CHARS)
     pick('certs', lambda: _choices(raw.get('certs'), CERTS, NO_CERT, 'certs', strict))
     pick('leader', lambda: _choices(raw.get('leader'), LEADERS, NO_LEADER, 'leader', strict))
     return company
@@ -269,6 +341,17 @@ def gaps(company: dict[str, Any]) -> list[str]:
     return [key for key in FACTS if key not in skip and company.get(key) in ('', None, [])]
 
 
+def known(company: dict[str, Any]) -> int:
+    """아는(적어 둔) 기업 정보 항목 수(FACTS 가운데). 설문을 띄울지, 메일에 "회사 정보 고르기"를 붙일지 정할 때 쓴다."""
+    return sum(company.get(key) not in ('', None, []) for key in FACTS)
+
+
+def needs_questionnaire(profile: dict[str, Any]) -> bool:
+    """에이전트 대화 끝에 첫 설문을 띄울지: 설문을 끝내거나 미룬 적이 없고(onboarding), 아는 기업 정보가 ASK_BELOW 개보다 적다.
+    새 계정과, 기업 정보가 거의 빈 예전 계정 모두 한 번 보게 된다."""
+    return profile.get('onboarding') not in ONBOARDING and known(company_of(profile)) < ASK_BELOW
+
+
 def facts(company: dict[str, Any], today: date | None = None) -> list[str]:
     """내 정보를 한 줄씩(비어 있는 것은 빼고)."""
     lines = []
@@ -278,12 +361,14 @@ def facts(company: dict[str, Any], today: date | None = None) -> list[str]:
         lines.append(f'기업 형태: {company["applicant"]}')
     if company['founded']:
         lines.append(age_text(company['founded'], today))
-    if company['employees'] is not None:
-        lines.append(f'상시근로자: {company["employees"]:,}명')
-    if company['revenue'] is not None:
-        lines.append(f'최근 매출: {company["revenue"]:g}억 원')
+    if band_said('employees', company['employees']):
+        lines.append(f'상시근로자: {band_said("employees", company["employees"])}')
+    if band_said('revenue', company['revenue']):
+        lines.append(f'최근 매출: {band_said("revenue", company["revenue"])}')
     if company['industry']:
         lines.append(f'업종: {company["industry"]}')
+    if company.get('product'):
+        lines.append(f'{PRODUCT}: {company["product"]}')
     if company['certs']:
         lines.append('인증·보유: ' + ('없음(아래 목록의 것 모두 없음)' if company['certs'] == [NO_CERT] else
                                      ', '.join(company['certs']) + ' (그 밖의 인증·보유는 없음)'))
@@ -304,7 +389,7 @@ def note(company: dict[str, Any], tags: list[str] | None = None, today: date | N
     lines = facts(company, today)
     if not lines:
         return ''
-    missing = [FACTS[key] for key in gaps(company)]
+    missing = [FACTS[key] for key in gaps(company)] + ([] if company.get('product') else [PRODUCT])
     listing = '\n'.join(f'- {line}' for line in lines)
     if tags:
         listing += f'\n- 관심 분야: {", ".join(tags)}'
@@ -318,8 +403,11 @@ def note(company: dict[str, Any], tags: list[str] | None = None, today: date | N
   이유를 30자 안팎으로 붙입니다(예: "가능 — 춘천 소재·중소기업·업력 4년", "불가 — 예비창업자 전용", "확인 필요 — 매출 미입력"). 불가인 공고도 표에서 빼지 않습니다.
 - 발췌의 공고마다 붙은 my_info_check 는 코드가 자격 글을 위 정보와 글자로 맞춰 본 결과입니다(충족 · 어긋남 · 미입력). 충족으로 나온 항목은 확인 필요의
   이유로 쓰지 않습니다(예: 춘천 회사에 "춘천·강릉 소재" 조건은 충족). 글자로만 맞춘 것이라 발췌 글과 다르면 발췌를 따릅니다.
-- 판정은 위 정보의 항목(소재지·기업 형태·업력·상시근로자·매출·업종·인증·대표자)으로 따질 수 있는 조건만 봅니다. 그런 조건이 모두 충족이면 "가능"입니다.
-  사업 내용에 관한 조건(AI 도입 수요, 수출 계획, 과제 주제처럼 위 정보에 없는 것)은 판정을 미루는 이유가 아니라 덧붙임입니다(예: "가능 — 강원 소재·중소기업, AI 도입 과제 필요").
+- 판정은 위 정보의 항목(소재지·기업 형태·업력·상시근로자·매출·업종·주력 제품·기술·인증·대표자)으로 따질 수 있는 조건만 봅니다. 그런 조건이 모두 충족이면 "가능"입니다.
+  상시근로자·매출은 구간으로 적혀 있습니다: 기준이 구간 안에 걸려 정할 수 없으면(예: 10~49명인데 "30인 이상") "확인 필요"입니다.
+- 공고가 대상 기업의 제품·기술을 정해 두면(예: "AI 의료기기 제조 기업", "슬립테크 기업", "의료로봇 개발 기업") 위의 주력 제품·기술과 대조합니다.
+  맞으면 충족, 분명히 다른 분야면 불가, 애매하면 확인 필요입니다. 주력 제품·기술이 비어 있으면 그런 조건은 "확인 필요 — 주력 제품·기술 미입력"으로 적습니다.
+  그 밖의 사업 내용에 관한 조건(AI 도입 수요, 수출 계획, 과제 주제처럼 위 정보에 없는 것)은 판정을 미루는 이유가 아니라 덧붙임입니다(예: "가능 — 강원 소재·중소기업, AI 도입 과제 필요").
 - "확인 필요"는 판단에 필요한 항목이 비어 있거나 위 정보만으로 정할 수 없을 때만 씁니다(예: 업종이 비어 있는데 제조업만 받음 → "확인 필요 — 업종 미입력").
   비어 있는 항목을 짐작으로 채우지 않고, 신청 자격에 없는 조건을 이유로 만들지 않습니다.
 - 업력 조건(창업 n년 이내·미만 등)은 위의 업력으로 따집니다(업력이 n년보다 짧으면 충족). 인증·보유와 대표자는 적힌 것만 해당하고 나머지는 해당하지 않는 것으로 봅니다.
@@ -344,7 +432,8 @@ _NEEDS = {
     'revenue': re.compile(r'매출'),
     'industry': re.compile(r'업종|제조\s*(?:업|기업|업체|분야)|KSIC|표준산업분류|업태'),
     'certs': re.compile(r'벤처|이노비즈|메인비즈|기업\s*부설\s*연구소|연구\s*전담\s*부서|여성\s*기업|장애인\s*기업|사회적\s*기업|특허'),
-    'leader': re.compile(r'청년|만\s*\d+\s*세|여성\s*대표|대표자?\s*(?:가|의|는)?\s*여성'),
+    # "청년기업의 경우 … 추가 제출"처럼 해당할 때만 붙는 말은 대표자 조건이 아니다(실측: 데일리 보고에서 가능 → 대표자 미입력으로 잘못 낮춤)
+    'leader': re.compile(r'청년(?!\s*(?:기업|창업자|대표자?)?\s*(?:의|은|는|인)\s*경우)|만\s*\d+\s*세|여성\s*대표|대표자?\s*(?:가|의|는)?\s*여성'),
 }
 _ROW = re.compile(r'^\s*\|.*\|\s*$')
 _RULE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$')
@@ -379,6 +468,7 @@ def age_check(requirement: str, founded: str, today: date | None = None) -> bool
 def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, Any] | None = None, today: date | None = None) -> tuple[str, int]:
     """표의 "내 정보 기준" 칸을 내 정보와 기계적으로 맞춘다. 바꾼 줄 수를 함께 돌려준다. missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
     - "가능"인데 그 줄의 신청 자격이나 이유가 비어 있는 항목에 기대면 "확인 필요 — ○○ 미입력"(모르는 사실로 가능이라 하지 않는다).
+    - 공고가 제품·기술을 정해 두었는데(의료기기 제조기업 등) 주력 제품·기술이 비어 있으면 "가능"을 "확인 필요 — 주력 제품·기술 미입력"으로.
     - 업력 조건은 설립일로 셈해 본다: 조건을 못 채우는데 "가능"이거나, 채우는데 업력을 이유로 "불가"라 했으면 "확인 필요"로 낮추고 셈한 업력을 적는다
       (실측: 업력 4년 9개월인데 "불가 — 창업 7년 미만(업력 4년 9개월)"). 코드는 가능·불가를 단정하지 않는다(다른 조건은 모른다)."""
     if missing is None or '|' not in (answer or ''):
@@ -436,6 +526,8 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
             cells[judge] = f'확인 필요 — 업력 조건 확인({span})'
         elif possible and against:                       # 코드가 맞춰 보니 어긋나는 조건이 있다(예: 대구 소재 조건인데 가능)
             cells[judge] = f'확인 필요 — {"·".join(against[:2])}'
+        elif possible and company is not None and not company.get('product') and _PRODUCT_RULE.search(requirement + ' ' + cells[judge].split('—')[-1]):
+            cells[judge] = f'확인 필요 — {PRODUCT} 미입력'      # 제품·기술 조건인데 주력 제품·기술을 모른다(실측: 의료기기·슬립테크 조건)
         elif impossible and _BONUS.search(cells[judge].split('—')[-1]) and not _LIMITED.search(cells[judge].split('—')[-1]):
             # 실측: "충청권 소재 가점"인데 "불가 — 충청권 소재 우대(강원 소재)". 우대·가점은 신청을 막지 않는다
             cells[judge] = '확인 필요 — 지역·조건 우대(가점)는 신청 제한이 아님, 다른 자격 확인'
@@ -452,6 +544,11 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
     return '\n'.join(lines), fixed
 
 
+_STAGE_WORDS = {word for name, words in TAXONOMY if name in dict(TAG_GROUPS)['사업 단계'] for word in (name, *words)}
+_PRODUCT_WORDS = sorted({word for name, words in TAXONOMY for word in (name, *words) if word not in _STAGE_WORDS} | {'슬립테크', '푸드테크', '의료로봇', '디지털치료제'},
+                        key=len, reverse=True)
+# 공고가 대상 기업의 제품·기술을 정해 둔 조건(예: "의료기기 제조기업", "슬립테크 기업", "로봇 개발 업체"). 주력 제품·기술을 모르면 "가능"이라 쓸 수 없다
+_PRODUCT_RULE = re.compile('(?:' + '|'.join(re.escape(word) for word in _PRODUCT_WORDS) + r')\s*(?:제품\s*)?(?:제조|개발|생산|서비스|솔루션|분야|관련)?\s*(?:기업|업체|스타트업)')
 _BONUS = re.compile(r'우대|가점|가산')
 _LIMITED = re.compile(r'대상|한정|전용|만\s|제한|소재\s*(?:기업|법인)')
 _CITES_PLACE = re.compile(rf'소재|지역|관내|본사|주소|{_REGION_WORDS}')
@@ -498,9 +595,10 @@ def _value(company: dict[str, Any], key: str, today: date | None = None) -> str:
     if key == 'founded':
         return age_text(value, today).split('(')[0]
     if key == 'employees':
-        return f'{value:,}명'
+        return band_name('employees', value)
     if key == 'revenue':
-        return f'{value:g}억 원'
+        name = band_name('revenue', value)                 # 1–10억 원 · 1억 원 미만 · 매출 없음
+        return name + ' 원' if name.endswith('억') else name.replace('억 ', '억 원 ')
     if key == 'region':
         return ' '.join(part for part in (value, company.get('city')) if part)
     if isinstance(value, list):
@@ -551,16 +649,18 @@ SPEC = {'type': 'function', 'function': {
 - region: 소재지 시도({", ".join(REGIONS)}). city: 시·군·구(예: "춘천").
 - applicant: 기업 형태({", ".join(APPLICANTS)}).
 - founded: 설립일 "YYYY-MM-DD" 또는 달까지만 알면 "YYYY-MM". 업력은 여기서 셈하므로 업력만 들었으면 저장하지 않는다.
-- employees: 상시근로자 수(명, 정수). revenue: 최근 매출(억 원).
-- industry: 업종(짧게, 예: "소프트웨어 개발", "식품 제조").
+- employees: 상시근로자. 구간({", ".join(name for _, name, _ in EMPLOYEE_BANDS)}) 가운데 하나, 또는 들은 수(명, 예: 12). 저장은 구간으로 한다.
+- revenue: 최근 매출. 구간({", ".join(name for _, name, _ in REVENUE_BANDS)}) 가운데 하나, 또는 들은 금액(억 원, 예: 3.5). 저장은 구간으로 한다.
+- industry: 업종. {", ".join(INDUSTRIES)} 가운데 가장 가까운 하나.
+- product: 주력 제품·기술 한 줄({PRODUCT_CHARS}자 이내, 예: "AI 기반 수면무호흡 진단 SW", "식품용 포장재 제조"). 공고의 제품·기술 조건을 대조하는 데 쓴다.
 - certs: 보유한 인증·자격의 전체 목록({", ".join(CERTS)}). 하나도 없으면 ["{NO_CERT}"].
 - leader: 대표자에 해당하는 것의 전체 목록(청년 = 만 39세 이하, 여성). 둘 다 아니면 ["{NO_LEADER}"].''',
     'parameters': {'type': 'object', 'properties': {
         'region': {'type': 'string', 'enum': list(REGIONS)}, 'city': {'type': 'string'},
         'applicant': {'type': 'string', 'enum': list(APPLICANTS)},
         'founded': {'type': 'string', 'description': '"YYYY-MM-DD" 또는 "YYYY-MM"'},
-        'employees': {'type': 'integer'}, 'revenue': {'type': 'number', 'description': '억 원'},
-        'industry': {'type': 'string'},
+        'employees': {'type': 'string', 'description': '구간 이름 또는 수(명)'}, 'revenue': {'type': 'string', 'description': '구간 이름 또는 금액(억 원)'},
+        'industry': {'type': 'string', 'enum': list(INDUSTRIES)}, 'product': {'type': 'string'},
         'certs': {'type': 'array', 'items': {'type': 'string', 'enum': [*CERTS, NO_CERT]}},
         'leader': {'type': 'array', 'items': {'type': 'string', 'enum': [*LEADERS, NO_LEADER]}}}}}}
 
@@ -579,12 +679,13 @@ def update(arguments: dict[str, Any], load: Callable[[], dict[str, Any]], save: 
     except ProfileError as exc:
         return ToolResult(f'{exc} 고쳐서 다시 호출하세요.', is_error=True)
     save(company)
-    saved = [FACTS.get(key, '시군') for key in given]
+    saved = [LABELS[key] for key in given]
     result = {'saved': saved, 'profile': facts(company, today), 'missing': [FACTS[key] for key in gaps(company)],
               'note': '내 정보에 저장했습니다. 다음 질문부터 이 정보로 신청 자격을 판단합니다.'}
     return ToolResult(json.dumps(result, ensure_ascii=False), summary={'profile': ', '.join(saved)})
 
 
-__all__ = ['REGIONS', 'APPLICANTS', 'CERTS', 'LEADERS', 'NO_CERT', 'NO_LEADER', 'TAXONOMY', 'MAX_TAGS', 'TAG_CHARS', 'FACTS', 'NAME', 'SPEC',
+__all__ = ['REGIONS', 'APPLICANTS', 'CERTS', 'LEADERS', 'NO_CERT', 'NO_LEADER', 'TAXONOMY', 'TAG_GROUPS', 'MAX_TAGS', 'TAG_CHARS', 'FACTS', 'PRODUCT',
+           'EMPLOYEE_BANDS', 'REVENUE_BANDS', 'INDUSTRIES', 'ONBOARDING', 'NAME', 'SPEC', 'band_name', 'band_said', 'known', 'needs_questionnaire',
            'ProfileError', 'same', 'names', 'canonical', 'clean_tags', 'query_words', 'clean_company', 'company_of', 'age', 'age_text', 'gaps',
            'facts', 'summary', 'note', 'unknown_needs', 'age_check', 'fix_judgements', 'common_gap', 'ask_note', 'profile_state', 'update']

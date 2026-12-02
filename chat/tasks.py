@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta
 import json
 import re
@@ -19,7 +20,7 @@ import secrets
 import time
 from typing import Any, Awaitable, Callable
 
-from . import interests
+from . import interests, mailer
 from .tools import ToolResult
 
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
@@ -34,6 +35,8 @@ STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added') 
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
+NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '내용 요약', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다)
+NOTICE_HEADER = '| ' + ' | '.join(NOTICE_COLUMNS) + ' |'
 MAX_TOPICS, TOPIC_CHARS = interests.MAX_TAGS, interests.TAG_CHARS      # 데일리 보고가 챙겨 보는 주제의 수와 길이(= 내 정보의 관심 분야 태그)
 
 SPECS = [
@@ -278,9 +281,10 @@ _SECTION = re.compile(r'^\s*(?:#{1,6}\s*|\*\*)\s*(?:\d+[.)]\s*)?(.+?)\s*(?:\*\*)
 
 
 def tally(answer: str) -> dict[str, int]:
-    """데일리 보고의 부분별 공고 수(표의 줄 수). {'마감': n, '새 공고': n, '접수 중': n} 가운데 찾은 것만."""
+    """데일리 보고의 부분별 공고 수(공고 표의 줄 수). {'마감': n, '새 공고': n, '접수 중': n} 가운데 찾은 것만.
+    공고 표(머리글에 공고명과 마감이 있는 표)만 센다(같은 부분 아래 다른 표가 있어도 공고 수에 넣지 않는다)."""
     counts: dict[str, int] = {}
-    current = ''
+    current, table = '', None                           # table: 지금 읽는 표가 공고 표인지(None 이면 표 밖)
     for line in (answer or '').split('\n'):
         stripped = line.strip()
         heading = _SECTION.match(stripped) if (stripped.startswith('#') or (stripped.startswith('**') and stripped.rstrip().endswith('**'))) else None
@@ -289,10 +293,19 @@ def tally(answer: str) -> dict[str, int]:
             current = '마감' if '마감' in title else '새 공고' if '새' in title else '접수 중' if '신청할 수 있는' in title or '접수' in title else ''
             if current:
                 counts.setdefault(current, 0)
+            table = None
             continue
-        if current and stripped.startswith('|') and not re.fullmatch(r'\|?[\s:|-]+\|?', stripped):
+        if not stripped.startswith('|'):
+            table = None
+            continue
+        if re.fullmatch(r'\|?[\s:|-]+\|?', stripped):
+            continue
+        if table is None:                               # 표의 첫 줄은 머리글
+            table = mailer.notice_columns([cell.strip() for cell in stripped.strip('|').split('|')]) is not None
+            continue
+        if current and table:
             counts[current] += 1
-    return {key: max(0, value - 1) for key, value in counts.items()}      # 표마다 첫 줄은 머리글
+    return counts
 
 
 def subject(task: dict[str, Any], day: str, answer: str) -> str:
@@ -364,7 +377,19 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 쓰는 법:
 - 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 건수 확인 문장("확인한 N건 가운데 …")은 이 보고에서는 쓰지 않습니다.
 - 그 아래에 부분마다 굵은 제목("**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**챙길 일**")을 달고 표로 정리합니다.
-  공고 표의 칸: 공고명 · 지역 · 신청 마감 · 신청 자격(공고문 요약) · 내 정보 기준(가능 / 확인 필요 — 이유). 내 정보가 비어 있으면 마지막 칸 대신 소관.
+  공고 표의 칸은 이 다섯 개를 이 차례로 씁니다(내 정보가 비어 있어도 같습니다): {NOTICE_HEADER}
+  - 공고명: 공고 제목을 글자 그대로 적고 끝에 출처 번호(예: [3])를 붙입니다.
+  - 지역: 공고의 대상 지역(전국 공고면 "전국").
+  - 신청 마감: 접수 마감일을 YYYY-MM-DD 로만 적습니다(남은 날수는 적지 않습니다). 마감일이 없는 공고는 "상시".
+  - 내용 요약: 무엇을 누구에게 지원하는지 한 문장(40자 안팎, 예: "강원 중소기업의 AI 솔루션 도입비를 기업당 최대 5천만 원 지원").
+    get_history_requirements 발췌(support·eligibility)에 적힌 대로 줄여 쓰고, 발췌에 없는 금액·대상·조건은 쓰지 않습니다.
+    금액은 공고문의 단위 그대로 옮깁니다(예: "10,000천원"은 그대로 적거나 "1천만 원"으로. 천원 단위를 만 원으로 바꾸다 10배 틀리기 쉽습니다).
+    발췌에 지원 내용이 없으면 사업개요에서 옮기고, 그것도 없으면 "지원 내용 공고문 확인 필요"라고 적습니다.
+  - 내 조건: 가능 / 확인 필요 / 불가 가운데 하나로 시작해 " — 이유"를 붙입니다(예: "가능 — 강원 소재·중소기업", "확인 필요 — 업종 미입력").
+    판정하는 법은 내 정보 안내를 따릅니다(그 안내가 "내 정보 기준" 칸이라 부르는 것이 이 칸입니다). 내 정보가 비어 있거나 판정에 필요한 항목을
+    모르면 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 30자 안팎으로 적습니다(예: "확인 필요 — 강원 소재 중소기업 대상").
+    내 정보가 비어 있다는 안내나 정보를 알려 달라는 말은 따로 쓰지 않습니다(메일에 회사 정보를 고르는 단추가 따로 붙습니다).
+- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 내용 요약과 내 조건을 그 발췌대로 씁니다.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
 - 인사, 맺음말, 되묻기는 쓰지 않습니다.'''
@@ -431,6 +456,262 @@ def nothing_new(task: dict[str, Any], answer: str, cited: list[str]) -> bool:
 def remember(task: dict[str, Any], cited: list[str]) -> list[str]:
     """이번에 보여 준 자료를 더한 "이미 보여 준 자료" 목록(오래된 것부터 밀려난다)."""
     return list(dict.fromkeys([*(task.get('seen') or []), *cited]))[-MAX_SEEN:]
+
+
+# ── 데일리 보고의 공고 표를 원자료와 맞추기 ──────────────────────────
+# 모델이 쓴 표를 그대로 믿지 않는다: 마감일은 출처(자료 서버의 접수 기간)대로, 내 조건은 공고문 발췌로 한 번 더 맞추고(interests.fix_judgements),
+# 내용 요약의 금액·비율이 발췌에 없으면 그 말만 뺀다(지어낸 숫자를 싣지 않는다).
+REQUIREMENTS = 'get_history_requirements'
+REQUIREMENTS_BATCH = 30
+_PBLN = re.compile(r'PBLN_\d{6,20}')
+_TABLE_ROW = re.compile(r'^\s*\|.*\|\s*$')
+_TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$')
+_UNITS = {'조': 10 ** 12, '억': 10 ** 8, '천만': 10 ** 7, '백만': 10 ** 6, '만': 10 ** 4, '천': 10 ** 3}
+_MONEY = re.compile(r'(?:\d+(?:,\d{3})*(?:\.\d+)?\s*(?:조|억|천만|백만|만|천)\s*)+(?:\d+(?:,\d{3})*\s*)?원?|\d+(?:,\d{3})*\s*원')
+_MONEY_PART = re.compile(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(조|억|천만|백만|만|천)?')
+_PERCENT = re.compile(r'(\d+(?:\.\d+)?)\s*%')
+_AROUND = (r'(?:(?:기업|과제|업체|팀|건|개사|인|컨소시엄)당\s*|\d+\s*개\s*(?:기업|사)\s*|연간?\s*|총\s*|최대\s*|최고\s*|약\s*'
+           r'|(?:정부\s*)?(?:사업비|지원금|지원\s*금액|지원\s*한도|출연금|국비)\s*[:：]?\s*)*')      # 뺄 금액 앞에 붙은 말(함께 뺀다)
+_AFTER = r'(?:\s*(?:이내|이하|내외|한도|까지|수준|상당))*'
+
+
+def _cells(row: str) -> list[str]:
+    return [cell.strip() for cell in row.strip().strip('|').split('|')]
+
+
+def _money(text: str) -> set[int]:
+    """글에 나온 금액(원). 단위(억·만 …)나 "원"이 붙은 수만 금액으로 본다("3천" 처럼 단위가 천뿐이고 원이 없으면 뺀다)."""
+    values = set()
+    for found in _MONEY.finditer(text or ''):
+        expression = found.group(0)
+        units = _MONEY_PART.findall(expression)
+        if not expression.rstrip().endswith('원') and all(unit in ('', '천') for _, unit in units):
+            continue
+        total = 0.0
+        for number, unit in units:
+            total += float(number.replace(',', '')) * _UNITS.get(unit, 1)
+        values.add(round(total))
+    return values
+
+
+def _unbacked(summary: str, backing: str) -> str:
+    """내용 요약에서 근거 글(backing)에 없는 금액·비율을 뺀 글. 뺄 것이 없으면 그대로. 뺀 말이 괄호 안에 있었고 남은 말이 짧으면
+    (예: "(1개사 최대 2억 원)") 괄호째 뺀다."""
+    known_money, known_rate = _money(backing), {float(rate) for rate in _PERCENT.findall(backing or '')}
+    text = summary
+    for found in list(_MONEY.finditer(summary)):
+        value = _money(found.group(0))
+        if value and not value <= known_money:
+            text = re.sub(_AROUND + re.escape(found.group(0).strip()) + _AFTER, '\x00', text)
+    for rate in _PERCENT.findall(summary):
+        if float(rate) not in known_rate:
+            text = re.sub(_AROUND + re.escape(rate) + r'\s*%' + _AFTER, '\x00', text)
+    if text == summary:
+        return summary
+
+    def bracket(match: re.Match) -> str:
+        inside = match.group(1)
+        if '\x00' not in inside:
+            return match.group(0)
+        rest = re.sub(r'[\x00\s,·/~-]+', ' ', inside).strip()
+        return '' if len(rest.replace(' ', '')) <= 5 else f'({rest})'
+    text = re.sub(r'\(([^()]*)\)', bracket, text).replace('\x00', ' ')
+    text = re.sub(r',\s*\(', ' (', re.sub(r'\s+([,.)])', r'\1', re.sub(r'\s{2,}', ' ', text))).strip(' ,·')
+    return text if len(re.sub(r'\W', '', text)) >= 4 else '지원 내용 공고문 확인 필요'
+
+
+SUMMARY_CHARS, SUMMARY_MAX = 70, 110                       # 내용 요약: 이보다 길면 쉼표로 나뉜 앞 대목만(금액이 든 대목은 SUMMARY_MAX 까지 남긴다)
+REASON_CHARS = 60                                        # 내 조건의 이유도 같게
+_EXCLUSION = re.compile(r'제외|불가|우선|제한|예외')
+
+
+def short_summary(text: str, limit: int = SUMMARY_CHARS, money_limit: int = 0) -> str:
+    """요약·이유를 짧게: 괄호 밖의 쉼표로 나눈 대목을 앞에서부터 limit 자까지 남긴다(첫 대목은 늘 남긴다). money_limit 를 주면
+    금액·비율이 든 대목은 그 길이까지 남기고, 제외·우선 같은 조건 대목은 뺀다. 실측: 표 점검(RECHECK)이 빠진 조건을 요약 칸에 더해
+    "…지원, 펫 영양제·간식…, 상호출자제한기업집단 제외"처럼 150자를 넘겼다(자격 조건은 내 조건 칸이 맡는다).
+    글을 지어 넣지 않고 대목을 덜어 낼 뿐이라 뜻이 바뀌지 않는다. 수 안의 쉼표(16,000)에서는 나누지 않는다."""
+    text = ' '.join(str(text or '').split())
+    if len(text) <= limit:
+        return text
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(text):
+        depth += 1 if char in '([' else -1 if char in ')]' and depth else 0
+        if char in ',;' and depth == 0 and not (text[at - 1:at].isdigit() and text[at + 1:at + 2].isdigit()):
+            parts.append(text[start:at].strip())
+            start = at + 1
+    parts.append(text[start:].strip())
+    kept = parts[0]
+    for part in parts[1:]:
+        priced = bool(money_limit) and bool(_money(part) or _PERCENT.search(part)) and not _EXCLUSION.search(part)
+        if len(kept) + 2 + len(part) <= (money_limit if priced else limit) and not (money_limit and _EXCLUSION.search(part)):
+            kept += ', ' + part
+        elif not money_limit:                            # 이유는 앞에서부터 차례대로만(가운데를 건너뛰지 않는다)
+            break
+    return kept
+
+
+def _source_end(item: dict[str, Any] | None, excerpt: dict[str, Any] | None) -> str:
+    """출처가 알려 주는 접수 마감일(YYYY-MM-DD). 출처 카드의 "접수"는 시작 ~ 마감이라 둘 다 있을 때만 마감으로 읽는다."""
+    found = re.fullmatch(r'\s*(20\d{2}-\d{2}-\d{2})', str((excerpt or {}).get('application_end') or ''))
+    if found:
+        return found[1]
+    facts = {label: text for label, text in (item or {}).get('facts') or [] if isinstance(label, str)}
+    window = str(facts.get('접수') or '')
+    if '~' in window:
+        found = re.search(r'(20\d{2}-\d{2}-\d{2})\s*$', window)
+        if found:
+            return found[1]
+    return ''
+
+
+def _row_source(cells: list[str], items: dict[int, dict[str, Any]]) -> dict[str, Any] | None:
+    """줄이 가리키는 출처(공고명 칸의 번호를 먼저 본다)."""
+    for number in mailer.cited_numbers(' '.join(cells)):
+        if number in items:
+            return items[number]
+    return None
+
+
+def report_notices(answer: str, sources: list[dict[str, Any]]) -> list[str]:
+    """보고의 공고 표 줄들이 가리키는 기업마당 공고 번호(나온 차례대로, 겹치지 않게)."""
+    items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
+    found: list[str] = []
+    columns = None
+    lines = (answer or '').split('\n')
+    for index, line in enumerate(lines):
+        if _TABLE_RULE.match(line) and index and _TABLE_ROW.match(lines[index - 1]):
+            columns = mailer.notice_columns(_cells(lines[index - 1]))
+            continue
+        if not _TABLE_ROW.match(line):
+            columns = None
+            continue
+        if columns is None:
+            continue
+        item = _row_source(_cells(line), items)
+        key = _PBLN.search(str((item or {}).get('url') or ''))
+        if key and key[0] not in found:
+            found.append(key[0])
+    return found
+
+
+def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: list[str] | None, company: dict[str, Any] | None,
+               excerpts: dict[str, dict[str, Any]] | None = None) -> tuple[str, int]:
+    """데일리 보고의 공고 표(머리글에 공고명과 마감)를 줄마다 원자료와 맞춘다. 바꾼 칸 수를 함께 돌려준다.
+    - 신청 마감: 그 줄이 가리키는 출처의 접수 마감일과 다르면(또는 비었으면) 출처의 날짜로.
+    - 내 조건: 공고문 발췌(excerpts: 공고 번호 → get_history_requirements 결과)의 신청 자격과 내용 요약을 근거로
+      interests.fix_judgements 를 다시 돌린다(모르는 사실로 "가능"이라 하지 않는다). missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
+    - 내용 요약: 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다."""
+    if '|' not in (answer or ''):
+        return answer, 0
+    today = date.fromisoformat(day)
+    items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
+    lines, fixed, columns = (answer or '').split('\n'), 0, None
+    for index, line in enumerate(lines):
+        if _TABLE_RULE.match(line) and index and _TABLE_ROW.match(lines[index - 1]):
+            columns = mailer.notice_columns(_cells(lines[index - 1]))
+            continue
+        if not _TABLE_ROW.match(line):
+            columns = None
+            continue
+        if columns is None:
+            continue
+        cells = _cells(line)
+        before = list(cells)
+        item = _row_source(cells, items)
+        key = _PBLN.search(str((item or {}).get('url') or ''))
+        excerpt = (excerpts or {}).get(key[0]) if key else None
+        excerpt = excerpt if isinstance(excerpt, dict) and not excerpt.get('error') else None
+        due = columns['due']
+        end = _source_end(item, excerpt)
+        if end and due < len(cells):
+            written = mailer.due_date(cells[due], today)
+            if written is None or written.isoformat() != end:
+                cells[due] = end
+        summary_at, judge_at = columns.get('summary'), columns.get('verdict')
+        summary = cells[summary_at] if summary_at is not None and summary_at < len(cells) else ''
+        if excerpt and summary:
+            backing = ' '.join(str(part) for value in excerpt.values() for part in (value if isinstance(value, list) else [value]) if isinstance(part, (str, int, float)))
+            cells[summary_at] = summary = _unbacked(summary, backing + ' ' + str((item or {}).get('snippet') or ''))
+        if summary:
+            cells[summary_at] = short_summary(summary, SUMMARY_CHARS, SUMMARY_MAX)          # 내 조건 판정(아래)에는 줄이기 전의 글을 쓴다
+        if judge_at is not None and judge_at < len(cells) and missing is not None:
+            if not cells[judge_at].strip():
+                cells[judge_at] = '확인 필요 — 신청 자격 공고문 확인'
+            eligibility = ' '.join(str(part) for part in (excerpt or {}).get('eligibility') or [] if isinstance(part, str)) if excerpt else ''
+            requirement = ' '.join(f'{eligibility} {summary}'.replace('|', '/').split())
+            mini = f'| 신청 자격 | 내 조건 |\n|---|---|\n| {requirement} | {cells[judge_at].replace("|", "/")} |'
+            changed, count = interests.fix_judgements(mini, missing, company, today)
+            if count:
+                cells[judge_at] = _cells(changed.split('\n')[2])[-1]
+        if judge_at is not None and judge_at < len(cells) and '—' in cells[judge_at]:
+            head, _, reason = cells[judge_at].partition('—')        # 이유도 앞 대목만(실측: 조건을 줄줄이 적어 120자를 넘겼다)
+            cells[judge_at] = f'{head.strip()} — {short_summary(reason.strip(), REASON_CHARS)}'
+        if cells != before:
+            fixed += sum(1 for old, new in zip(before, cells) if old != new)
+            indent = line[:len(line) - len(line.lstrip())]
+            lines[index] = indent + '| ' + ' | '.join(cells) + ' |'
+    return '\n'.join(lines), fixed
+
+
+_SUMMARY_LINE = re.compile(r'^[\s*#>-]*이번\s*주\s*마감\s*\d+\s*건')
+_FIRST_SECTION = re.compile(r'^\s*(?:#{1,6}\s*|\*\*)\s*(?:\d+[.)]\s*)?이번\s*주\s*마감\s*(?:\*\*)?\s*[:：]?\s*$')
+
+
+def trim_preamble(answer: str) -> str:
+    """보고 앞에 붙은 작업 메모를 뗀다. 보고는 요점 한 줄("이번 주 마감 N건 …")로 시작해야 하는데, 실측에서 모델이 고르던 메모
+    (공고 번호 목록, "분류:", "제외합니다")를 그 앞에 그대로 적어 메일·대화에 실렸다. 요점 줄이 있으면 그 앞을, 없으면 첫 부분 제목
+    ("**이번 주 마감**") 앞을 뗀다. 둘 다 없으면 그대로 둔다."""
+    lines = (answer or '').split('\n')
+    start = next((at for at, line in enumerate(lines) if _SUMMARY_LINE.match(line)), None)
+    if start is None:
+        start = next((at for at, line in enumerate(lines) if _FIRST_SECTION.match(line)), None)
+    if not start or not any(line.strip() for line in lines[:start]):
+        return answer
+    return '\n'.join(lines[start:]).strip()
+
+
+async def notice_excerpts(hub: Any, ids: list[str], timeout: float = 90.0) -> dict[str, dict[str, Any]]:
+    """공고문 발췌를 자료 서버에서 직접 받는다(공고 번호 → 결과). 서버가 없거나 답하지 않으면 받은 것까지만."""
+    found: dict[str, dict[str, Any]] = {}
+    if hub is None or not ids or REQUIREMENTS not in getattr(hub, 'tools', {}):
+        return found
+
+    async def batch(part: list[str]) -> None:
+        result = await hub.call(REQUIREMENTS, {'notice_ids': part})
+        if result.is_error:
+            return
+        try:
+            data = json.loads(result.text)
+        except ValueError:
+            return
+        for entry in data.get('results') or [] if isinstance(data, dict) else []:
+            key = _PBLN.search(str(entry.get('notice_id') or '')) if isinstance(entry, dict) else None
+            if key:
+                found[key[0]] = entry
+    try:
+        await asyncio.wait_for(asyncio.gather(*(batch(ids[start:start + REQUIREMENTS_BATCH]) for start in range(0, len(ids), REQUIREMENTS_BATCH))), timeout)
+    except Exception:                                    # 발췌를 못 받아도 보고는 낸다(마감일·내 조건의 다른 장치는 그대로 돈다)
+        pass
+    return found
+
+
+async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, day: str) -> str:
+    """데일리 보고를 내보내기 전에 공고 표를 원자료와 맞춘다(fix_report). 내 정보는 local.profile(interests.profile_state)로,
+    발췌는 local.hub 의 자료 서버에서 직접 받는다."""
+    answer = trim_preamble(answer)
+    if '|' not in (answer or ''):
+        return answer
+    excerpts = await notice_excerpts(getattr(local, 'hub', None), report_notices(answer, sources))
+    missing, company = interests.profile_state(local)
+    return fix_report(answer, sources, day, missing, company, excerpts)[0]
+
+
+def daily_mail(company: dict[str, Any], where: str, topics: list[str], app_url: str) -> dict[str, str]:
+    """데일리 보고 메일의 머리에 넣을 것(mailer.render 의 scope·setup): 검색 조건 한 줄(지역 · 기업 형태 · 관심 분야)과,
+    아는 회사 정보가 적은 사용자에게 줄 "회사 정보 고르기" 주소(앱의 /?profile=1 이 질문지를 연다)."""
+    shown = topics[:1] + ([f'외 {len(topics) - 1}'] if len(topics) > 1 else [])
+    scope = ' · '.join(part for part in (where, company.get('applicant') or '', ' '.join(shown)) if part)
+    return {'scope': scope, 'setup': f'{app_url}/?profile=1' if app_url and mailer.sparse(company) else ''}
 
 
 def from_interests(interests: list[dict[str, Any]], at: str, mail: bool, paused: bool) -> dict[str, Any] | None:

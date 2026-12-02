@@ -855,7 +855,7 @@ async function openConversation(id) {
       deskSeen(state.desk.delivered);
       state.deskFresh = false;
     }
-    if (firstMeeting()) { $('thread').append(firstCard()); document.body.classList.remove('empty'); }
+    if (onboarding() && !rec) { $('thread').append(questionnaireCard()); document.body.classList.remove('empty'); }
   }
   if (rec) { attach(rec); pending = null; }
   if (pending) showQuestion(pending); else hideQuestion();
@@ -906,116 +906,7 @@ function propose(question) {                               // 예시를 누르�
   input.setSelectionRange(question.length, question.length);
 }
 
-// ── 검색 조건(지역·분야·기간): 입력창 아래 한 줄. 계정에 저장되고 공고를 찾는 질문마다 적용된다 ──
-const fieldsLabel = (fields) => (fields.length <= 2 ? fields.join('·') : `${fields[0]} 외 ${fields.length - 1}`);
-const PERIOD_NAMES = {open: '접수 중', '1m': '최근 1개월', '3m': '최근 3개월', '1y': '최근 1년', year: '올해'};
-const periodLabel = (period) => {                           // 서버의 conditions.period_label 과 같다
-  if (period.kind !== 'custom') return PERIOD_NAMES[period.kind] || '접수 중';
-  return period.from && period.to ? `${period.from}~${period.to}` : period.from ? `${period.from}부터` : `${period.to}까지`;
-};
-
-function periodRange(period) {                              // 직접 지정: 시작일 ~ 끝일(공고 등록일) + 적용
-  const today = dayKey(new Date());
-  const start = el('input', {type: 'date', 'aria-label': '시작일', max: today}), end = el('input', {type: 'date', 'aria-label': '끝일', max: today});
-  start.value = period.kind === 'custom' ? period.from || '' : '';
-  end.value = period.kind === 'custom' ? period.to || '' : '';
-  const apply = el('button', {type: 'button', class: 'pill keep solid'}, el('span', {text: '적용'}));
-  const check = () => { apply.disabled = !(start.value || end.value) || Boolean(start.value && end.value && start.value > end.value); };
-  for (const input of [start, end]) input.addEventListener('input', check);
-  check();
-  apply.addEventListener('click', () => { state.periodDraft = false; setCondition({period: {kind: 'custom', from: start.value, to: end.value}}, 'period'); });
-  return el('div', {class: 'period-range'}, start, el('span', {class: 'dash', text: '~'}), end, apply);
-}
-const regionsOf = (now) => (Array.isArray(now && now.region) ? now.region : now && now.region ? [now.region] : []);      // 예전 모양(한 지역)도 받는다
-const regionLabel = (now) => {                              // 검색 조건 줄의 지역: 전국 | 강원·충북 · 전국 포함 | 서울·부산 외 3
-  const list = regionsOf(now);
-  if (!list.length) return '전국';
-  return (list.length > 3 ? `${list.slice(0, 2).join('·')} 외 ${list.length - 2}` : list.join('·')) + (now.nationwide ? ' · 전국 포함' : '');
-};
-
-// 켜고 끄는 줄(글 + 스위치). 줄 전체가 하나의 스위치다
-function switchRow(text, on, disabled, change) {
-  const row = el('button', {type: 'button', class: 'switchrow', role: 'switch', 'aria-checked': String(Boolean(on))}, el('span', {text}), el('span', {class: 'switch', 'aria-hidden': 'true'}));
-  row.disabled = Boolean(disabled);
-  row.addEventListener('click', () => change(!on));
-  return row;
-}
-
-function renderFilters(open) {                             // open: 다시 그린 뒤에도 열어 둘 창(지역은 여러 시도를 이어서 고른다)
-  const box = $('filters'), now = state.conditions, choices = state.choices;
-  if (!now || !choices) return box.replaceChildren();
-  if (open === undefined) open = (box.querySelector('.filter-menu:not([hidden])') || {dataset: {}}).dataset.key;      // 상태를 다시 받아 그려도 열어 둔 창은 그대로
-  if (open !== 'period') state.periodDraft = false;        // 직접 지정을 열어 두고 적용하지 않은 채 닫았으면 버린다
-  const picked = regionsOf(now);
-  const buttons = () => [...box.querySelectorAll('button')];
-  const focused = box.contains(document.activeElement) ? buttons().indexOf(document.activeElement) : -1;      // 다시 그려도 누른 단추에 초점을 둔다
-  // 시도는 여럿 고를 수 있다. 전국(지역 제한이 없는 공고)은 시도 목록과 따로 둔 스위치로, 처음부터 켜져 있고 시도를 고른 뒤에만 끌 수 있다
-  const flip = (name) => {
-    const region = choices.regions.filter((other) => (other === name ? !picked.includes(name) : picked.includes(other)));
-    setCondition(region.length ? {region} : {region, nationwide: true}, 'region');
-  };
-  // 분야: 내 정보의 관심 분야 가운데 여럿. 관심 분야가 없으면 내 정보로 가는 단추만
-  const tags = state.tags || [], fields = (now.fields || []).filter((field) => tags.includes(field));
-  const toggleField = (tag) => setCondition({fields: tags.filter((other) => (other === tag ? !fields.includes(tag) : fields.includes(other)))}, 'fields');
-  const toProfile = (text) => {
-    const go = el('button', {type: 'button', class: 'menu-link'}, icon(tags.length ? 'edit' : 'plus'), el('span', {text}));
-    go.addEventListener('click', () => { for (const menu of document.querySelectorAll('.menu')) menu.hidden = true; setView('profile'); });
-    return go;
-  };
-  // 기간: 접수 중(기본) | 최근 1개월·3개월·1년 | 올해(등록일 기준, 마감 포함) | 직접 지정(시작일~끝일)
-  const period = now.period || {kind: 'open'};
-  const periods = choices.periods || [];
-  const custom = period.kind === 'custom' || state.periodDraft;
-  const groups = [
-    {key: 'region', title: '지역', label: regionLabel(now), set: true, options: choices.regions.map((name) => ({name, on: picked.includes(name), pick: () => flip(name)})),
-     extra: () => switchRow('전국 공고도 포함', now.nationwide || !picked.length, !picked.length, (on) => setCondition({nationwide: on}, 'region'))},
-    {key: 'fields', title: '분야', label: fields.length ? fieldsLabel(fields) : '분야', set: Boolean(fields.length),
-     options: tags.map((tag) => ({name: tag, on: fields.includes(tag), pick: () => toggleField(tag)})),
-     extra: () => toProfile(tags.length ? '관심 분야 고치기' : '관심 분야 추가')},
-    {key: 'period', title: '기간', label: periodLabel(period), set: true,
-     options: periods.map((entry) => ({name: entry.name, on: entry.kind === 'custom' ? custom : period.kind === entry.kind && !state.periodDraft,
-                                       pick: () => {
-                                         if (entry.kind === 'custom') { state.periodDraft = true; renderFilters('period'); return; }
-                                         state.periodDraft = false;
-                                         setCondition({period: {kind: entry.kind, from: '', to: ''}}, 'period');
-                                       }})),
-     extra: () => (custom ? periodRange(period) : '')},
-  ];
-  box.replaceChildren();
-  for (const group of groups) {
-    const button = el('button', {type: 'button', class: 'filter' + (group.set ? ' set' : ''), 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-label': `${group.title}: ${group.label}`},
-                      el('span', {text: group.label}), icon('chevron'));
-    const menu = el('div', {class: 'menu filter-menu', role: 'menu', 'data-key': group.key}, el('p', {class: 'menu-title', text: group.title}),
-                    el('div', {class: 'choices'}, ...group.options.map((choice) => {
-                      const option = el('button', {type: 'button', 'aria-pressed': String(choice.on)}, el('span', {text: choice.name}));
-                      option.addEventListener('click', choice.pick);
-                      return option;
-                    })), group.extra ? group.extra() : '');
-    menu.hidden = true;
-    bindMenu(button, menu);
-    const place = () => {                                  // 단추 아래(첫 화면) 또는 입력창 위(대화 중)에, 줄 밖으로 나가지 않게
-      menu.style.left = Math.max(0, Math.min(button.offsetLeft, box.clientWidth - menu.offsetWidth)) + 'px';
-      menu.style.bottom = document.body.classList.contains('empty') ? '' : (box.offsetHeight + $('composer').offsetHeight + 12) + 'px';
-    };
-    button.addEventListener('click', () => { if (!menu.hidden) place(); });
-    box.append(button, menu);
-    if (open === group.key) { menu.hidden = false; button.setAttribute('aria-expanded', 'true'); place(); }
-  }
-  if (focused >= 0 && buttons()[focused] && !buttons()[focused].closest('[hidden]')) buttons()[focused].focus({preventScroll: true});
-}
-
-async function setCondition(changes, open) {
-  const before = state.conditions;
-  state.conditions = {...before, ...changes};
-  renderFilters(open);
-  const stillOpen = () => (open && !$('filters').querySelector('.filter-menu:not([hidden])') ? undefined : open);      // 그사이 닫았으면 다시 열지 않는다
-  // 저장이 끝나야 다음 질문에 적용된다: 보내기는 이것을 기다린다
-  const saving = state.saving = api('/api/conditions', {method: 'POST', headers: API_HEADERS, body: JSON.stringify(state.conditions)})
-    .then(async (response) => { if (!response.ok) throw new Error('save'); if (state.saving === saving) state.conditions = (await response.json()).conditions; })
-    .catch((error) => { if (error.message !== 'login' && state.saving === saving) state.conditions = before; })
-    .finally(() => { if (state.saving === saving) { state.saving = null; renderFilters(stillOpen()); } });
-  await saving;
-}
+// 검색 조건(지역·분야·기간)과 내 회사 요약은 conditions.js, 내 정보 설문은 profile.js 에 있다.
 
 function updateSend() {
   const length = $('input').value.trim().length;
@@ -1038,8 +929,8 @@ async function ask(question) {
   const attached = state.attachments;
   state.attachments = [];
   renderAttachments();
-  const first = $('thread').querySelector('.first');          // 첫 만남 카드 대신 말로 시작했다
-  if (first) first.remove();
+  const first = $('thread').querySelector('.onboard');        // 설문 대신 말로 시작했다(설문은 다음에 다시 뜬다)
+  if (first) { first.remove(); document.body.classList.remove('meeting'); }
   await run({message: question, conversation_id: state.conversation, attachments: attached.map((file) => file.id)}, {question, files: attached});
 }
 
@@ -1689,7 +1580,7 @@ function touchRow(event) {
   if (!touchOnly.matches) return;
   const row = event.target.closest && event.target.closest('.msg, .thing, .memo-line');
   for (const other of document.querySelectorAll('.touched')) if (other !== row) other.classList.remove('touched');
-  if (row && !row.classList.contains('first')) row.classList.add('touched');
+  if (row && !row.classList.contains('onboard')) row.classList.add('touched');
 }
 document.addEventListener('click', touchRow, true);
 document.addEventListener('contextmenu', touchRow, true);
@@ -1719,8 +1610,9 @@ async function loadStatus() {
   state.limit = me.max_question_chars;
   state.conditions = me.conditions || null;
   state.choices = me.choices || null;
-  state.tags = Array.isArray(me.tags) ? me.tags : [];       // 관심 분야(내 정보): 입력창 아래 "분야"에서 고른다
-  renderFilters();
+  state.tags = Array.isArray(me.tags) ? me.tags : [];       // 관심 분야(내 정보): "분야"에서 고른다
+  paintConditions();
+  loadProfile(true).then((data) => { if (data) paintConditions(); });  // 내 회사 요약
   $('who').textContent = me.name;
   $('initial').textContent = me.name.slice(0, 1).toUpperCase();
   const down = me.servers.filter((server) => !server.ok).length;
@@ -1812,10 +1704,9 @@ function deskSeen(stamp) {                                 // 마지막으로 �
   try { if (stamp) localStorage.setItem('deskSeen', String(stamp)); return Number(localStorage.getItem('deskSeen') || 0); } catch { return Number(stamp || 0); }
 }
 
-function firstMeeting() {                                  // 아직 아무것도 맡기지 않았고 대화도 없다: 대화 안에 첫 만남 카드를 띄운다
+function onboarding() {                                    // 에이전트 대화 끝에 내 정보 설문을 띄울지(서버가 정한다: 설문을 마치거나 미룬 적이 없고 회사 정보가 거의 비었다)
   const info = state.desk;
-  if (state.kind !== 'assistant' || !info || !info.available) return false;
-  return info.started === false || (info.started === undefined && !info.tasks.length && state.agentEmpty);
+  return Boolean(state.kind === 'assistant' && info && info.available && info.questionnaire && !currentStream());
 }
 
 function addedTopics() {                                   // 에이전트가 데일리 보고에 스스로 넣은 주제: 서버가 일마다 기억한다(added). 없으면 대화에서 모은 것
@@ -1833,9 +1724,9 @@ const progressOf = (plan) => { const items = (plan && plan.items) || []; return 
 const typingIn = (where) => { const active = document.activeElement; return Boolean(active && active.closest && active.closest(where) && /INPUT|TEXTAREA/.test(active.tagName)); };
 
 function deskChrome() {                                    // 에이전트에서만 보이는 것들: 머리의 알약, 입력창 안내, 할 수 있는 일
-  const desk = onDesk(), first = desk && firstMeeting();
+  const desk = onDesk(), first = desk && Boolean($('thread').querySelector('.onboard'));
   document.body.classList.toggle('desk', desk);
-  document.body.classList.toggle('meeting', Boolean(first));
+  document.body.classList.toggle('meeting', first);
   const pill = $('deskpill');
   pill.hidden = !state.drawer && !(desk && !first && state.desk);
   pill.setAttribute('aria-pressed', String(Boolean(state.drawer)));
@@ -1901,7 +1792,7 @@ async function watchDesk() {                                // 일을 하는 중
   }
   state.deskFresh = info.delivered > deskSeen(onDesk() ? info.delivered : 0);
   paintDeskMark();
-  if (onDesk() && !state.busy) { const card = $('thread').querySelector('.first'); if (card && !firstMeeting() && !card.contains(document.activeElement)) card.remove(); }
+  if (onDesk() && !state.busy && $('thread').querySelector('.onboard') && !onboarding()) dropQuestionnaire();      // 다른 곳(시트·다른 창)에서 정했다
   deskChrome();
   paintWorking();
   if (state.drawer === 'desk' && !typingIn('#drawer')) paintDrawer();
@@ -1975,62 +1866,6 @@ function confirmPop(anchor, {title, text, ok, typed}) {
     document.addEventListener('keydown', keys, true);
     (field || go).focus();
   });
-}
-
-// ── 첫 만남: 지역 · 관심 분야(태그) · 기업 형태를 고르고 시작 ──
-const APPLICANTS = ['예비창업자', '개인사업자', '법인 중소기업', '중견기업', '대학·연구기관'];
-function firstCard() {
-  const choices = state.choices || {regions: []}, now = state.conditions || {};
-  const pick = {regions: new Set(regionsOf(now)), nationwide: now.nationwide !== false, open: false, applicant: '', touched: false};
-  const box = el('div', {class: 'ask'});
-  const daily = state.desk && /^\d{1,2}:\d{2}$/.test(state.desk.time || '') ? `매일 ${state.desk.time}에` : '매일 아침';
-  const intro = `어떤 공고를 챙길까요? 고르면 바로 찾아보고, ${daily} ` + (state.desk && state.desk.mail ? '메일로 보내 드립니다.' : '여기에 정리해 드립니다.');
-  const node = el('article', {class: 'msg assistant first'}, seal(), el('div', {class: 'content'}, el('div', {class: 'body'}, el('p', {text: intro})), box));
-  // 관심 분야는 비워 둔 채로 시작한다. 적으면 정해 둔 분야가 뜬다(내 정보의 관심 분야와 같은 것)
-  const taxonomy = () => (profileCache.data ? profileCache.data.choices.taxonomy : ((state.desk && state.desk.fields) || []).map((name) => ({name, words: []})));
-  const tagBox = tagInput({tags: [], taxonomy, label: '분야'});
-  loadProfile().then((data) => {                           // 내 정보에 적어 둔 기업 형태를 미리 고른다
-    if (data && !pick.touched && data.company.applicant) { pick.applicant = data.company.applicant; paint(); }
-  });
-  const chip = (label, on, handler) => {
-    const button = el('button', {type: 'button', 'aria-pressed': String(on)}, el('span', {text: label}));
-    button.addEventListener('click', () => { handler(); paint(); });
-    return button;
-  };
-  const group = (label, ...rows) => el('div', {role: 'group', 'aria-label': label}, el('div', {class: 'label', text: label}), ...rows);
-  const go = el('button', {type: 'button', class: 'pill keep solid go'}, el('span', {text: '시작'}));
-  const paint = () => {
-    const focused = box.contains(document.activeElement) ? [...box.querySelectorAll('button, input')].indexOf(document.activeElement) : -1;      // 다시 그려도 누른 단추에 초점을 둔다
-    const regions = pick.open ? choices.regions : choices.regions.filter((name) => ['서울', '경기', '강원', '충북'].includes(name) || pick.regions.has(name));
-    const regionRow = el('div', {class: 'choices'}, ...regions.map((name) => chip(name, pick.regions.has(name), () => {
-      if (pick.regions.has(name)) pick.regions.delete(name); else pick.regions.add(name);
-    })));
-    if (!pick.open && choices.regions.length > regions.length) {
-      const more = el('button', {type: 'button', class: 'more'}, el('span', {text: '그 밖의 지역'}));
-      more.addEventListener('click', () => { pick.open = true; paint(); });
-      regionRow.append(more);
-    }
-    const applicants = (profileCache.data && profileCache.data.choices.applicants) || APPLICANTS;
-    const applicantRow = el('div', {class: 'choices'}, ...applicants.map((name) => chip(name, pick.applicant === name, () => { pick.applicant = pick.applicant === name ? '' : name; pick.touched = true; })));
-    // 전국 공고는 시도 목록과 따로: 시도를 고르지 않으면 지역을 가리지 않으므로 끌 수 없다
-    const nationwide = switchRow('전국 공고도 포함', pick.nationwide || !pick.regions.size, !pick.regions.size, (on) => { pick.nationwide = on; paint(); });
-    box.replaceChildren(group('지역', regionRow, nationwide), group('분야', tagBox), group('기업 형태', applicantRow), go);
-    if (focused >= 0) { const again = box.querySelectorAll('button, input')[focused]; if (again) again.focus({preventScroll: true}); }
-  };
-  go.addEventListener('click', async () => {
-    if (go.disabled || state.busy) return;
-    go.disabled = true;
-    go.replaceChildren(el('span', {class: 'spinner'}), el('span', {text: '시작'}));
-    const ok = await deskAction({action: 'start', regions: choices.regions.filter((name) => pick.regions.has(name)), nationwide: pick.nationwide,
-                                 tags: [...tagBox.tags(), tagBox.pending()].filter(Boolean), applicant: pick.applicant});
-    if (!ok) { go.disabled = false; go.replaceChildren(el('span', {text: '시작'})); return; }
-    state.agentEmpty = false;
-    profileCache.data = null;                                // 관심 분야·기업 형태가 내 정보에 들어갔다
-    loadStatus().catch(() => {});                            // 고른 지역이 검색 조건이, 고른 분야가 관심 분야가 됐다
-    await openConversation(state.desk.conversation_id);
-  });
-  paint();
-  return node;
 }
 
 // ── 서랍: 챙기는 것 · 준비할 것 · 메모 · 메일 · 기록 ──
@@ -3070,7 +2905,10 @@ async function openSettings(page) {
   paint();
 }
 
-(async () => {
+// 뒤에 읽히는 profile.js · conditions.js 의 함수도 쓰므로 모든 스크립트를 읽은 뒤에 시작한다
+addEventListener('DOMContentLoaded', async () => {
+  const wantsProfile = new URLSearchParams(location.search).get('profile') === '1';      // 메일의 "회사 정보 고르기"
+  if (wantsProfile) history.replaceState(null, '', '/');
   try {
     const desk = watchDesk().catch(() => {});
     if (!await loadStatus()) setTimeout(() => loadStatus().catch(() => {}), 2500);     // 서버가 막 떴으면 자료 서버 확인이 조금 늦다
@@ -3087,5 +2925,6 @@ async function openSettings(page) {
     if (!opened && answering) await openConversation(answering.id);                  // 답을 받던 대화에서 새로고침했으면 그 대화로 돌아가 이어 받는다
     else if (!opened && state.desk && state.desk.available) await openDesk();         // 들어오면 에이전트 대화부터
     else if (!opened) { loadDraft(); $('input').focus(); }
+    if (wantsProfile) openSheet();
   } catch { /* 로그인 화면으로 넘어가는 중 */ }
-})();
+});

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from chat import agent, cards, conditions, interests, matching, tasks, tools
 from test_agent import FakeHub, ScriptedLlm, call
-from test_agent_main import API, ORIGIN, AgentMainTests
+from test_agent_main import API, ORIGIN, PASSWORD, AgentMainTests
 
 TODAY = date(2026, 12, 1)
 OPEN = {'kind': 'open', 'from': '', 'to': ''}
@@ -35,8 +35,8 @@ class CompanyTests(unittest.TestCase):
         company = interests.clean_company({'region': '강원', 'city': ' 춘천시 ', 'applicant': '법인 중소기업', 'founded': '2022년 3월', 'employees': '12',
                                            'revenue': '3.456', 'industry': '  소프트웨어   개발 ', 'certs': ['특허 보유', '벤처기업'], 'leader': ['여성'],
                                            'extra': 'x'}, today=TODAY)
-        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': 12, 'revenue': 3.46,
-                                   'industry': '소프트웨어 개발', 'certs': ['벤처기업', '특허 보유'], 'leader': ['여성']})
+        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': '10-49', 'revenue': '1-10',
+                                   'industry': '소프트웨어 개발', 'product': '', 'certs': ['벤처기업', '특허 보유'], 'leader': ['여성']})
         self.assertEqual(interests.clean_company({}, today=TODAY), interests.EMPTY)
         self.assertEqual(interests.clean_company({'certs': ['벤처기업', '없음']})['certs'], ['없음'])      # 없음은 다른 것과 함께 고를 수 없다
         self.assertEqual(interests.clean_company({'city': '춘천'})['city'], '')                           # 시도 없이 시군만은 두지 않는다
@@ -48,7 +48,7 @@ class CompanyTests(unittest.TestCase):
                 interests.clean_company(raw, today=TODAY)
             self.assertEqual(caught.exception.field, field, raw)
         loose = interests.clean_company({'region': '화성', 'founded': 'x', 'employees': -3, 'certs': ['ISO', '이노비즈']}, strict=False)
-        self.assertEqual((loose['region'], loose['founded'], loose['employees'], loose['certs']), ('', '', None, ['이노비즈']))
+        self.assertEqual((loose['region'], loose['founded'], loose['employees'], loose['certs']), ('', '', '', ['이노비즈']))
 
     def test_old_applicant_condition_moves_into_the_company(self):
         self.assertEqual(interests.company_of({'conditions': {'applicant': '개인사업자'}})['applicant'], '개인사업자')
@@ -114,7 +114,7 @@ class JudgementTests(unittest.TestCase):
         self.assertTrue(interests.age_check('업력 3년 이상', '2022-03', TODAY))
         self.assertIsNone(interests.age_check('중소기업', '2022-03', TODAY))
         self.assertIsNone(interests.age_check('창업 3년 이내', '', TODAY))
-        company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'founded': '2022-03'}, today=TODAY)
+        company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'founded': '2022-03', 'industry': '제조업'}, today=TODAY)
         table = ('| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n'
                  '| 세종 실증[21] | 창업 7년 미만 기술창업기업 | 불가 — 창업 7년 미만(업력 4년 9개월) |\n'
                  '| 초기 지원[22] | 창업 3년 이내 기업 | 가능 — 중소기업 |\n'
@@ -221,6 +221,10 @@ class MatchingTests(unittest.TestCase):
         told = [message['content'] for message in llm.requests[-1][0] if message['role'] == 'tool']
         self.assertIn('소재지 충족(춘천)', told[-1])
 
+    def test_conditional_youth_wording_is_not_a_leader_condition(self):
+        self.assertEqual(interests.unknown_needs('국내 중소기업 ※ 청년기업의 경우 증빙 추가 제출', ['leader']), [])
+        self.assertEqual(interests.unknown_needs('청년 창업자(만 39세 이하) 대상', ['leader']), ['대표자'])
+
     def test_judgements_follow_the_check(self):
         missing = interests.gaps(self.COMPANY)
         table = """| 공고명 | 신청 자격 | 내 정보 기준 |
@@ -296,7 +300,7 @@ class ProfileToolTests(unittest.TestCase):
         result = asyncio.run(tools.call('update_profile', {'founded': '2022-03', 'revenue': 3, 'certs': ['벤처기업'], 'note': 'x'}))
         self.assertFalse(result.is_error, result.text)
         self.assertEqual((stored['company']['region'], stored['company']['founded'], stored['company']['revenue'], stored['company']['certs']),
-                         ('강원', '2022-03', 3, ['벤처기업']))
+                         ('강원', '2022-03', '1-10', ['벤처기업']))                       # 들은 금액(3억 원)은 구간으로 둔다
         saved = json.loads(result.text)
         self.assertEqual(saved['saved'], ['설립일', '최근 매출', '인증·보유'])
         self.assertIn('상시근로자 수', saved['missing'])
@@ -358,7 +362,7 @@ class ProfileWebTests(unittest.TestCase):
         fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
         self.assertEqual(count, 2)
         self.assertIn('| 확인 필요 — 업종(소프트웨어 개발) 대조 |', fixed)
-        self.assertIn('| 확인 필요 — 상시근로자 수(12명) 대조, 최근 매출 미입력 |', fixed)
+        self.assertIn('| 확인 필요 — 상시근로자 수(10–49명) 대조, 최근 매출 미입력 |', fixed)
         local = SimpleNamespace(profile=lambda: company)
         self.assertEqual(interests.profile_state(local), (interests.gaps(company), company))
 
@@ -368,7 +372,7 @@ class ProfileWebTests(unittest.TestCase):
         self.ask(kim, '[질문 카드에 대한 답] 강원, 2022년 3월 설립, 7명')
         self.assertFalse(self.result.is_error, self.result.text)
         company = kim.get('/api/profile').json()['company']
-        self.assertEqual((company['region'], company['founded'], company['employees']), ('강원', '2022-03', 7))
+        self.assertEqual((company['region'], company['founded'], company['employees']), ('강원', '2022-03', '5-9'))
 
     def test_tags_are_the_daily_topics(self):
         kim = self.client()
@@ -403,6 +407,215 @@ class ProfileWebTests(unittest.TestCase):
         database.save_task('kim', tasks.clean({'title': tasks.DAILY_TITLE, 'what': 'w', 'kind': tasks.DAILY, 'topics': ['AI·SW', '드론 실증']}))
         self.assertEqual(kim.get('/api/profile').json()['tags'], ['인공지능', '드론 실증'])
         self.assertEqual(kim.get('/api/me').json()['tags'], ['인공지능', '드론 실증'])
+
+
+class BandTests(unittest.TestCase):
+    """상시근로자·매출은 구간으로 둔다. 예전 숫자와 update_profile 로 들은 숫자는 그 숫자가 드는 구간으로 옮긴다."""
+
+    def test_numbers_and_names_become_bands(self):
+        band = interests._band
+        for value, key in ((0, '1'), (1, '1'), (2, '2-4'), (4, '2-4'), (5, '5-9'), (9, '5-9'), (10, '10-49'), (49, '10-49'), (50, '50-99'), (99, '50-99'),
+                           (100, '100-299'), (299, '100-299'), (300, '300+'), (12000, '300+'), ('12', '10-49'), ('12명', '10-49'), ('1,200', '300+'),
+                           ('1인', '1'), ('2~4명', '2-4'), ('2–4명', '2-4'), ('10-49', '10-49'), ('300명 이상', '300+'), ('모름', ''), ('', ''), (None, '')):
+            self.assertEqual(band(value, 'employees'), key, value)
+        for value, key in ((0, '0'), (0.3, '<1'), (1, '1-10'), (9.99, '1-10'), (10, '10-50'), (49.9, '10-50'), (50, '50-120'), (119, '50-120'), (120, '120+'),
+                           ('3.5억', '1-10'), ('3억 원', '1-10'), ('매출 없음', '0'), ('1억 미만', '<1'), ('1–10억', '1-10'), ('120억 이상', '120+'), ('<1', '<1')):
+            self.assertEqual(band(value, 'revenue'), key, value)
+        for value, field in ((-1, 'employees'), (1.5, 'employees'), (True, 'employees'), ('많음', 'employees'), ('many', 'revenue'), (1e9, 'revenue'), ([3], 'revenue')):
+            with self.assertRaises(interests.ProfileError) as caught:
+                band(value, field)
+            self.assertEqual(caught.exception.field, field)
+
+    def test_old_numbers_are_read_as_bands_and_shown_as_words(self):
+        company = interests.company_of({'company': {'region': '강원', 'employees': 12, 'revenue': 3.46, 'industry': '소프트웨어 개발'}})
+        self.assertEqual((company['employees'], company['revenue'], company['industry']), ('10-49', '1-10', '소프트웨어 개발'))      # 예전 자유 글 업종은 그대로
+        self.assertEqual(interests.facts(company)[1:3], ['상시근로자: 10~49명', '최근 매출: 1억 원 이상 10억 원 미만'])
+        self.assertEqual((interests._value(company, 'employees'), interests._value(company, 'revenue')), ('10–49명', '1–10억 원'))
+        self.assertEqual(interests._value({'revenue': '<1'}, 'revenue'), '1억 원 미만')
+        self.assertEqual(interests._value({'revenue': '0'}, 'revenue'), '매출 없음')
+        self.assertEqual(interests.clean_company({'employees': '이상한 값', 'revenue': -4}, strict=False)['employees'], '')      # 읽을 때는 버린다
+        self.assertEqual(interests.gaps({**interests.EMPTY, 'region': '강원', 'employees': '10-49'})[:3], ['applicant', 'founded', 'revenue'])
+
+    def test_matching_and_judgements_work_with_bands(self):
+        company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'employees': 3, 'revenue': '1-10'}, today=TODAY)
+        said = matching.describe(matching.check('소상공인, 강원 소재, 매출 10억 원 이하', company, TODAY))
+        self.assertIn('소상공인 기준과 대조(상시근로자 2–4명)', said)
+        self.assertIn('최근 매출(1–10억 원) 대조', said)
+        self.assertIn('소상공인 여부: 상시근로자 미입력', matching.describe(matching.check('소상공인', {**company, 'employees': ''}, TODAY)))
+        table = '| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n| A[1] | 상시근로자 5인 이상 | 확인 필요 — 상시근로자 미입력 |'
+        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        self.assertEqual(count, 1)
+        self.assertIn('| 확인 필요 — 상시근로자 수(2–4명) 대조 |', fixed)
+
+    def test_industry_chips_product_and_tag_groups(self):
+        self.assertEqual(len(interests.INDUSTRIES), 12)
+        self.assertEqual(interests.clean_company({'industry': '정보통신업 (SW)'})['industry'], '정보통신업(SW)')      # 정해 둔 이름으로
+        self.assertEqual(interests.clean_company({'industry': '식품 제조'})['industry'], '식품 제조')
+        self.assertEqual(len(interests.clean_company({'product': '가' * 120})['product']), interests.PRODUCT_CHARS)
+        grouped = [tag for _, tags in interests.TAG_GROUPS for tag in tags]
+        self.assertEqual(len(interests.TAG_GROUPS), 7)
+        self.assertEqual(sorted(grouped), sorted(interests.names()))                    # 정해 둔 분야가 빠짐없이 한 번씩
+        self.assertEqual([len(interests.EMPLOYEE_BANDS), len(interests.REVENUE_BANDS)], [7, 6])
+
+    def test_note_tells_the_product_and_how_to_judge_product_conditions(self):
+        company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'product': 'AI 기반 수면무호흡 진단 SW'}, today=TODAY)
+        note = interests.note(company, [], TODAY)
+        self.assertIn('- 주력 제품·기술: AI 기반 수면무호흡 진단 SW', note)
+        self.assertIn('"슬립테크 기업"', note)
+        self.assertIn('주력 제품·기술과 대조합니다', note)
+        self.assertNotIn('주력 제품·기술 미입력"으로', note.split('주력 제품·기술과 대조합니다')[0])
+        blank = interests.note({**company, 'product': ''}, [], TODAY)
+        self.assertIn('비어 있음(모름): ', blank)
+        self.assertIn('주력 제품·기술', blank.split('비어 있음(모름): ')[1].split('\n')[0])
+        self.assertIn('"확인 필요 — 주력 제품·기술 미입력"', blank)
+        self.assertNotIn('product', interests.gaps(company))                             # 신청 자격을 글자로 대조하는 항목은 그대로
+
+    def test_possible_needs_the_product_when_the_notice_names_one(self):
+        company = interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'founded': '2022-03', 'industry': '제조업'}, today=TODAY)
+        table = ('| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n'
+                 '| A[1] | 강원 소재 의료기기 제조기업 | 가능 — 강원 소재 |\n'
+                 '| B[2] | 슬립테크 기업 | 가능 — 중소기업 |\n'
+                 '| C[3] | 강원 소재 중소기업, AI 도입 수요기업 | 가능 — 강원 소재 |\n'
+                 '| D[4] | 창업 7년 이내 창업기업 | 가능 — 중소기업 |')
+        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        rows = fixed.split('\n')[2:]
+        self.assertEqual(count, 2)
+        self.assertTrue(rows[0].endswith('| 확인 필요 — 주력 제품·기술 미입력 |') and rows[1].endswith('| 확인 필요 — 주력 제품·기술 미입력 |'), fixed)
+        self.assertTrue(rows[2].endswith('| 가능 — 강원 소재 |') and rows[3].endswith('| 가능 — 중소기업 |'))      # 도입 수요·창업 단계는 제품 조건이 아니다
+        known = {**company, 'product': '수면무호흡 진단 의료기기'}
+        self.assertEqual(interests.fix_judgements(table, interests.gaps(known), known, TODAY)[1], 0)      # 주력 제품·기술을 알면 모델의 판정을 둔다
+
+    def test_questionnaire_shows_until_done_or_later_and_only_for_sparse_companies(self):
+        self.assertTrue(interests.needs_questionnaire({}))                                # 새 계정
+        old = {'company': {'employees': 12, 'industry': '소프트웨어 개발'}, 'conditions': {'region': ['강원']}}
+        self.assertTrue(interests.needs_questionnaire(old))                               # 예전 계정: 아는 것이 둘
+        self.assertFalse(interests.needs_questionnaire({**old, 'onboarding': 'later'}))
+        self.assertFalse(interests.needs_questionnaire({**old, 'onboarding': 'done'}))
+        self.assertFalse(interests.needs_questionnaire({'company': {'region': '강원', 'employees': 12, 'industry': '소프트웨어 개발'}}))      # 셋이면 묻지 않는다
+        self.assertTrue(interests.needs_questionnaire({'conditions': {'applicant': '개인사업자'}}))     # 예전 첫 만남의 기업 형태 하나
+        self.assertEqual(interests.known({**interests.EMPTY, 'product': 'x', 'city': '춘천'}), 0)      # 셈은 신청 자격 항목만
+
+    def test_update_profile_takes_numbers_bands_industry_and_product(self):
+        stored = {'company': interests.clean_company({'region': '강원'})}
+        result = interests.update({'employees': 12, 'revenue': '3.5억', 'industry': '제조업', 'product': '식품용 포장재'}, lambda: stored['company'],
+                                  lambda company: stored.update(company=company))
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual({key: stored['company'][key] for key in ('employees', 'revenue', 'industry', 'product')},
+                         {'employees': '10-49', 'revenue': '1-10', 'industry': '제조업', 'product': '식품용 포장재'})
+        self.assertEqual(json.loads(result.text)['saved'], ['상시근로자 수', '최근 매출', '업종', '주력 제품·기술'])
+        self.assertTrue(interests.update({'employees': -3}, lambda: stored['company'], lambda company: None).is_error)
+        properties = interests.SPEC['function']['parameters']['properties']
+        self.assertEqual(properties['industry']['enum'], list(interests.INDUSTRIES))
+        self.assertIn('product', properties)
+        self.assertIn('10–49명', interests.SPEC['function']['description'])
+
+
+class QuestionnaireWebTests(unittest.TestCase):
+    """설문: 고를 값과 상태, 에이전트 대화에 띄울지, 이대로 찾기(start) · 나중에 · 시트 저장, /?profile=1."""
+    setUp = AgentMainTests.setUp
+    make_app, client, state, post, settle, database = (AgentMainTests.make_app, AgentMainTests.client, AgentMainTests.state, AgentMainTests.post,
+                                                       AgentMainTests.settle, AgentMainTests.database)
+
+    def test_profile_serves_the_choices_and_state(self):
+        kim = self.client()
+        first = kim.get('/api/profile').json()
+        choices = first['choices']
+        self.assertEqual([entry['name'] for entry in choices['employees']], ['1인', '2–4명', '5–9명', '10–49명', '50–99명', '100–299명', '300명 이상'])
+        self.assertEqual([entry['name'] for entry in choices['revenue']], ['매출 없음', '1억 미만', '1–10억', '10–50억', '50–120억', '120억 이상'])
+        self.assertEqual(choices['industries'], list(interests.INDUSTRIES))
+        self.assertEqual([group['name'] for group in choices['tag_groups']], ['디지털', '바이오·헬스', '모빌리티·제조', '에너지·환경', '농식품·생활', '문화·서비스', '사업 단계'])
+        self.assertIn('춘천', choices['cities']['강원'])
+        self.assertNotIn('서울', choices['cities'])                                       # 시·군 목록이 없는 곳은 칩도 없다
+        self.assertEqual((first['onboarding'], first['company']['product']), ('', ''))
+        self.assertEqual(first['receive'], {'available': True, 'times': ['08:00', '09:00', '10:00', '13:00', '18:00'], 'time': '10:00', 'off': False,
+                                            'mail': True, 'mail_ok': True})
+        self.assertTrue(self.state(kim)['questionnaire'])                                 # 새 계정은 에이전트 대화에 설문이 뜬다
+        self.assertEqual(kim.post('/api/profile', json={'onboarding': 'maybe'}, headers=API).status_code, 400)
+        self.assertEqual(kim.post('/api/profile', json={'receive': {'time': '25:00'}}, headers=API).json()['field'], 'receive')
+        later = kim.post('/api/profile', json={'onboarding': 'later'}, headers=API).json()
+        self.assertEqual(later['onboarding'], 'later')
+        self.assertFalse(self.state(kim)['questionnaire'])                                # 나중에: 다시 띄우지 않는다
+        self.assertEqual(self.state(kim)['tasks'], [])                                    # 아무것도 만들지 않는다
+
+    def test_existing_accounts_with_old_values_see_it_once_prefilled(self):
+        database = self.database()
+        database.save_profile('kim', {'company': {'employees': 12, 'industry': '소프트웨어 개발'}, 'conditions': {'region': ['강원']}}, 1.0)
+        database.save_task('kim', tasks.clean({'title': tasks.DAILY_TITLE, 'what': 'w', 'kind': tasks.DAILY, 'topics': ['AI·SW'], 'time': '09:00', 'mail': True}))
+        kim = self.client()
+        self.assertTrue(self.state(kim)['questionnaire'])
+        profile = kim.get('/api/profile').json()
+        self.assertEqual((profile['company']['employees'], profile['company']['industry'], profile['tags']), ('10-49', '소프트웨어 개발', ['인공지능']))
+        self.assertEqual((profile['receive']['time'], profile['receive']['mail']), ('09:00', True))
+        lee = self.client('lee', 'plain-password')
+        self.database().save_profile('lee', {'company': {'region': '강원', 'applicant': '법인 중소기업', 'employees': 7}}, 1.0)
+        self.assertFalse(self.state(lee)['questionnaire'])                                # 셋 이상 알면 띄우지 않는다
+
+    def test_start_saves_everything_marks_done_and_starts_the_first_report(self):
+        kim = self.client()
+        bad = self.post(kim, action='start', company={'founded': '2099-01'}, tags=['인공지능'])
+        self.assertEqual((bad.status_code, bad.json()['field']), (400, 'founded'))
+        self.assertEqual(self.state(kim)['tasks'], [])                                    # 틀린 값이면 아무것도 저장하지 않는다
+        company = {'region': '강원', 'city': '춘천', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': '10-49', 'revenue': '1-10',
+                   'industry': '정보통신업(SW)', 'product': 'AI 기반 수면무호흡 진단 SW', 'certs': ['벤처기업'], 'leader': ['청년']}
+        started = self.post(kim, action='start', company=company, tags=['인공지능', '슬립테크'], regions=['강원'], nationwide=True,
+                            receive={'time': '13:00', 'mail': False}).json()
+        self.assertFalse(started['questionnaire'])
+        daily = started['tasks'][0]
+        self.assertEqual((daily['time'], daily['mail'], daily['paused'], daily['topics']), ('13:00', False, False, ['인공지능', '슬립테크']))
+        self.settle(kim)
+        self.assertTrue(self.calls and self.calls[-1][0][-1]['content'].startswith('[맡긴 일 실행]'))      # 그 대화에서 바로 찾기 시작한다(첫 보고)
+        profile = kim.get('/api/profile').json()
+        self.assertEqual(profile['onboarding'], 'done')
+        self.assertEqual({key: profile['company'][key] for key in company}, company)
+        self.assertEqual(profile['conditions']['region'], ['강원'])
+        self.assertIn('주력 제품·기술: AI 기반 수면무호흡 진단 SW', self.calls[-1][1].system_note)       # 첫 보고에 내 정보가 간다
+        again = self.post(kim, action='start', company={**company, 'product': ''}, tags=['인공지능'], receive={'time': ''}).json()
+        self.settle(kim)
+        self.assertEqual((again['tasks'][0]['paused'], len(again['tasks'])), (True, 1))      # 받지 않음 = 데일리 보고를 멈춰 둔다(첫 찾기는 한다)
+
+    def test_sheet_save_changes_the_daily_report_without_starting_it(self):
+        kim = self.client()
+        saved = kim.post('/api/profile', json={'company': {'region': '강원'}, 'receive': {'time': '08:00', 'mail': True}, 'onboarding': 'done'}, headers=API).json()
+        self.assertEqual((saved['receive']['time'], saved['receive']['off'], saved['onboarding']), ('08:00', False, 'done'))
+        state = self.state(kim)
+        self.assertEqual((len(state['tasks']), state['tasks'][0]['time'], state['tasks'][0]['mail'], state['running']), (1, '08:00', True, False))
+        kim.post('/api/profile', json={'receive': {'time': '', 'mail': True}}, headers=API)
+        self.assertTrue(self.state(kim)['tasks'][0]['paused'])
+        kim.post('/api/profile', json={'receive': {'time': '18:00', 'mail': False}}, headers=API)
+        daily = self.state(kim)['tasks'][0]
+        self.assertEqual((daily['time'], daily['paused'], daily['mail']), ('18:00', False, False))
+        lee = self.client('lee', 'plain-password')                                       # 메일 주소가 없는 계정은 메일을 켜지 않는다
+        lee.post('/api/profile', json={'receive': {'time': '09:00', 'mail': True}}, headers=API)
+        self.assertEqual((self.state(lee)['tasks'][0]['mail'], lee.get('/api/profile').json()['receive']['mail_ok']), (False, False))
+        mute = self.client('kim')
+        self.assertEqual(len(self.state(mute)['tasks']), 1)
+
+    def test_profile_link_survives_the_login_page(self):
+        from starlette.testclient import TestClient
+        guest = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
+        self.assertEqual(guest.get('/?profile=1').headers['location'], '/login?next=profile')
+        self.assertEqual(guest.get('/?view=accounts').headers['location'], '/login?next=accounts')
+        signed = guest.post('/login', data={'username': 'kim', 'password': PASSWORD, 'next': 'profile'}, headers=ORIGIN)
+        self.assertEqual((signed.status_code, signed.headers['location']), (303, '/?profile=1'))
+        self.assertEqual(guest.get('/?profile=1').status_code, 200)
+        odd = TestClient(self.app, base_url='http://localhost', follow_redirects=False).post('/login', data={'username': 'kim', 'password': PASSWORD, 'next': 'https://evil.test'}, headers=ORIGIN)
+        self.assertEqual(odd.headers['location'], '/')                                    # 정해 둔 곳만
+        script = guest.get('/static/login.js').text
+        self.assertIn("profile: '/?profile=1'", script)
+        page = guest.get('/').text
+        self.assertIn('/static/conditions.js', page)
+        self.assertEqual(guest.get('/static/conditions.js').status_code, 200)
+        self.assertIn("get('profile') === '1'", guest.get('/static/app.js').text)
+
+    def test_conditions_are_one_store_for_both_layouts(self):
+        kim = self.client()
+        kim.post('/api/profile', json={'tags': ['인공지능', '드론']}, headers=API)
+        chosen = kim.post('/api/conditions', json={'region': ['강원', '충북'], 'nationwide': False, 'fields': ['드론', '없는 분야'], 'period': {'kind': 'year'}},
+                          headers=API).json()['conditions']
+        self.assertEqual(chosen, {'region': ['강원', '충북'], 'nationwide': False, 'fields': ['드론'], 'period': {'kind': 'year', 'from': '', 'to': ''}})
+        self.assertEqual(kim.get('/api/profile').json()['conditions'], chosen)
+        self.assertEqual(kim.get('/api/me').json()['conditions'], chosen)
+        self.assertEqual(kim.post('/api/conditions', json={'region': []}, headers=API).json()['conditions']['nationwide'], True)     # 지역이 없으면 전국
 
 
 class Anonymous:

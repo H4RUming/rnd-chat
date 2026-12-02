@@ -1,10 +1,12 @@
-// 내 정보: 기업 정보와 관심 분야 태그. app.js 다음에 읽혀 그 안의 el · icon · api · state · VIEWS · setView · renderFilters 를 쓴다.
-// 고치면 바로(글은 잠깐 멈춘 뒤) 저장한다. 서버가 받지 않은 값은 그 칸 아래에 이유를 보인다.
+// 내 정보 설문: 회사 · 하는 일 · 인증·대표자 · 관심 분야 · 받아 보기를 고르는 한 가지 화면.
+// 에이전트 대화 끝에 처음 한 번 뜨고("이대로 찾기"는 저장한 뒤 바로 찾기 시작, "나중에"는 다시 띄우지 않음), 그 밖에는 시트로 연다
+// (첫 화면의 "내 회사" 줄, 오른쪽 "내 조건" 패널, 계정 메뉴의 내 정보, /?profile=1). 시트의 단추는 저장만 한다.
+// app.js 다음에 읽혀 그 안의 el · icon · api · postJson · state · seal 등을 쓴다.
 'use strict';
 
 const profileCache = {data: null, loading: null};
 
-async function loadProfile(force) {                        // → {company, tags, age, conditions, choices}. 실패하면 null
+async function loadProfile(force) {                        // → {company, tags, age, conditions, onboarding, receive, choices}. 실패하면 null
   if (profileCache.data && !force) return profileCache.data;
   if (!profileCache.loading || force) {
     profileCache.loading = api('/api/profile').then((response) => (response.ok ? response.json() : null)).catch(() => null)
@@ -13,11 +15,11 @@ async function loadProfile(force) {                        // → {company, tags
   return profileCache.loading;
 }
 
-function profileApplied(data) {                             // 저장된 내 정보를 화면의 다른 곳(분야 고르기)에도 알린다
+function profileApplied(data) {                             // 저장된 내 정보를 화면의 다른 곳(고르기·패널·내 회사 줄)에도 알린다
   profileCache.data = data;
   state.tags = data.tags;
   if (data.conditions) state.conditions = data.conditions;
-  renderFilters();
+  paintConditions();
 }
 
 const tagKey = (text) => String(text || '').replace(/[\s·ㆍ.,/]+/g, '').toLowerCase();
@@ -33,216 +35,358 @@ function ageText(founded) {                                 // "2022-03" · "202
   return '업력 ' + [years ? `${years}년` : '', months || !years ? `${months}개월` : ''].filter(Boolean).join(' ');
 }
 
-// ── 관심 분야 태그 입력: 칩(×로 빼기) + 글 칸. 적으면 정해 둔 분야가 아래에 뜬다(같은 말로도 찾는다) ──
-function tagInput({tags, taxonomy, max = 20, label = '관심 분야', onChange}) {
-  let list = [...tags], open = [], at = -1;
-  const box = el('div', {class: 'tags', role: 'group', 'aria-label': label});
-  const field = el('input', {type: 'text', class: 'tag-field', maxlength: '20', autocomplete: 'off', role: 'combobox', 'aria-autocomplete': 'list',
-                             'aria-expanded': 'false', 'aria-label': `${label} 더하기`, placeholder: '분야 더하기'});
-  const listbox = el('div', {class: 'tag-suggest', role: 'listbox', 'aria-label': `${label} 추천`});
-  listbox.id = 'tag-suggest-' + Math.random().toString(36).slice(2, 8);
-  field.setAttribute('aria-controls', listbox.id);
-  listbox.hidden = true;
-  const wrap = el('div', {class: 'tag-input'}, box, listbox);
-  const known = () => (typeof taxonomy === 'function' ? taxonomy() : taxonomy) || [];
-  const named = (text) => { const key = tagKey(text); const hit = known().find((entry) => tagKey(entry.name) === key); return hit ? hit.name : text.replace(/\s+/g, ' ').trim(); };
-  const has = (text) => list.some((tag) => tagKey(tag) === tagKey(text));
+// ── 요약: 패널의 줄, 첫 화면의 "내 회사" 한 줄 ──
+const CERT_SHORT = {벤처기업: '벤처', 기업부설연구소: '연구소', 연구전담부서: '전담부서', '특허 보유': '특허'};
+const bandName = (list, value) => ((list || []).find((entry) => entry.value === value) || {}).name || '';
 
-  const close = () => { open = []; at = -1; listbox.hidden = true; field.setAttribute('aria-expanded', 'false'); field.removeAttribute('aria-activedescendant'); };
-  const suggest = () => {
-    const key = tagKey(field.value);
-    if (!key) return close();
-    // 이름에 적은 말이 들어 있으면 맨 위의 것을 고른 채로 둔다(Enter 로 그것을 더한다). 같은 말로만 맞으면 보이기만 한다(Enter 는 적은 그대로, ↓ 로 고른다)
-    const exact = [], starts = [], word = [], contains = [], prefix = [];
-    for (const entry of known()) {
-      if (has(entry.name)) continue;
-      const name = tagKey(entry.name), words = (entry.words || []).map(tagKey);
-      if (name === key) exact.push(entry.name);
-      else if (name.startsWith(key)) starts.push(entry.name);
-      else if (words.includes(key)) word.push(entry.name);
-      else if (name.includes(key)) contains.push(entry.name);
-      else if (words.some((one) => one.startsWith(key))) prefix.push(entry.name);
-    }
-    open = [...exact, ...starts, ...word, ...contains, ...prefix].slice(0, 8);
-    at = exact.length || starts.length || contains.length ? 0 : -1;
-    paintList();
-  };
-  const paintList = () => {
-    listbox.replaceChildren(...open.map((name, index) => {
-      const option = el('div', {class: 'tag-option', role: 'option', id: `${listbox.id}-${index}`, 'aria-selected': String(index === at)}, el('span', {text: name}));
-      option.addEventListener('pointerdown', (event) => { event.preventDefault(); add(name); });      // 칸의 초점을 잃지 않게
-      return option;
-    }));
-    listbox.hidden = !open.length;
-    field.setAttribute('aria-expanded', String(Boolean(open.length)));
-    if (at >= 0) field.setAttribute('aria-activedescendant', `${listbox.id}-${at}`); else field.removeAttribute('aria-activedescendant');
-  };
-  const changed = () => { paint(); if (onChange) onChange([...list]); };
-  const add = (text) => {
-    const tag = named(String(text || ''));
-    field.value = '';
-    close();
-    if (!tag || has(tag) || list.length >= max) return paint();
-    list.push(tag);
-    changed();
-    field.focus();
-  };
-  const remove = (tag) => { list = list.filter((other) => other !== tag); changed(); field.focus(); };
-  const paint = () => {
-    const chips = list.map((tag) => {
-      const out = el('button', {type: 'button', class: 'tag-x', 'aria-label': `${tag} 빼기`, title: '빼기'}, icon('x'));
-      out.addEventListener('click', () => remove(tag));
-      return el('span', {class: 'tag'}, el('span', {text: tag}), out);
-    });
-    field.disabled = list.length >= max;
-    box.replaceChildren(...chips, field);
-  };
-  field.addEventListener('input', suggest);
-  field.addEventListener('keydown', (event) => {
-    if (event.isComposing) return;
-    if (event.key === 'ArrowDown' && open.length) { event.preventDefault(); at = (at + 1) % open.length; paintList(); }
-    else if (event.key === 'ArrowUp' && open.length) { event.preventDefault(); at = (at - 1 + open.length) % open.length; paintList(); }
-    else if (event.key === 'Enter' || event.key === ',') {
-      if (!field.value.trim()) return;
-      event.preventDefault();
-      add(at >= 0 && open[at] ? open[at] : field.value);
-    } else if (event.key === 'Escape' && open.length) { event.stopPropagation(); close(); }
-    else if (event.key === 'Backspace' && !field.value && list.length) remove(list[list.length - 1]);
-  });
-  field.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== field) close(); }, 120));      // 칩을 다시 그리며 잠깐 잃은 초점은 빼고
-  box.addEventListener('click', (event) => { if (event.target === box) field.focus(); });
-  paint();
-  wrap.tags = () => [...list];
-  wrap.set = (next) => { if (next.join('\n') !== list.join('\n')) { list = [...next]; paint(); } };      // 서버가 다듬은 이름으로
-  wrap.pending = () => field.value.trim();                  // 적고 Enter 를 누르지 않은 것
-  return wrap;
+function companyRows(data) {                                // [[이름, 값]] — 아는 것만
+  const company = data.company, choices = data.choices, rows = [];
+  const add = (label, value) => { if (value) rows.push([label, value]); };
+  add('소재지', [company.region, company.city].filter(Boolean).join(' '));
+  add('형태', company.applicant);
+  add('업력', ageText(company.founded).replace('업력 ', ''));
+  add('인원', bandName(choices.employees, company.employees));
+  add('매출', bandName(choices.revenue, company.revenue));
+  add('업종', company.industry);
+  add('제품', company.product);
+  add('인증', company.certs.map((cert) => CERT_SHORT[cert] || cert).join(' · '));
+  add('대표자', company.leader.join(' · '));
+  return rows;
 }
 
-// ── 내 정보 화면 ──
-async function openProfile(page) {
-  const sheet = el('div', {class: 'sheet profile'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
-  page.append(sheet);
-  const data = await loadProfile(true);
-  if (state.view !== 'profile') return;
-  if (!data) return sheet.replaceChildren(el('p', {class: 'none', text: '내 정보를 받지 못했습니다.'}));
-  const choices = data.choices;
-  const company = {...data.company};
+function companyLine(data) {                                // 춘천 · 법인 중소기업 · 업력 4년 9개월 · 10–49명 · 벤처·연구소
+  const company = data.company, choices = data.choices;
+  return [company.city || company.region, company.applicant, ageText(company.founded), bandName(choices.employees, company.employees),
+          company.certs.filter((cert) => cert !== choices.no_cert).map((cert) => CERT_SHORT[cert] || cert).join('·')].filter(Boolean).join(' · ');
+}
+
+function companyShort(data) { return [data.company.city || data.company.region, data.company.applicant].filter(Boolean).join(' · '); }
+
+// ── 설문 ──
+// mode: inline(에이전트 대화 안) | sheet. submit(kind, payload) → [답, 실패 문구]. kind: go(이대로 찾기) | later | save
+function questionnaire(data, mode, submit) {
+  const choices = data.choices, receive = data.receive || {available: false};
+  const company = {...data.company, certs: [...data.company.certs], leader: [...data.company.leader]};
+  const earlier = regionsOf(data.conditions || state.conditions);
+  if (!company.region && earlier.length === 1) company.region = earlier[0];       // 예전 첫 만남에서 고른 지역 하나
   let tags = [...data.tags];
-  const errors = {};                                        // 칸 → 받지 않은 이유
-  const status = el('span', {class: 'saved', 'aria-live': 'polite'});
-  let timer = 0, chain = Promise.resolve(), stamp = 0;
+  const pick = {time: receive.off ? '' : receive.time || '', mail: Boolean(receive.mail && receive.mail_ok), touched: false};
+  const born = /^(\d{4})-(\d{2})(-\d{2})?$/.exec(company.founded || '');
+  const when = {year: born ? born[1] : '', month: born ? String(Number(born[2])) : '', day: born && born[3] ? born[3] : ''};
+  const errors = {}, paints = [];
+  const known = new Set(choices.taxonomy.map((entry) => tagKey(entry.name)));
+  const grouped = new Set(choices.tag_groups.flatMap((group) => group.tags.map(tagKey)));
+  const hasTag = (name) => tags.some((tag) => tagKey(tag) === tagKey(name));
+  const stem = (city) => String(city || '').replace(/\s+/g, '').replace(/(.{2,})[시군구]$/, '$1');
+  const form = el('div', {class: 'qform ' + (mode === 'inline' ? 'inline' : 'modal')});
 
-  const save = (part) => {                                  // part: {company} | {tags}. 차례대로 보내고, 마지막 답으로 화면을 맞춘다
-    const ticket = ++stamp;
-    status.textContent = '저장 중';
-    chain = chain.then(async () => {
-      const [reply, failed] = await postJson('/api/profile', part);
-      if (!reply) return;
-      for (const key of Object.keys(errors)) delete errors[key];
-      if (failed) {
-        errors[reply.field || 'form'] = failed;
-        status.textContent = '';
-      } else {
-        profileApplied(reply);
-        if (part.tags && ticket === stamp) tagBox.set(reply.tags);
-        if (ticket === stamp) status.textContent = '저장됨';
-      }
-      paintErrors();
-    });
+  // 설립 연월 → "YYYY-MM"(전에 날까지 적었고 연월이 같으면 날도 둔다). 비우면 모름, 틀리면 null
+  const foundedValue = () => {
+    const year = when.year.trim(), month = when.month.trim();
+    if (!year && !month) return '';
+    const y = Number(year), m = Number(month), now = new Date();
+    if (!/^\d{4}$/.test(year) || !/^\d{1,2}$/.test(month) || m < 1 || m > 12 || y < 1900) return null;
+    if (y > now.getFullYear() || (y === now.getFullYear() && m > now.getMonth() + 1)) return null;
+    const head = `${y}-${String(m).padStart(2, '0')}`;
+    return born && head === `${born[1]}-${born[2]}` && when.day ? head + when.day : head;
   };
-  const saveCompany = (delay) => {                          // 글 칸은 잠깐 멈춘 뒤에, 고르는 칸은 바로
-    clearTimeout(timer);
-    timer = setTimeout(() => save({company: {...company}}), delay || 0);
+  const answered = {
+    region: () => Boolean(company.region), applicant: () => Boolean(company.applicant), founded: () => Boolean(foundedValue()),
+    employees: () => Boolean(company.employees), revenue: () => Boolean(company.revenue), industry: () => Boolean(company.industry),
+    product: () => Boolean(company.product.trim()), certs: () => company.certs.length > 0, leader: () => company.leader.length > 0,
+    tags: () => tags.length > 0, time: () => receive.available && pick.touched, mail: () => receive.available && pick.touched,
   };
+  const SECTIONS = [
+    {key: 'company', title: '회사', rows: ['region', 'applicant', 'founded', 'employees', 'revenue']},
+    {key: 'work', title: '하는 일', rows: ['industry', 'product']},
+    {key: 'certs', title: '인증·대표자', rows: ['certs', 'leader']},
+    {key: 'tags', title: '관심 분야', rows: ['tags']},
+    ...(receive.available ? [{key: 'receive', title: '받아 보기', rows: ['time', 'mail']}] : []),
+  ];
 
-  const errorLine = (key) => el('p', {class: 'pref-error pad', role: 'alert', 'data-error': key, hidden: ''});
-  const paintErrors = () => {
-    for (const line of sheet.querySelectorAll('[data-error]')) {
-      const text = errors[line.dataset.error] || '';
-      line.textContent = text;
-      line.hidden = !text;
-    }
-    for (const input of sheet.querySelectorAll('[data-field]')) {
-      if (errors[input.dataset.field]) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+  const repaint = () => {
+    const active = document.activeElement, key = active && form.contains(active) ? active.dataset.k : '';
+    for (const paint of paints) paint();
+    if (key && document.activeElement !== active) {
+      const again = [...form.querySelectorAll('[data-k]')].find((node) => node.dataset.k === key);
+      if (again) again.focus({preventScroll: true});
     }
   };
-  const row = (label, ...value) => el('div', {class: 'pref'}, el('span', {class: 'pref-label', text: label}), el('div', {class: 'pref-value'}, ...value));
-  const textInput = (key, label, extra) => {
-    const input = el('input', {type: 'text', 'data-field': key, 'aria-label': label, autocomplete: 'off', ...extra});
-    input.value = company[key] === null || company[key] === undefined ? '' : String(company[key]);
-    input.addEventListener('input', () => { company[key] = input.value.trim(); saveCompany(700); });
-    return input;
-  };
-  const numberInput = (key, label, unit, extra) => {
-    const input = el('input', {type: 'number', min: '0', inputmode: 'decimal', 'data-field': key, 'aria-label': label, ...extra});
-    input.value = company[key] === null || company[key] === undefined ? '' : String(company[key]);
-    input.addEventListener('input', () => { company[key] = input.value === '' ? null : input.value; saveCompany(700); });
-    return el('span', {class: 'with-unit'}, input, el('span', {class: 'unit', text: unit}));
-  };
-  const chips = (key, options, multi, none) => {           // options: [{value, name}] · none: 다른 것과 함께 고를 수 없는 값(없음)
-    const group = el('div', {class: 'choices', role: 'group', 'data-field': key});
-    const paint = () => group.replaceChildren(...options.map((option) => {
-      const on = multi ? company[key].includes(option.value) : company[key] === option.value;
-      const button = el('button', {type: 'button', 'aria-pressed': String(on)}, el('span', {text: option.name}));
-      button.addEventListener('click', () => {
-        if (!multi) company[key] = on ? '' : option.value;
-        else if (on) company[key] = company[key].filter((value) => value !== option.value);
-        else company[key] = option.value === none ? [none] : [...company[key].filter((value) => value !== none), option.value];
-        paint();
-        saveCompany();
-      });
+  // 칩 묶음. options() → [{value, name, soft, disabled}], on(option), choose(option)
+  const chips = (key, options, on, choose, className) => {
+    const box = el('div', {class: 'qchips' + (className ? ' ' + className : ''), role: 'group'});
+    paints.push(() => box.replaceChildren(...options().map((option) => {
+      const button = el('button', {type: 'button', class: 'qchip' + (option.soft ? ' soft' : ''), 'aria-pressed': String(Boolean(on(option))),
+                                   'data-k': `${key}:${option.value}`}, el('span', {text: option.name}));
+      button.disabled = Boolean(option.disabled);
+      button.addEventListener('click', () => { choose(option); delete errors[key]; repaint(); });
       return button;
-    }));
-    paint();
-    return group;
+    })));
+    return box;
   };
+  const single = (key, list, unknown) => chips(key, () => [...list.map((entry) => (typeof entry === 'string' ? {value: entry, name: entry} : entry)),
+                                                            ...(unknown ? [{value: '', name: unknown, soft: true}] : [])],
+                                               (option) => company[key] === option.value,
+                                               (option) => { company[key] = company[key] === option.value && option.value ? '' : option.value; });
+  const multi = (key, list, none) => chips(key, () => [...list.map((entry) => (typeof entry === 'string' ? {value: entry, name: entry} : entry)), {value: none, name: none, soft: true}],
+                                           (option) => company[key].includes(option.value),
+                                           (option) => {
+                                             const on = company[key].includes(option.value);
+                                             if (on) company[key] = company[key].filter((value) => value !== option.value);
+                                             else company[key] = option.value === none ? [none] : [...company[key].filter((value) => value !== none), option.value];
+                                           });
+  const errorLine = (key) => {
+    const line = el('p', {class: 'qerr', role: 'alert'});
+    paints.push(() => { line.textContent = errors[key] || ''; line.hidden = !errors[key]; });
+    return line;
+  };
+  const row = (key, label, ...content) => el('div', {class: 'qrow', 'data-row': key}, el('div', {class: 'qlabel', text: label}), el('div', {class: 'qvalue'}, ...content, errorLine(key)));
 
-  // 소재지: 시도 고르기 + 시군(적기)
-  const region = el('select', {'data-field': 'region', 'aria-label': '소재지 시도'},
-                    el('option', {value: '', text: '시도'}), ...choices.regions.map((name) => el('option', {value: name, text: name})));
-  region.value = company.region || '';
-  const city = textInput('city', '소재지 시군', {maxlength: '20', placeholder: '시·군'});
-  city.disabled = !company.region;
-  region.addEventListener('change', () => {
-    company.region = region.value;
-    city.disabled = !region.value;
-    if (!region.value) { company.city = ''; city.value = ''; }
-    saveCompany();
+  // 회사
+  const cityBox = el('div', {class: 'qsub'});
+  const cityChips = chips('city', () => (choices.cities[company.region] || []).map((name) => ({value: name, name})),
+                          (option) => stem(company.city) === option.value, (option) => { company.city = stem(company.city) === option.value ? '' : option.value; });
+  cityBox.append(cityChips);
+  paints.push(() => { cityBox.hidden = !(choices.cities[company.region] || []).length; });
+  const regionChips = chips('region', () => choices.regions.map((name) => ({value: name, name})), (option) => company.region === option.value,
+                            (option) => { const same = company.region === option.value; company.region = same ? '' : option.value; company.city = ''; delete errors.city; });
+  const yearInput = el('input', {type: 'text', inputmode: 'numeric', maxlength: '4', class: 'qinput year', 'aria-label': '설립 연도', autocomplete: 'off', 'data-k': 'year'});
+  const monthInput = el('input', {type: 'text', inputmode: 'numeric', maxlength: '2', class: 'qinput month', 'aria-label': '설립 월', autocomplete: 'off', 'data-k': 'month'});
+  yearInput.value = when.year;
+  monthInput.value = when.month;
+  const ageLine = el('span', {class: 'qcalc'});
+  const foundedChanged = () => {
+    when.year = yearInput.value.replace(/\D/g, '');
+    when.month = monthInput.value.replace(/\D/g, '');
+    const value = foundedValue();
+    ageLine.textContent = value ? ageText(value) : '';
+    delete errors.founded;
+    paintProgress();
+  };
+  yearInput.addEventListener('input', () => { foundedChanged(); if (yearInput.value.length === 4 && !monthInput.value) monthInput.focus(); });
+  monthInput.addEventListener('input', foundedChanged);
+  ageLine.textContent = foundedValue() ? ageText(foundedValue()) : '';
+  // 하는 일
+  const industries = () => [...choices.industries, ...(company.industry && !choices.industries.includes(company.industry) ? [company.industry] : [])];
+  const productInput = el('input', {type: 'text', class: 'qinput wide', maxlength: String(choices.product_chars || 80), 'aria-label': '주력 제품·기술', autocomplete: 'off', 'data-k': 'product'});
+  productInput.value = company.product || '';
+  productInput.addEventListener('input', () => { company.product = productInput.value; delete errors.product; paintProgress(); });
+  // 관심 분야: 묶음마다 칩. 목록에 없는 태그는 마지막 묶음 끝에, 그 뒤에 "직접 적기"
+  const max = choices.max_tags || 20;
+  const toggleTag = (name) => { tags = hasTag(name) ? tags.filter((tag) => tagKey(tag) !== tagKey(name)) : [...tags, name]; };
+  const tagOption = (name) => ({value: name, name, disabled: !hasTag(name) && tags.length >= max});
+  const groups = choices.tag_groups.map((group, index) => {
+    const last = index === choices.tag_groups.length - 1;
+    const box = chips('tag', () => [...group.tags.map(tagOption), ...(last ? tags.filter((tag) => !grouped.has(tagKey(tag))).map(tagOption) : [])],
+                      (option) => hasTag(option.value), (option) => toggleTag(option.value));
+    if (last) box.classList.add('custom-end');
+    return el('div', {class: 'qgroup'}, el('p', {text: group.name}), box);
   });
-  // 설립일: 업력은 저장하지 않고 그날그날 셈한다
-  const founded = el('input', {type: 'date', 'data-field': 'founded', 'aria-label': '설립일', max: new Date().toISOString().slice(0, 10)});
-  founded.value = /^\d{4}-\d{2}-\d{2}$/.test(company.founded || '') ? company.founded : /^\d{4}-\d{2}$/.test(company.founded || '') ? company.founded + '-01' : '';
-  const age = el('span', {class: 'sub age', text: ageText(company.founded)});
-  founded.addEventListener('change', () => { company.founded = founded.value; age.textContent = ageText(founded.value); saveCompany(); });
+  const adder = el('span', {class: 'qadd'});
+  const lastBox = groups.length ? groups[groups.length - 1].querySelector('.qchips') : null;
+  let adding = false;
+  const paintAdder = () => {
+    if (adding) {
+      const field = el('input', {type: 'text', class: 'qinput tagfield', maxlength: '20', 'aria-label': '관심 분야 직접 적기', autocomplete: 'off', 'data-k': 'tagfield'});
+      const finish = (keep) => {
+        if (!adding) return;
+        adding = false;
+        const text = field.value.replace(/\s+/g, ' ').trim();
+        if (keep && text && !hasTag(text) && tags.length < max) {
+          const hit = choices.taxonomy.find((entry) => tagKey(entry.name) === tagKey(text));
+          tags = [...tags, hit ? hit.name : text];
+        }
+        repaint();
+      };
+      field.addEventListener('keydown', (event) => {
+        if (event.isComposing) return;
+        if (event.key === 'Enter') { event.preventDefault(); finish(true); setTimeout(() => { const again = form.querySelector('[data-k="tag:+"]'); if (again) again.focus(); }); }
+        else if (event.key === 'Escape') { event.stopPropagation(); finish(false); }
+      });
+      field.addEventListener('blur', () => finish(true));
+      adder.replaceChildren(field);
+      setTimeout(() => field.focus());
+    } else {
+      const open = el('button', {type: 'button', class: 'qchip soft', 'data-k': 'tag:+'}, el('span', {text: '＋ 직접 적기'}));
+      open.disabled = tags.length >= max;
+      open.addEventListener('click', () => { adding = true; paintAdder(); });
+      adder.replaceChildren(open);
+    }
+    if (lastBox && adder.parentNode !== lastBox) lastBox.append(adder);
+  };
+  paints.push(() => { if (!adding) paintAdder(); else if (lastBox && adder.parentNode !== lastBox) lastBox.append(adder); });
+  const tagCount = el('small');
+  paints.push(() => { tagCount.textContent = tags.length ? `${tags.length}개 고름` : ''; });
+  // 받아 보기: 데일리 보고 시각(받지 않음 = 멈춤)과 메일
+  const times = () => {
+    const list = [...(receive.times || [])];
+    if (pick.time && !list.includes(pick.time)) list.push(pick.time);
+    return [...list.sort().map((time) => ({value: time, name: time})), {value: '', name: '받지 않음', soft: true}];
+  };
+  const timeChips = chips('time', times, (option) => pick.time === option.value, (option) => { pick.time = option.value; pick.touched = true; });
+  const mailChips = chips('mail', () => [{value: 'on', name: '메일로도 받기', disabled: !receive.mail_ok || !pick.time}, {value: 'off', name: '여기에서만', disabled: !pick.time}],
+                          (option) => pick.time !== '' && (option.value === 'on') === pick.mail, (option) => { pick.mail = option.value === 'on'; pick.touched = true; });
 
-  const tagBox = tagInput({tags, taxonomy: choices.taxonomy, max: choices.max_tags, onChange: (next) => { tags = next; save({tags}); }});
-  const applicants = choices.applicants.map((name) => ({value: name, name}));
-  const certs = [...choices.certs.map((name) => ({value: name, name})), {value: choices.no_cert, name: choices.no_cert}];
-  const leaders = [...choices.leaders, {value: choices.no_leader, name: choices.no_leader}];
+  const rows = {
+    region: row('region', '소재지', regionChips, cityBox),
+    applicant: row('applicant', '기업 형태', single('applicant', choices.applicants, '모름')),
+    founded: row('founded', '설립', el('div', {class: 'qinline'}, yearInput, el('span', {text: '년'}), monthInput, el('span', {text: '월'}), ageLine)),
+    employees: row('employees', '상시근로자', single('employees', choices.employees, '모름')),
+    revenue: row('revenue', '최근 매출', single('revenue', choices.revenue, '모름')),
+    industry: row('industry', '업종', chips('industry', () => industries().map((name) => ({value: name, name})), (option) => company.industry === option.value,
+                                            (option) => { company.industry = company.industry === option.value ? '' : option.value; })),
+    product: row('product', '주력 제품·기술', productInput),
+    certs: row('certs', '인증·보유', multi('certs', choices.certs, choices.no_cert)),
+    leader: row('leader', '대표자', multi('leader', choices.leaders.map((entry) => ({value: entry.value, name: entry.name})), choices.no_leader)),
+    tags: el('div', {class: 'qtags', 'data-row': 'tags'}, ...groups, errorLine('tags')),
+    time: row('time', '데일리 보고', timeChips),
+    mail: row('mail', '메일', mailChips),
+  };
+  // 단계 표시: 고른 것이 있는 묶음은 채운다. 누르면 그 묶음으로
+  const steps = el('div', {class: 'qsteps'});
+  const stepButtons = SECTIONS.map((section, index) => {
+    const button = el('button', {type: 'button', 'data-k': 'step:' + section.key}, el('b', {text: String(index + 1)}), el('span', {text: section.title}));
+    button.addEventListener('click', () => { const target = form.querySelector(`[data-sec="${section.key}"]`); if (target) target.scrollIntoView({block: 'start', behavior: 'smooth'}); });
+    steps.append(button);
+    return button;
+  });
+  const count = el('span', {class: 'qcount'});
+  const paintProgress = () => {
+    SECTIONS.forEach((section, index) => stepButtons[index].classList.toggle('done', section.rows.some((key) => answered[key]())));
+    const total = Object.keys(answered).filter((key) => answered[key]()).length;
+    count.textContent = total ? `${total}개 항목 고름` : '';
+  };
+  paints.push(paintProgress);
+  const sections = SECTIONS.map((section) => el('section', {class: 'qsec', 'data-sec': section.key},
+                                                el('h3', null, el('span', {text: section.title}), section.key === 'tags' ? tagCount : null),
+                                                ...section.rows.map((key) => rows[key])));
 
-  sheet.replaceChildren(
-    el('div', {class: 'profile-head'}, status),
-    el('h2', null, '기업'),
-    el('div', {class: 'prefs'},
-       row('소재지', el('span', {class: 'inline'}, region, city)), errorLine('region'), errorLine('city'),
-       row('기업 형태', chips('applicant', applicants, false)), errorLine('applicant'),
-       row('설립일', el('span', {class: 'inline'}, founded, age)), errorLine('founded'),
-       row('상시근로자', numberInput('employees', '상시근로자 수', '명', {step: '1', inputmode: 'numeric'})), errorLine('employees'),
-       row('최근 매출', numberInput('revenue', '최근 매출', '억 원', {step: '0.1'})), errorLine('revenue'),
-       row('업종', textInput('industry', '업종', {maxlength: '40'})), errorLine('industry')),
-    el('h2', null, '인증·보유'),
-    el('div', {class: 'prefs'}, el('div', {class: 'pref wide'}, chips('certs', certs, true, choices.no_cert)), errorLine('certs')),
-    el('h2', null, '대표자'),
-    el('div', {class: 'prefs'}, el('div', {class: 'pref wide'}, chips('leader', leaders, true, choices.no_leader)), errorLine('leader')),
-    el('h2', null, '관심 분야'),
-    el('div', {class: 'prefs'}, el('div', {class: 'pref wide'}, tagBox), errorLine('tags')),
-    errorLine('form'));
-  paintErrors();
+  // 단추
+  const formError = errorLine('form');
+  const busy = (button, on) => { button.disabled = on; button.classList.toggle('waiting', on); };
+  const collect = () => ({company: {...company, product: company.product.trim(), founded: foundedValue() || ''},
+                          tags: [...tags], ...(receive.available ? {receive: {time: pick.time, mail: pick.mail}} : {})});
+  const send = async (kind, button) => {
+    if (button.disabled) return;
+    if (kind !== 'later' && foundedValue() === null) {
+      errors.founded = '설립 연월을 확인해 주세요.';
+      repaint();
+      rows.founded.scrollIntoView({block: 'center', behavior: 'smooth'});
+      return;
+    }
+    busy(button, true);
+    const [reply, failed] = await submit(kind, kind === 'later' ? {} : collect());
+    busy(button, false);
+    if (!failed) return;
+    const field = reply && reply.field === 'city' ? 'region' : reply && reply.field === 'receive' ? 'time' : reply && rows[reply.field] ? reply.field : 'form';
+    errors[field] = failed;
+    repaint();
+    (field === 'form' ? formError : rows[field]).scrollIntoView({block: 'center', behavior: 'smooth'});
+  };
+  const main = el('button', {type: 'button', class: 'pill solid keep qgo', 'data-k': 'go'}, el('span', {text: mode === 'inline' ? '이대로 찾기' : '저장'}));
+  main.addEventListener('click', () => send(mode === 'inline' ? 'go' : 'save', main));
+  const foot = el('div', {class: 'qfoot'}, main);
+  if (mode === 'inline') {
+    const later = el('button', {type: 'button', class: 'pill keep ghost', 'data-k': 'later'}, el('span', {text: '나중에'}));
+    later.addEventListener('click', () => send('later', later));
+    foot.append(later);
+  }
+  foot.append(el('span', {class: 'spacer'}), count);
+  form.append(steps, ...sections, formError, foot);
+  repaint();
+  form.scrollToSection = (key) => { const target = form.querySelector(`[data-sec="${key}"]`); if (target) target.scrollIntoView({block: 'start'}); };
+  return form;
 }
 
-VIEWS.profile = {title: '내 정보', open: openProfile};
+// ── 에이전트 대화 끝에 뜨는 설문 ──
+function questionnaireCard() {
+  const slot = el('div', {class: 'qslot'}, el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  const node = el('article', {class: 'msg assistant onboard'}, seal(), el('div', {class: 'content'}, el('p', {class: 'lead', text: '회사에 맞는 공고만 골라 드릴게요.'}), slot));
+  const submit = async (kind, payload) => {
+    if (kind === 'later') {
+      const [reply, failed] = await postJson('/api/profile', {onboarding: 'later'});
+      if (!reply || failed) return [reply, failed || '저장하지 못했습니다.'];
+      profileApplied(reply);
+      if (state.desk) state.desk.questionnaire = false;
+      dropQuestionnaire();
+      return [reply, ''];
+    }
+    const now = state.conditions || {}, regions = regionsOf(now);
+    const [reply, failed] = await postJson('/api/assistant', {action: 'start', ...payload, nationwide: now.nationwide !== false,
+                                                              regions: regions.length ? regions : payload.company.region ? [payload.company.region] : []});
+    if (!reply || failed) return [reply, failed || '저장하지 못했습니다.'];
+    if (Array.isArray(reply.tasks)) state.desk = reply;
+    const fresh = await loadProfile(true);
+    if (fresh) profileApplied(fresh);
+    loadStatus().catch(() => {});                           // 고른 지역이 검색 조건이, 고른 분야가 관심 분야가 됐다
+    watchDesk().catch(() => {});
+    await openConversation(state.desk.conversation_id);     // 첫 보고를 하는 중인 것이 대화 끝에 보인다
+    return [reply, ''];
+  };
+  loadProfile(true).then((data) => {
+    if (!data) { slot.replaceChildren(el('p', {class: 'none', text: '내 정보를 받지 못했습니다.'})); return; }
+    profileApplied(data);
+    slot.replaceChildren(questionnaire(data, 'inline', submit));
+    if (node.isConnected) node.scrollIntoView({block: 'start'});      // 대화 기록이 있어도 설문의 처음부터 보인다
+  });
+  return node;
+}
+
+function dropQuestionnaire() {                              // 대화 끝의 설문을 거둔다(고르거나 미뤘다, 또는 시트에서 저장했다)
+  const card = $('thread').querySelector('.onboard');
+  if (card) card.remove();
+  if (!$('thread').childElementCount) document.body.classList.add('empty');
+  deskChrome();
+}
+
+// ── 시트: 어디서 열든 같은 설문. 저장만 한다 ──
+const sheetUi = {back: null};
+
+async function openSheet(section) {
+  const sheet = $('qsheet'), body = $('qsheetbody');
+  if (sheet.hidden) sheetUi.back = document.activeElement;
+  closeMenus();
+  sheet.hidden = false;
+  document.body.classList.add('sheet-open');
+  body.replaceChildren(el('p', {class: 'waiting'}, el('span', {class: 'spinner'})));
+  $('qsheetbox').focus({preventScroll: true});
+  const data = await loadProfile(true);
+  if (sheet.hidden) return;
+  if (!data) { body.replaceChildren(el('p', {class: 'none', text: '내 정보를 받지 못했습니다.'})); return; }
+  profileApplied(data);
+  const form = questionnaire(data, 'sheet', async (kind, payload) => {
+    const [reply, failed] = await postJson('/api/profile', {...payload, ...(data.onboarding ? {} : {onboarding: 'done'})});
+    if (!reply || failed) return [reply, failed || '저장하지 못했습니다.'];
+    profileApplied(reply);
+    closeSheet();
+    watchDesk().catch(() => {});                             // 데일리 보고의 시각·메일, 대화 끝의 설문을 다시 본다
+    return [reply, ''];
+  });
+  body.replaceChildren(form);
+  body.scrollTop = 0;
+  if (section) form.scrollToSection(section);
+}
+
+function closeSheet() {
+  const sheet = $('qsheet');
+  if (sheet.hidden) return;
+  sheet.hidden = true;
+  document.body.classList.remove('sheet-open');
+  $('qsheetbody').replaceChildren();
+  if (sheetUi.back && document.contains(sheetUi.back)) sheetUi.back.focus({preventScroll: true});
+  sheetUi.back = null;
+}
+
+$('qsheetclose').addEventListener('click', closeSheet);
+$('qsheet').addEventListener('click', (event) => { if (event.target === $('qsheet')) closeSheet(); });
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || $('qsheet').hidden || (document.activeElement && document.activeElement.classList.contains('tagfield'))) return;
+  event.stopPropagation();
+  event.preventDefault();
+  closeSheet();
+}, true);
 $('profile-open').addEventListener('click', () => {
   $('usermenu').hidden = true;
   $('user').setAttribute('aria-expanded', 'false');
-  setView('profile');
+  openSheet();
 });

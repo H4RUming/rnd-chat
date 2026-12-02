@@ -2,9 +2,11 @@
 
 본문에 들어가는 글은 모두 도구가 찾아온 자료에서 온 것이라 믿을 수 없다. 그래서 전부 이스케이프하고, 링크는 출처 목록에 있는
 http(s) 주소로만 만든다. 메일 프로그램은 스타일 시트를 잘 버리므로 꾸밈은 태그마다 직접 적는다.
+공고 표는 공고마다 카드로 바꾸고(render), 마감까지 남은 날은 모델이 아니라 코드가 보고 날짜로 셈한다.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 import html
@@ -21,57 +23,268 @@ from .tools import ToolResult
 
 _CITE = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
 _BOLD = re.compile(r'\*\*(.+?)\*\*')
-_INK, _SOFT, _LINE, _ACCENT = '#18181b', '#55555d', '#e9e9ec', '#5a3df0'
+_BREAK = re.compile(r'<br\s*/?>', re.I)                  # 모델이 표 칸 안에서 줄을 바꾸려고 적는 태그(글자 그대로 두지 않고 줄바꿈으로)
+_INK, _SOFT, _MUTED, _LINE, _ACCENT = '#18181b', '#55555d', '#8e8e97', '#e9e9ec', '#5a3df0'
+_PAGE, _CARD_LINE, _CARD_RULE = '#f4f4f6', '#e4e4e8', '#efeff2'
 _FONT = "font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',sans-serif"
+# 배지 색(배경, 글자): 마감까지 남은 날(코드가 셈한다)과 내 조건
+_SOON, _LATER, _PAST = ('#fde8ea', '#c22a35'), ('#f1f1f4', '#55555d'), ('#efeff2', '#8e8e97')
+VERDICTS = {'가능': ('#e3f3e9', '#2c7a4b'), '확인 필요': ('#fff3df', '#a86400'), '불가': ('#efeff2', '#55555d')}
+WEEKDAYS = '월화수목금토일'
+DAILY, TASK = 'daily', 'task'                            # render 의 kind: 데일리 보고, 그 밖에 맡긴 일(빈 글이면 대화에서 보낸 메일)
+SPARSE = 3                                               # 아는 회사 정보가 이보다 적으면 데일리 보고 메일 위에 "회사 정보 고르기"를 둔다
+_FULL_DATE = re.compile(r'(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})')
+_SHORT_DATE = re.compile(r'(?<![\d-])(\d{1,2})\s*(?:월\s*|[-./])\s*(\d{1,2})(?!\d)')
+_VERDICT = re.compile(r'^[\s*_]*(가능|확인\s*필요|불가)(?![가-힣])[\s*_]*(?:[—–:\-]+)?\s*(.*)$', re.S)
 
 
-def _inline(text: str, links: dict[int, str]) -> str:
-    """한 줄 안의 글: 이스케이프하고, 굵은 글과 출처 번호만 살린다."""
+def due_date(text: str, today: date) -> date | None:
+    """칸에 적힌 마감일. 날짜가 여럿이면(접수 기간) 가장 늦은 것. 연도가 없으면 오늘에 가까운 쪽 해로 본다. 못 읽으면 None."""
+    text = _CITE.sub(' ', _BOLD.sub(r'\1', str(text or '')))
+    days = []
+    for year, month, day in _FULL_DATE.findall(text):
+        try:
+            days.append(date(int(year), int(month), int(day)))
+        except ValueError:
+            pass
+    if not days and not re.search(r'20\d{2}', text):
+        for month, day in _SHORT_DATE.findall(text):
+            try:
+                found = date(today.year, int(month), int(day))
+            except ValueError:
+                continue
+            if found < today - timedelta(days=180):          # 12월에 적은 "1월 5일"은 다음 해
+                found = date(today.year + 1, found.month, found.day)
+            days.append(found)
+    return max(days) if days else None
+
+
+def dday(end: date, today: date) -> tuple[str, tuple[str, str]]:
+    """마감 배지의 (글, 색): 지났으면 "마감", 오늘이면 "오늘 마감", 사흘 안이면 붉은 "D-n", 그 뒤는 회색 "D-n"."""
+    left = (end - today).days
+    if left < 0:
+        return '마감', _PAST
+    if left == 0:
+        return '오늘 마감', _SOON
+    return f'D-{left}', _SOON if left <= 3 else _LATER
+
+
+def verdict(text: str) -> tuple[str, str]:
+    """내 조건 칸을 (판정, 이유)로. 판정은 가능 · 확인 필요 · 불가 가운데 하나, 그 밖의 글이면 ('', 글)."""
+    found = _VERDICT.match(_BREAK.sub(' ', str(text or '')))
+    if not found:
+        return '', str(text or '').strip()
+    return re.sub(r'\s+', ' ', found[1]), found[2].strip().strip('*_').strip()
+
+
+def notice_columns(header: list[str]) -> dict[str, Any] | None:
+    """공고 표(머리글에 공고명과 마감이 있다)면 칸의 자리, 아니면 None. extra: 어느 자리에도 들지 않은 칸들."""
+    names = [re.sub(r'[\s*_]', '', str(cell)) for cell in header]
+    title = next((at for at, name in enumerate(names) if '공고' in name or '사업명' in name), None)
+    due = next((at for at, name in enumerate(names) if '마감' in name and at != title), None)
+    if title is None or due is None:
+        return None
+    used = {title, due}
+
+    def find(pattern: str) -> int | None:
+        at = next((at for at, name in enumerate(names) if at not in used and re.search(pattern, name)), None)
+        if at is not None:
+            used.add(at)
+        return at
+    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'summary': find(r'요약|내용|지원')}
+    return {**columns, 'extra': [at for at in range(len(names)) if at not in used]}
+
+
+def cited_numbers(text: str) -> list[int]:
+    return [int(part) for group in _CITE.findall(text or '') for part in group.split(',')]
+
+
+def sparse(company: dict[str, Any]) -> bool:
+    """아는 회사 정보가 SPARSE 개보다 적은가(interests.gaps 가 비어 있다고 하지 않는, 값이 있는 항목의 수로 센다)."""
+    from . import interests
+    empty = set(interests.gaps(company))
+    return sum(1 for key in interests.FACTS if key not in empty and company.get(key) not in ('', None, [])) < SPARSE
+
+
+def _inline(text: str, links: dict[int, str], cite: bool = True) -> str:
+    """한 줄 안의 글: 이스케이프하고, 굵은 글과 출처 번호만 살린다. cite=False 면 출처 번호를 지운다(카드 전체가 그 공고로 가는 링크라
+    안에 링크를 또 둘 수 없다)."""
+    text = _BREAK.sub('\n', str(text or ''))
+    if not cite:
+        text = re.sub(r'[ \t]{2,}', ' ', _CITE.sub('', text)).strip()
     safe = _BOLD.sub(r'<strong>\1</strong>', html.escape(text, quote=False))
 
-    def cite(match: re.Match) -> str:
+    def mark(match: re.Match) -> str:
         marks = []
         for part in match.group(1).split(','):
             number = int(part)
             url = links.get(number)
             marks.append(f'<a href="{html.escape(url)}" style="color:{_ACCENT};text-decoration:none">{number}</a>' if url else str(number))
-        return f'<sup style="color:{_SOFT};font-size:11px">[{", ".join(marks)}]</sup>'
-    return _CITE.sub(cite, safe).replace('\n', '<br>')
+        return f'<sup style="color:{_SOFT};font-size:12px">[{", ".join(marks)}]</sup>'
+    return (_CITE.sub(mark, safe) if cite else safe).replace('\n', '<br>')
 
 
-def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str = '') -> tuple[str, str]:
-    """(HTML 본문, 글 본문). 답의 [번호] 는 처음 나온 순서로 다시 매기고 끝에 출처를 붙인다."""
+def _plain(text: str, cite: bool = True) -> str:
+    text = _BOLD.sub(r'\1', _BREAK.sub('\n', str(text or '')))
+    return re.sub(r'[ \t]{2,}', ' ', text if cite else _CITE.sub('', text)).strip()
+
+
+def _badge(label: str, colors: tuple[str, str], size: str = '13.5px', pad: str = '1px 8px') -> str:
+    return (f'<span style="display:inline-block;padding:{pad};border-radius:10px;background:{colors[0]};color:{colors[1]};font-weight:700;'
+            f'font-size:{size};line-height:1.5;white-space:nowrap">{html.escape(label)}</span>')
+
+
+def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dict[int, str], today: date) -> tuple[str, str, int | None]:
+    """공고 표의 한 줄 → (카드 HTML, 글, 링크로 쓴 출처 번호). 카드는 칸마다 그 공고로 가는 링크로 감싸 어디를 눌러도 공고가 열린다
+    (메일 프로그램마다 블록 링크를 다루는 법이 달라, 블록 하나하나를 링크로 감싼다). 출처에 http(s) 주소가 없으면 링크 없이."""
+    def cell(key: str) -> str:
+        at = columns.get(key)
+        return str(row[at]) if at is not None and at < len(row) else ''
+    order = [*cited_numbers(cell('title')), *(number for value in row for number in cited_numbers(str(value)))]
+    used = next((number for number in order if number in links), None)
+    url = links.get(used, '') if used is not None else ''
+    end = due_date(cell('due'), today)
+    if end:
+        when = f'{end.month}월 {end.day}일 마감' if end.year == today.year else f'{end.year}년 {end.month}월 {end.day}일 마감'
+    else:
+        written = _plain(cell('due'), cite=False)
+        when = written if not written or re.search(r'마감|상시|소진|수시', written) else f'마감 {written}'
+    meta = ' · '.join(part for part in (_plain(cell('region'), cite=False), when) if part)
+    badge = dday(end, today) if end else None
+    label, reason = verdict(cell('verdict'))
+    blocks = [(_inline(cell('title'), links, cite=False), f'font-size:18px;font-weight:700;line-height:1.45;color:{_INK}', 18)]
+    if meta or badge:
+        blocks.append((html.escape(meta) + (' ' + _badge(*badge) if badge else ''), f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
+    if _plain(cell('summary'), cite=False):
+        blocks.append((_inline(cell('summary'), links, cite=False), f'font-size:16px;line-height:1.6;color:{_INK}', 10))
+    extras = [(_plain(header[at], cite=False), row[at]) for at in columns['extra'] if at < len(row) and at < len(header) and _plain(row[at], cite=False)]
+    for name, value in extras:
+        blocks.append((f'{html.escape(name)} · {_inline(value, links, cite=False)}', f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
+    judged = bool(label or reason)
+
+    def block(inner: str, style: str) -> str:
+        if url:
+            return f'<a href="{html.escape(url)}" target="_blank" style="display:block;text-decoration:none;{style}">{inner}</a>'
+        return f'<div style="{style}">{inner}</div>'
+    rows = [f'<tr><td>{block(inner, f"{style};padding:{top}px 18px {(12 if judged else 16) if at == len(blocks) - 1 else 0}px")}</td></tr>'
+            for at, (inner, style, top) in enumerate(blocks)]
+    if judged:
+        rows.append(f'<tr><td style="padding:0 18px"><div style="height:1px;line-height:1px;font-size:1px;background:{_CARD_RULE}">&nbsp;</div></td></tr>')
+        shown = (_badge(label, VERDICTS[label], '14px', '2px 10px') + '&nbsp; ' if label else '') + _inline(reason, links, cite=False)
+        rows.append(f'<tr><td>{block(shown, f"font-size:15px;line-height:1.6;color:{_INK};padding:12px 18px 16px")}</td></tr>')
+    page = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border-collapse:separate;'
+            f'background:#ffffff;border:1px solid {_CARD_LINE};border-radius:14px;margin:0 0 12px">{"".join(rows)}</table>')
+    lines = [_plain(cell('title'), cite=False), meta + (f' ({badge[0]})' if badge else ''), _plain(cell('summary'), cite=False),
+             *(f'{name}: {_plain(value, cite=False)}' for name, value in extras),
+             ('내 조건: ' + ' — '.join(part for part in (label, _plain(reason, cite=False)) if part)) if judged else '', url]
+    return page, '\n'.join(line for line in lines if line), used
+
+
+def _heading(text: str) -> str | None:
+    """굵은 글 한 줄만 있는 문단(데일리 보고의 부분 제목 "**이번 주 마감**")이면 그 글."""
+    found = re.fullmatch(r'\s*\*\*([^*\n]{1,40})\*\*\s*[:：]?\s*', text or '')
+    return found[1].strip() if found else None
+
+
+def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str = '', day: str = '', kind: str = '',
+           scope: str = '', setup: str = '') -> tuple[str, str]:
+    """(HTML 본문, 글 본문). 답의 [번호] 는 처음 나온 순서로 다시 매긴다.
+    - 공고 표(머리글에 공고명과 마감)는 공고마다 카드로 싣는다: 공고명, "지역 · M월 D일 마감" 과 남은 날 배지(day 기준으로 코드가 셈한다),
+      내용 요약, 내 조건 배지와 이유. 카드 전체가 그 줄의 출처 주소로 가는 링크다. 다른 표·문단은 그대로 싣는다.
+    - kind: DAILY 면 머리에 "R&D 검색 · 데일리 보고", 날짜, 요점(부분별 공고 수, 없으면 첫 줄)과 scope(검색 조건 한 줄)를 둔다.
+    - setup: "회사 정보 고르기" 단추의 주소(비우면 단추가 없다). link: 끝의 "이어서 보기" 단추 주소.
+    출처 목록은 카드의 링크로 쓰이지 않은 번호만 끝에 붙인다."""
+    try:
+        today = date.fromisoformat(day[:10]) if day else date.today()
+    except ValueError:
+        today = date.today()
     content, cited = renumber(markdown, sources)
     links = {number: source['url'] for number, source in cited if str(source.get('url', '')).startswith(('http://', 'https://'))}
-    parts = []
-    for block in docs.markdown_blocks(content):
-        kind = block['type']
-        if kind == 'heading':
-            parts.append(f'<h3 style="margin:26px 0 8px;font-size:16px;color:{_INK}">{_inline(block["text"], links)}</h3>')
-        elif kind == 'table':
+    blocks = docs.markdown_blocks(content)
+    lead = ''
+    first = _heading(blocks[0]['text']) if blocks and blocks[0]['type'] == 'paragraph' else None
+    if kind == DAILY and blocks and blocks[0]['type'] == 'paragraph' and (first is None or re.search(r'\d', first)):      # 굵게 쓴 요점 줄도
+        lead, _, rest = blocks[0]['text'].partition('\n')       # 맨 첫 줄은 요점 한 줄: 머리에 싣는다
+        if rest.strip():
+            blocks[0] = {**blocks[0], 'text': rest}
+        else:
+            blocks.pop(0)
+    parts, plain, carded = [], [], set()
+    for block in blocks:
+        kind_of = block['type']
+        heading = block['text'] if kind_of == 'heading' else _heading(block['text']) if kind_of == 'paragraph' else None
+        if heading is not None:
+            parts.append(f'<h2 style="margin:30px 0 12px;font-size:19px;line-height:1.4;color:{_INK}">{_inline(heading, links)}</h2>')
+            plain.append(f'■ {_plain(heading)}')
+        elif kind_of == 'table':
+            header, body = block['rows'][0], block['rows'][block.get('header_rows', 1):]
+            columns = notice_columns(header)
+            if columns is not None and body:
+                for row in body:
+                    page, text, used = _card(row, header, columns, links, today)
+                    parts.append(page)
+                    plain.append(text)
+                    if used is not None:
+                        carded.add(used)
+                continue
             rows = []
             for number, row in enumerate(block['rows']):
-                tag, weight = ('th', '600') if number < block.get('header_rows', 1) else ('td', '400')
+                tag, weight = ('th', '700') if number < block.get('header_rows', 1) else ('td', '400')
                 rows.append('<tr>' + ''.join(
-                    f'<{tag} style="border:1px solid {_LINE};padding:7px 9px;text-align:left;vertical-align:top;font-weight:{weight};font-size:13px">'
+                    f'<{tag} style="border:1px solid {_CARD_LINE};padding:9px 10px;text-align:left;vertical-align:top;font-weight:{weight};font-size:15px;line-height:1.5">'
                     f'{_inline(str(cell), links)}</{tag}>' for cell in row) + '</tr>')
-            parts.append(f'<table cellspacing="0" cellpadding="0" style="border-collapse:collapse;width:100%;margin:8px 0 14px">{"".join(rows)}</table>')
-        elif kind in ('bullets', 'numbered'):
-            tag = 'ol' if kind == 'numbered' else 'ul'
-            parts.append(f'<{tag} style="margin:6px 0 12px;padding-left:20px">' + ''.join(f'<li style="margin:3px 0">{_inline(item, links)}</li>' for item in block['items']) + f'</{tag}>')
+            parts.append(f'<div style="overflow-x:auto;margin:8px 0 16px"><table cellspacing="0" cellpadding="0" bgcolor="#ffffff" '
+                         f'style="border-collapse:collapse;width:100%;background:#ffffff">{"".join(rows)}</table></div>')
+            plain.append('\n'.join(' | '.join(_plain(str(cell)) for cell in row) for row in block['rows']))
+        elif kind_of in ('bullets', 'numbered'):
+            tag = 'ol' if kind_of == 'numbered' else 'ul'
+            parts.append(f'<{tag} style="margin:8px 0 14px;padding-left:22px">' + ''.join(
+                f'<li style="margin:4px 0;line-height:1.6">{_inline(item, links)}</li>' for item in block['items']) + f'</{tag}>')
+            plain.append('\n'.join(f'{f"{at}." if tag == "ol" else "-"} {_plain(item)}' for at, item in enumerate(block['items'], 1)))
         else:
-            parts.append(f'<p style="margin:8px 0;line-height:1.65">{_inline(block["text"], links)}</p>')
-    if cited:
-        parts.append(f'<p style="margin:26px 0 6px;font-size:12px;color:{_SOFT}">출처</p><ol style="margin:0;padding-left:20px;font-size:12px;color:{_SOFT}">' + ''.join(
-            f'<li style="margin:2px 0"><a href="{html.escape(source["url"])}" style="color:{_SOFT}">{html.escape(source["title"])}</a></li>' if number in links
-            else f'<li style="margin:2px 0">{html.escape(source["title"])}</li>' for number, source in cited) + '</ol>')
+            parts.append(f'<p style="margin:10px 0;line-height:1.65">{_inline(block["text"], links)}</p>')
+            plain.append(_plain(block['text']))
+    rest = [(number, source) for number, source in cited if number not in carded]
+    if rest:
+        parts.append(f'<div style="margin:30px 0 6px;font-size:13px;color:{_MUTED}">출처</div>' + ''.join(
+            f'<div style="margin:2px 0;font-size:13px;line-height:1.5;color:{_SOFT}">{number}. '
+            + (f'<a href="{html.escape(links[number])}" style="color:{_SOFT}">{html.escape(source["title"])}</a>' if number in links else html.escape(source['title']))
+            + '</div>' for number, source in rest))
+        plain.append('출처\n' + '\n'.join(f'[{number}] {source["title"]}' + (f' — {links[number]}' if number in links else '') for number, source in rest))
+    # 머리
+    if kind == DAILY:
+        kicker, heading = 'R&D 검색 · 데일리 보고', f'{today.month}월 {today.day}일 ({WEEKDAYS[today.weekday()]})'
+        from .tasks import tally                            # tasks 가 이 모듈을 읽으므로 여기서 읽는다
+        counts = tally(markdown)
+        named = [(name, counts[key]) for key, name in (('마감', '이번 주 마감'), ('새 공고', '새 공고'), ('접수 중', '지금 신청 가능')) if key in counts]
+        point_page = ' · '.join(f'{name} <b style="color:{_INK}">{count}</b>' for name, count in named) if named else _inline(lead, links, cite=False)
+        point_plain = ' · '.join(f'{name} {count}' for name, count in named) if named else _plain(lead, cite=False)
+    else:
+        kicker, heading = 'R&D 검색' + (' · 맡긴 일' if kind == TASK else ''), title
+        point_page = point_plain = ''
+    head = (f'<div style="font-size:14px;color:{_MUTED}">{html.escape(kicker)}</div>'
+            f'<h1 style="margin:4px 0 6px;font-size:26px;line-height:1.3;color:{_INK}">{html.escape(heading)}</h1>'
+            + (f'<div style="font-size:16px;color:{_SOFT}">{point_page}</div>' if point_page else '')
+            + (f'<div style="margin-top:4px;font-size:14px;color:{_MUTED}">{html.escape(scope)}</div>' if scope else '')
+            + (f'<div style="margin-top:16px"><a href="{html.escape(setup)}" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:22px;'
+               f'border:1px solid {_ACCENT};background:#ffffff;color:{_ACCENT};text-decoration:none;font-size:15px;font-weight:700">회사 정보 고르기</a></div>' if setup else ''))
+    foot = ''
     if link:
-        parts.append(f'<p style="margin:28px 0 0"><a href="{html.escape(link)}" style="display:inline-block;padding:10px 18px;border-radius:20px;'
-                     f'background:{_ACCENT};color:#ffffff;text-decoration:none;font-size:14px">이어서 묻기</a></p>')
-    page = (f'<div style="{_FONT};color:{_INK};font-size:14px;max-width:760px;margin:0 auto;padding:8px 4px">'
-            f'<h2 style="margin:0 0 14px;font-size:20px">{html.escape(title)}</h2>{"".join(parts)}</div>')
-    plain = content + ('\n\n출처\n' + '\n'.join(f'[{number}] {source["title"]} — {source["url"]}' for number, source in cited) if cited else '') + (f'\n\n{link}' if link else '')
-    return page, plain
+        label = '에이전트에서 이어서 보기' if kind in (DAILY, TASK) else '이어서 묻기'
+        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(link)}" target="_blank" style="display:inline-block;padding:13px 26px;'
+                 f'border-radius:24px;background:{_ACCENT};color:#ffffff;text-decoration:none;font-size:16px;font-weight:700">{label}</a></div>')
+    if kind == DAILY:
+        foot += f'<div style="margin-top:24px;font-size:13px;color:{_MUTED};text-align:center">받는 시각·조건은 에이전트의 내 조건에서 바꿀 수 있습니다.</div>'
+    page = (f'<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<meta name="color-scheme" content="light"><title>{html.escape(title)}</title></head>'
+            f'<body style="margin:0;padding:0;background:{_PAGE}">'
+            f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{_PAGE}" style="background:{_PAGE}"><tr>'
+            f'<td align="center" style="padding:28px 16px 40px">'
+            f'<div style="{_FONT};color:{_INK};font-size:16px;line-height:1.6;max-width:600px;margin:0 auto;text-align:left">'
+            f'{head}{"".join(parts)}{foot}</div></td></tr></table></body></html>')
+    top = [kicker, heading, point_plain, scope, f'회사 정보 고르기: {setup}' if setup else '']
+    text = '\n\n'.join(['\n'.join(line for line in top if line), *(part.strip() for part in plain if part.strip())])
+    return page, text.rstrip() + (f'\n\n{link}' if link else '')
 
 
 def notice(title: str, rows: list[tuple[str, str]], link: str = '', link_label: str = '',

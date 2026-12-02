@@ -101,18 +101,20 @@
   <div id="dock">
     <div id="landing" aria-hidden="true"><svg class="logo" aria-hidden="true"><use href="#i-logo"/></svg></div>
     <div id="qcard" class="qcard" role="group" aria-label="질문" hidden></div>
+    <button id="condstrip" class="condstrip" type="button"></button>
     <form id="composer">
       <div id="attachments" aria-live="polite"></div>
       <textarea id="input" rows="1" placeholder="무엇이든 물어보세요" aria-label="질문"></textarea>
       <div class="composer-foot">
         <button id="attach" class="icon" type="button" aria-label="문서 첨부 (HWP, HWPX, DOCX, PDF)" title="문서 첨부 (HWP, HWPX, DOCX, PDF)"><svg><use href="#i-plus"/></svg></button>
         <input id="file" type="file" accept=".pdf,.hwp,.hwpx,.docx,application/pdf" hidden>
+        <div id="selectors" class="selectors"></div>
         <span class="spacer"></span>
         <span id="counter" hidden></span>
         <button id="send" class="send" type="submit" aria-label="보내기" title="보내기 (Enter)" disabled><svg><use id="sendicon" href="#i-up"/></svg></button>
       </div>
     </form>
-    <div id="filters" class="filters"></div>
+    <button id="mine" class="mine" type="button" hidden></button>
     <div id="can" class="can" aria-label="할 수 있는 일">
       <button type="button" data-q="매주 월요일 아침에 새 공고를 정리해서 메일로 보내줘"><svg aria-hidden="true"><use href="#i-mail"/></svg><span>매주 정리해서 메일로</span></button>
       <button type="button" data-q="마감 3일 전에 알려줘: "><svg aria-hidden="true"><use href="#i-bell"/></svg><span>마감 전에 알려 주기</span></button>
@@ -121,15 +123,23 @@
       <button type="button" data-q="나한테 맞는지 봐줘: "><svg aria-hidden="true"><use href="#i-check"/></svg><span>나한테 맞는지 보기</span></button>
     </div>
     <div id="suggestions" class="suggestions">
-      <button type="button" data-q="신청할 수 있는 AI 지원사업과 마감일 알려줘"><svg aria-hidden="true"><use href="#i-megaphone"/></svg><strong>지금 신청할 수 있는 지원사업</strong></button>
-      <button type="button" data-q="최근 3년 기술 분야 공고 수를 연도별·부처별 표로 정리해줘"><svg aria-hidden="true"><use href="#i-trend"/></svg><strong>공고가 늘었는지 줄었는지</strong></button>
-      <button type="button" data-q="인공지능 반도체 국가R&amp;D 과제의 최근 3년 연도별·부처별 건수 알려줘"><svg aria-hidden="true"><use href="#i-flask"/></svg><strong>국가R&amp;D 과제 현황</strong></button>
-      <button type="button" data-action="attach"><svg aria-hidden="true"><use href="#i-clip"/></svg><strong>신청서 양식 채우기</strong></button>
+      <button type="button" data-q="지금 신청할 수 있는 공고 찾아줘">지금 신청할 수 있는 공고</button>
+      <button type="button" data-q="이번 주에 마감하는 공고 알려줘">이번 주 마감</button>
+      <button type="button" data-q="국가R&amp;D 과제 찾아줘: ">국가 R&amp;D 과제 찾기</button>
+      <button type="button" data-action="attach">신청서 양식 채우기</button>
     </div>
   </div>
 </main>
 
 <aside id="drawer" class="drawer" hidden></aside>
+<aside id="conds" class="conds" aria-label="내 조건"></aside>
+<div id="condsback" class="condsback" hidden></div>
+<div id="qsheet" class="qsheet" role="dialog" aria-modal="true" aria-labelledby="qsheettitle" hidden>
+  <div id="qsheetbox" class="qsheet-box" tabindex="-1">
+    <div class="qsheet-head"><strong id="qsheettitle">내 정보</strong><span class="spacer"></span><button id="qsheetclose" class="icon" type="button" aria-label="닫기" title="닫기 (Esc)"><svg><use href="#i-x"/></svg></button></div>
+    <div id="qsheetbody" class="qsheet-body"></div>
+  </div>
+</div>
 <div id="pop" class="confirm" role="dialog" aria-modal="false" hidden></div>
 
 <div id="drop" hidden><div><svg><use href="#i-download"/></svg><span>HWP · HWPX · DOCX · PDF</span></div></div>
@@ -152,5 +162,6 @@
 </dialog>
 <script src="/static/app.js"></script>
 <script src="/static/profile.js"></script>
+<script src="/static/conditions.js"></script>
 </body>
 </html>

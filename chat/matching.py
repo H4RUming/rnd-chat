@@ -152,9 +152,9 @@ def _applicant_check(text: str, company: dict[str, Any]) -> list[tuple[str, str,
     elif kind == '중견기업' and _SME.search(text) and not re.search(r'대기업\s*(?:은\s*)?제외', text):
         found.append(('applicant', 'no', '기업 형태 어긋남(중소기업 대상)'))
     if _SMALL.search(text):
-        employees = company.get('employees')
-        found.append(('employees', 'missing', '소상공인 여부: 상시근로자 미입력') if employees is None else
-                     ('employees', 'value', f'소상공인 기준과 대조(상시근로자 {employees:,}명)'))
+        employees = interests.band_name('employees', company.get('employees'))      # 상시근로자는 구간(예: 10–49명)
+        found.append(('employees', 'missing', '소상공인 여부: 상시근로자 미입력') if not employees else
+                     ('employees', 'value', f'소상공인 기준과 대조(상시근로자 {employees})'))
     return found
 
 
