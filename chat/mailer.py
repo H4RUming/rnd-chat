@@ -79,6 +79,7 @@ def verdict(text: str) -> tuple[str, str]:
 
 def notice_columns(header: list[str]) -> dict[str, Any] | None:
     """공고 표(머리글에 공고명과 마감이 있다)면 칸의 자리, 아니면 None. prepare: 준비할 것(제출 서류·사전 요건, 없던 옛 보고는 None).
+    money: 지원 금액(9라운드부터. "지원 내용"처럼 금액이라 하지 않은 옛 칸은 summary 로 읽는다).
     extra: 어느 자리에도 들지 않은 칸들."""
     names = [re.sub(r'[\s*_]', '', str(cell)) for cell in header]
     title = next((at for at, name in enumerate(names) if '공고' in name or '사업명' in name), None)
@@ -92,8 +93,8 @@ def notice_columns(header: list[str]) -> dict[str, Any] | None:
         if at is not None:
             used.add(at)
         return at
-    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'summary': find(r'요약|내용|지원'),
-               'prepare': find(r'준비|서류')}
+    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'money': find(r'금액|규모'),
+               'summary': find(r'요약|내용|지원'), 'prepare': find(r'준비|서류')}
     return {**columns, 'extra': [at for at in range(len(names)) if at not in used]}
 
 
@@ -147,6 +148,20 @@ def prepare_items(text: str) -> list[str]:
     return items
 
 
+def money_items(text: str) -> list[str]:
+    """지원 금액 칸 → 낱낱의 줄(" · " 로 이어 쓴다). "공고문 확인"이면 빈 목록(카드 전체가 공고문 링크라 따로 싣지 않는다)."""
+    return prepare_items(text)
+
+
+# 금액만 굵게(줄마다 "1단계 진단: 최대 5천만 원"처럼 말과 금액이 섞여 있어, 금액이 먼저 눈에 들어오게)
+_AMOUNT = re.compile(r'(?:(?:최대|최고|총|월|연)\s*)?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:조|억|천만|백만|만|천)?(?:\s*\d+(?:,\d{3})*\s*(?:천만|백만|만|천))*\s*원')
+
+
+def _amounts(text: str) -> str:
+    safe = html.escape(_plain(text, cite=False), quote=False)
+    return _AMOUNT.sub(lambda found: f'<strong>{found.group(0)}</strong>', safe)
+
+
 def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dict[int, str], today: date) -> tuple[str, str, int | None]:
     """공고 표의 한 줄 → (카드 HTML, 글, 링크로 쓴 출처 번호). 카드는 칸마다 그 공고로 가는 링크로 감싸 어디를 눌러도 공고가 열린다
     (메일 프로그램마다 블록 링크를 다루는 법이 달라, 블록 하나하나를 링크로 감싼다). 출처에 http(s) 주소가 없으면 링크 없이."""
@@ -171,6 +186,11 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
         blocks.append((html.escape(meta) + (' ' + _badge(*badge) if badge else ''), f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
     if _plain(cell('summary'), cite=False):
         blocks.append((_inline(cell('summary'), links, cite=False), f'font-size:16px;line-height:1.6;color:{_INK}', 10))
+    money = money_items(cell('money'))
+    if money:
+        # 단계·연차마다 한 줄. 이름표는 준비할 것과 같은 모양
+        blocks.append((f'<span style="display:block;margin:0 0 3px;font-size:13px;font-weight:700;line-height:1.4;color:{_MUTED}">지원 금액</span>'
+                       + '<br>'.join(_amounts(item) for item in money), f'font-size:15.5px;line-height:1.65;color:{_INK}', 12))
     extras = [(_plain(header[at], cite=False), row[at]) for at in columns['extra'] if at < len(row) and at < len(header) and _plain(row[at], cite=False)]
     for name, value in extras:
         blocks.append((f'{html.escape(name)} · {_inline(value, links, cite=False)}', f'font-size:15px;line-height:1.6;color:{_SOFT}', 6))
@@ -207,6 +227,7 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     page = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border-collapse:separate;'
             f'background:#ffffff;border:1px solid {_CARD_LINE};border-radius:14px;margin:0 0 12px">{"".join(rows)}</table>')
     lines = [_plain(cell('title'), cite=False), meta + (f' ({badge[0]})' if badge else ''), _plain(cell('summary'), cite=False),
+             ('지원 금액: ' + ' · '.join(_plain(item, cite=False) for item in money)) if money else '',
              *(f'{name}: {_plain(value, cite=False)}' for name, value in extras),
              ('내 조건: ' + ' — '.join(part for part in (label, _plain(reason, cite=False)) if part)) if judged else '',
              ('준비할 것: ' + ' · '.join(_plain(item, cite=False) for item in items)) if items else '', url]

@@ -25,6 +25,8 @@ SIMILAR_WEB_SEARCHES = 3         # 같은 내용을 낱말·날짜만 바꿔 찾
 BARREN_LIMIT = 3                 # 같은 조건에서 검색어만 바꾼 검색이 새 자료 없이 끝난 횟수가 이만큼이면 더 실행하지 않는다
 SEARCH_SHARE = 0.65              # 질문 하나에 넘기는 도구 결과 가운데 검색 결과가 쓸 수 있는 몫(나머지는 공고문·첨부를 읽는 데 남긴다)
 REQUIREMENTS = 'get_history_requirements'
+# 코드만 부르는 자료 서버 도구(데일리 보고의 지원 금액 칸이 PDF 표를 그림으로 받는 데 쓴다). 대화 모델에는 보이지 않는다
+CODE_ONLY_TOOLS = {'read_history_layout', 'view_history_parts'}
 REQUIREMENT_EACH = 2000          # 그 도구가 공고 하나에서 발췌하는 기본 크기. 모델이 줄여 부르면 이만큼으로 되돌린다(자리가 있는 한)
 REQUIREMENT_BATCH = 30           # 그 도구가 한 번에 발췌하는 공고 수
 REQUIREMENT_OVERHEAD = 1000      # 발췌 말고 공고마다 붙는 것(이름·기간·사업개요 600자 등)의 대략적인 크기
@@ -168,7 +170,8 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     """messages(system 포함)를 이어 받아 답이 나올 때까지 돈다. 넘겨받은 목록은 고치지 않는다."""
     messages = list(messages)
     usage = {'prompt_tokens': 0, 'completion_tokens': 0}
-    tools = hub.specs() + (local.specs() if local else [])      # local: 이 서버 안의 도구(문서·엑셀 만들기)
+    tools = [spec for spec in hub.specs() if spec['function']['name'] not in CODE_ONLY_TOOLS] + (local.specs() if local else [])
+    # local: 이 서버 안의 도구(문서·엑셀 만들기)
     if sweep.available(hub):
         tools = tools + [sweep.SPEC]                             # 검색 결과 전체를 끝까지 확인하는 도구
 

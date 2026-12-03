@@ -35,8 +35,9 @@ STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added') 
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
 DAILY, DAILY_TITLE = 'daily', '데일리 보고'
-NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '사업 내용', '준비할 것', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다).
+NOTICE_COLUMNS = ('공고명', '지역', '신청 마감', '사업 내용', '지원 금액', '준비할 것', '내 조건')      # 데일리 보고의 공고 표(메일은 이것을 공고마다 카드로 싣는다).
 # 8라운드: "내용 요약" → "사업 내용"(제목만으로는 무슨 사업인지 모른다는 사용자 의견). 메일·화면은 칸을 머리글 이름으로 찾아 옛 보고도 읽는다
+# 9라운드: "지원 금액"을 따로 둔다(메일에 금액도 나오면 좋겠다는 사용자 의견 — 단계·연차별로 얼마씩, 공고에 적힌 총액)
 # 신청 대상은 칸으로 두지 않는다(받는 공고가 이미 사용자에게 맞춘 것이라, 판정을 가르는 조건만 내 조건의 이유에 적는다)
 NOTICE_HEADER = '| ' + ' | '.join(NOTICE_COLUMNS) + ' |'
 MAX_TOPICS, TOPIC_CHARS = interests.MAX_TAGS, interests.TAG_CHARS      # 데일리 보고가 챙겨 보는 주제의 수와 길이(= 내 정보의 관심 분야 태그)
@@ -366,7 +367,7 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 담을 것(차례대로):
 1. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
 2. 새 공고: {fresh}.
-3. 지금 신청할 수 있는 공고: 접수 중인 것 가운데 1·2에 싣지 않은 것을 마감이 가까운 순으로.
+3. 지금 신청할 수 있는 공고: 접수 중인 것 가운데 1·2에 싣지 않은 것.
 4. 챙길 일: 위 "맡아 둔 다른 일"과 "준비 중인 것" 가운데 오늘 짚을 것(마감이 다가오는 것, 아직 준비하지 못한 것). 둘 다 없으면 이 부분은 뺍니다.
 
 고르는 법(가장 중요합니다. 많이 싣는 것보다 맞는 것만 싣는 것이 낫습니다):
@@ -375,23 +376,37 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 - 내 정보(기업 정보)가 있으면 공고문의 신청 자격과 대조해 신청할 수 없는 것(불가)은 싣지 않고, 확인이 필요한 것은 이유를 적어 싣습니다.
 - 한 공고는 한 부분에만 싣습니다(이번 주 마감 > 새 공고 > 지금 신청할 수 있는 공고 순으로 먼저 해당하는 곳). 같은 공고의 재공고·수정 공고는 최신 것 하나만.
 - 부분마다 7건까지 싣고, 넘으면 맞는 정도가 높은 것부터 고른 뒤 표 아래에 "그 밖에 N건"이라고만 적습니다.
+- 표 안에서는 최근에 등록된 공고부터 적습니다(이번 주 마감도 같습니다. 마감이 가까운 순이 아닙니다).
 
 쓰는 법:
 - 맨 첫 줄에는 오늘 보고의 요점을 한 줄로만 씁니다(예: "이번 주 마감 2건 · 새 공고 3건"). 건수 확인 문장("확인한 N건 가운데 …")은 이 보고에서는 쓰지 않습니다.
 - 그 아래에 부분마다 굵은 제목("**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**챙길 일**")을 달고 표로 정리합니다.
-  공고 표의 칸은 이 여섯 개를 이 차례로 씁니다(내 정보가 비어 있어도 같습니다): {NOTICE_HEADER}
+  공고 표의 칸은 이 일곱 개를 이 차례로 씁니다(내 정보가 비어 있어도 같습니다): {NOTICE_HEADER}
   신청 대상(누가 신청하는지)은 칸으로 따로 두지 않습니다. 내 조건은 늘 맨 끝 칸입니다.
   - 공고명: 공고 제목을 글자 그대로 적고 끝에 출처 번호(예: [3])를 붙입니다.
   - 지역: 공고의 대상 지역(전국 공고면 "전국").
   - 신청 마감: 접수 마감일을 YYYY-MM-DD 로만 적습니다(남은 날수는 적지 않습니다). 마감일이 없는 공고는 "상시".
   - 사업 내용: 제목만으로는 무슨 사업인지 알기 어려우므로 두 문장으로 풀어 씁니다(문장마다 70자 안팎, 합쳐 150자를 넘지 않게).
     첫 문장은 어떤 사업인지 — 무엇을 하려는 사업이고 뽑힌 기업이 실제로 무엇을 받거나 하게 되는지(컨설팅을 받는다, 시제품을 만든다,
-    장비·서비스를 써 본다, 해외 전시에 나간다 등)를 쉬운 말로. 둘째 문장은 받는 것 — 지원 내용과 금액·비율·기간.
-    예: "제조 중소기업이 공장 설비에 AI를 붙이도록 전문기관이 진단부터 실증까지 함께하는 사업. 기업당 최대 5천만 원, 사업비의 70% 지원."
+    장비·서비스를 써 본다, 해외 전시에 나간다 등)를 쉬운 말로. 둘째 문장은 받는 것 — 무엇을 지원받는지(금액은 지원 금액 칸에 적으므로 여기에는 쓰지 않습니다).
+    예: "제조 중소기업이 공장 설비에 AI를 붙이도록 전문기관이 진단부터 실증까지 함께하는 사업. 선정 기업은 공정 진단 컨설팅과 AI 솔루션 구축비를 지원받는다."
     제목을 되풀이하지 않습니다. 약어·사업 이름(예: SECaaS, GRC)은 발췌에 풀이가 있을 때만 풀어 씁니다.
-    get_history_requirements 발췌(overview·support)에 적힌 대로 쓰고, 발췌에 없는 목적·금액·대상·조건은 쓰지 않습니다.
-    금액은 공고문의 단위 그대로 옮깁니다(예: "10,000천원"은 그대로 적거나 "1천만 원"으로. 천원 단위를 만 원으로 바꾸다 10배 틀리기 쉽습니다).
+    get_history_requirements 발췌(overview·support)에 적힌 대로 쓰고, 발췌에 없는 목적·대상·조건은 쓰지 않습니다.
     발췌에 지원 내용이 없으면 둘째 문장은 "지원 내용 공고문 확인 필요"라고 적습니다.
+  - 지원 금액: 뽑히면 얼마를 얼마 동안 받는지. 발췌(support·overview)에 적힌 금액·비율·기간을 그대로 옮깁니다.
+    항목은 " · "로 잇습니다. 단계·연차·차수별로 금액이 다르면 단계마다 한 항목으로 "단계(기간) 하는 일: 금액" 꼴로 적습니다.
+    예: "1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원 · 총 2억 5천만 원"
+        "기업당 최대 5천만 원(사업비의 70%, 자부담 30%) · 협약일부터 8개월"
+        "1년차 월 110만 원 · 2년차 월 100만 원 · 3년차 월 90만 원"
+    단계에서 하는 일은 공고문에 적힌 말로 짧게 씁니다. 총액은 공고문에 적혀 있을 때만 적습니다. 단계별 금액을 더하거나 월 금액에
+    개월 수를 곱해 총액을 만들지 않습니다(다음 단계에는 일부만 올라가는 사업이 많아, 더한 값은 받는 돈이 아닙니다).
+    금액은 공고문의 단위 그대로 옮깁니다(예: "10,000천원"은 그대로 적거나 "1천만 원"으로. 천원 단위를 만 원으로 바꾸다 10배 틀리기 쉽습니다).
+    현금(지원금)으로 받는 것이 아니면 맨 앞 항목에 받는 방식을 공고문의 말로 적습니다(예: 연구개발비, 바우처, 컨설팅, 융자).
+    연구개발비처럼 우리 쪽이 함께 내야 하는 몫(기관부담·민간부담·자부담·매칭)이 있으면, 그 비율을 내 정보의 기업 형태에 맞는 것으로
+    골라 기업 형태 이름과 함께 적습니다(예: "중소기업은 25% 이상 기관부담"). 공고에 그 기업 형태의 비율이 없으면 이 항목은 쓰지 않습니다.
+    예: "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)"
+    금액이 "[단위 : 억원]" 같은 표에 수만 적혀 있으면 그 단위를 붙여 옮깁니다.
+    공고문에 적힌 금액이 없으면 "공고문 확인"이라고만 적습니다.
   - 준비할 것: 신청할 때 내거나 갖춰야 할 것(제출 서류·사전 요건)을 짧은 명사로 2~5개, " · "로 이어 적습니다
     (예: "사업계획서 · 중소기업확인서 · 사업자등록증 · 국세·지방세 납세증명서").
     제출 서류는 발췌의 documents 에서, 사전 요건(예: 사전 진단 완료, 기업부설연구소 보유)은 eligibility 에서 공고문에 적힌 말 그대로 옮깁니다.
@@ -406,7 +421,7 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
     판정하는 법은 내 정보 안내의 "내 조건" 칸 설명을 따릅니다. 내 정보가 비어 있거나 판정에 필요한 항목을
     모르면 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 적습니다(예: "확인 필요 — 강원 소재 제조업 중소기업 대상").
     내 정보가 비어 있다는 안내나 정보를 알려 달라는 말은 따로 쓰지 않습니다(메일에 회사 정보를 고르는 단추가 따로 붙습니다).
-- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 사업 내용·준비할 것·내 조건을 그 발췌대로 씁니다.
+- 표에 실을 공고를 고른 뒤, 그 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고 사업 내용·지원 금액·준비할 것·내 조건을 그 발췌대로 씁니다.
 - 도구로 직접 찾습니다. 결과가 많으면 전체 확인(review_all)으로 끝까지 본 뒤 고릅니다.
 - 어느 부분에 실을 것이 없으면 그 부분에는 "없음" 한 줄만 적습니다. 관계없는 자료로 채우지 않습니다.
 - 인사, 맺음말, 되묻기, 출처 주소 목록은 쓰지 않습니다(출처는 번호만 붙입니다).'''
@@ -583,6 +598,306 @@ def short_description(text: str) -> str:
     first = sentences[0] if sentences[0].endswith(('.', '!', '?')) else sentences[0] + '.'
     return f'{first} {sentences[1]}' if len(first) + 1 + len(sentences[1]) <= DESCRIBE_CHARS else first
 
+
+
+# ── 지원 금액: 발췌에 적힌 금액·기간만 남기기 ───────────────────────
+# 9라운드(사용자 의견 "메일에 금액도"): 단계·연차별로 얼마씩, 총 얼마인지를 따로 칸에 적는다. 모델은 금액을 더하거나 단위를 바꾸다
+# 틀리기 쉬워, 발췌에 없는 금액·비율·기간·낱말이 든 항목은 통째로 뺀다. 그래서 총액도 공고에 적힌 것만 남는다(코드가 더해 만들지 않는다 —
+# 다음 단계에는 일부만 올라가는 사업이 많아 더한 값은 받는 돈이 아니다). 글을 지어 넣지 않고 모델이 쓴 항목을 덜어 낼 뿐이다.
+UNKNOWN_MONEY = '공고문 확인'
+MONEY_ITEMS, MONEY_CHARS = 4, 170
+_MONEY_SPLIT = re.compile(r'\s+[·•ㆍ]\s+|\s*;\s*|\n')
+# 비율은 지원·부담에 대한 것일 때만 금액으로 친다(실측 12-02: "10개사(강원 소재 50%, 그 외 50%)"처럼 뽑는 몫의 비율이 금액 칸에 남았다)
+_PRICED_RATE = re.compile(r'지원|부담|보조|분담|비용|사업비|매칭|감면|할인')
+# 돈을 받지 않고 서비스·장비를 쓰는 사업은 "무상", "부담 없음"이 이 칸의 알맹이다(실측 12-03: "고성능 컴퓨터(HPC) 무상 이용 지원"이
+# 금액이 없다고 "공고문 확인"이 됐다). 이 말도 낱말 검사를 거쳐 공고문에 있을 때만 남는다
+_FREE = re.compile(r'무상|무료|전액|부담\s*(?:없음|없이|없는)|비용\s*없')
+_COUNTED = re.compile(r'\d+(?:\.\d+)?\s*(?:개월|년\s*차|차\s*년도|년|주|일|회|개사|개\s*기업|명|단계|차)')
+# 금액 앞뒤에 붙는 흔한 말(공고문에 그 글자가 없어도 뜻을 지어내지 않는다)
+_MONEY_WORDS = {'최대', '최고', '이내', '이하', '내외', '한도', '까지', '상당', '수준', '약', '총', '총액', '합계', '월', '연', '연간', '매월', '매년',
+                '지원', '지원금', '정부', '정부지원금', '국비', '보조금', '자부담', '부담', '기업부담', '사업비', '총사업비', '현금', '현물', '원',
+                '기업당', '과제당', '업체당', '팀당', '개사당', '인당', '건당', '기업', '과제', '등', '및', '각', '또는', '부터', '협약일', '협약',
+                '기간', '단계', '차', '년차', '차년도', '의', '중', '내', '별'}
+
+
+def _unbacked_word(item: str, bare_backing: str) -> str:
+    """금액·비율·횟수를 뺀 나머지 낱말(단계에서 하는 일 등) 가운데 발췌에 글자로 없는 첫 낱말(끝의 조사는 떼고 본다). 모두 있으면 ''."""
+    rest = _PERCENT.sub(' ', _MONEY.sub(' ', _COUNTED.sub(' ', item)))
+    for raw in re.split(r'[\s·・‧/:：()\[\]~,.\-→>]+', rest):
+        word = _bare(raw)
+        if not word or any(char.isdigit() for char in word) or word in _MONEY_WORDS:
+            continue
+        stem = _PARTICLE.sub('', word)
+        if word in bare_backing or (len(stem) >= 2 and stem in bare_backing) or stem in _MONEY_WORDS or len(stem) < 2:
+            continue
+        return raw.strip()
+    return ''
+
+
+def _backed_words(item: str, bare_backing: str) -> bool:
+    return not _unbacked_word(item, bare_backing)
+
+
+# R&D 공고는 금액을 "[단위 : 억원] … 12.9(11.02+1.88) 132.75(113.75+19)"처럼 단위를 표 머리에만 적는다(실측 12-03: 대구 AX R&D).
+# 그 단위 뒤의 수는 그 단위의 금액으로 본다(공고문에 있는 수만 더할 뿐 새 금액을 만들지 않는다).
+# 표 머리의 단위는 "(단위 : 천원)", "지원금액(천원)"처럼도 적는다(실측 12-03: 스마트 휴머니제이션 공고)
+_TABLE_UNIT = re.compile(r'단위\s*[:：]?\s*(억|천만|백만|만|천)\s*원|[(（]\s*(억|천만|백만|만|천)\s*원\s*[)）]')
+_LINE_UNIT = re.compile(r'(억|천만|백만|만|천)\s*원')
+_LAYOUT_TABLE = re.compile(r'\[표 \d+ 시작\](.*?)\[표 \d+ 끝\]', re.S)      # read_history_layout 의 표 자리
+_TABLE_NUMBER = re.compile(r'(?<![\d.,])(\d+(?:,\d{3})*(?:\.\d+)?)(?![\d.,]|\s*(?:%|원|조|억|천|백|만|년|월|일|개|명|차|단계|건|회|시|분|쪽))')
+
+
+def _table_money(text: str) -> set[int]:
+    """수와 단위가 떨어져 적힌 금액(원). (1) 표 머리의 단위 표기 뒤 600자 안의 수를 그 단위로, (2) 한 줄 안에 단위("백만원")와 수가
+    함께 있으면 그 수를 그 단위로 셈한다 — PDF 표에서 뽑은 글은 칸 순서가 섞여 "최대 백만원 건50"처럼 된다(실측 12-03).
+    공고문에 있는 수와 단위를 짝지을 뿐 새 수를 만들지 않는다."""
+    values = set()
+    text = text or ''
+    for found in _TABLE_UNIT.finditer(text):
+        unit = found.group(1) or found.group(2)
+        for number in _TABLE_NUMBER.findall(text[found.end():found.end() + 600]):
+            values.add(round(float(number.replace(',', '')) * _UNITS[unit]))
+    for segment in _LAYOUT_TABLE.findall(text):          # 표 머리의 단위는 그 표 안의 수 모두에 붙는다
+        units = {first or second for first, second in _TABLE_UNIT.findall(segment)}
+        for number in _TABLE_NUMBER.findall(segment) if units else []:
+            values.update(round(float(number.replace(',', '')) * _UNITS[unit]) for unit in units)
+    for line in text.split('\n'):
+        units = set(_LINE_UNIT.findall(line))
+        if not units:
+            continue
+        for number in _TABLE_NUMBER.findall(line):
+            values.update(round(float(number.replace(',', '')) * _UNITS[unit]) for unit in units)
+    return values
+
+
+# "현금"은 우리가 내는 몫(현금 부담 10% 이상)에 흔히 쓰여 낱말 검사를 지나간다. 받는 돈을 현금이라 한 항목은 공고문이 현금으로
+# 준다고 적었을 때만 남긴다(사용자 의견 12-03: R&D 연구개발비를 현금으로 주는 것처럼 읽히면 안 된다)
+_CASH_CLAIM = re.compile(r'현금(?!\s*(?:으로\s*)?(?:부담|매칭|출자|비율|대응))')
+_CASH_BACKED = re.compile(r'현금\s*(?:으로\s*)?(?:지원|지급|지원금|보조)')
+
+
+def _money_items(cell: str) -> list[str]:
+    text = ' '.join(re.sub(r'\[\d{1,3}(?:\s*,\s*\d{1,3})*\]|\*\*|<br\s*/?>', ' ', str(cell or '')).split())
+    return [item for item in (part.strip(' .,') for part in _MONEY_SPLIT.split(text)) if item and _bare(item) != _bare(UNKNOWN_MONEY)]
+
+
+class _Backing:
+    """근거 글에서 한 번만 셈해 두는 것: 아는 금액·비율, 견줄 모양."""
+
+    def __init__(self, backing: str):
+        self.text = str(backing or '')
+        self.money = _money(self.text) | _table_money(self.text)
+        self.rates = {float(rate) for rate in _PERCENT.findall(self.text)}
+        self.bare = _bare(self.text)
+        self.cash = bool(_CASH_BACKED.search(self.text))
+
+
+def _item_problem(item: str, known: _Backing) -> str:
+    """항목이 근거 글로 확인되지 않는 까닭(모델에 되물을 때 쓴다). 확인되면 ''."""
+    unknown_money = [found.group(0).strip() for found in _MONEY.finditer(item) if not _money(found.group(0)) <= known.money]
+    if unknown_money:
+        return '공고문에서 찾지 못한 금액: ' + ', '.join(unknown_money)
+    unknown_rates = [f'{rate}%' for rate in _PERCENT.findall(item) if float(rate) not in known.rates]
+    if unknown_rates:
+        return '공고문에서 찾지 못한 비율: ' + ', '.join(unknown_rates)
+    unknown_counts = [found for found in _COUNTED.findall(item) if _bare(found) not in known.bare]
+    if unknown_counts:
+        return '공고문에서 찾지 못한 기간·수: ' + ', '.join(unknown_counts)
+    word = _unbacked_word(item, known.bare)
+    if word:
+        return f'공고문에 없는 말: "{word}"'
+    if _CASH_CLAIM.search(item) and not known.cash:
+        return '공고문은 현금으로 준다고 적지 않았습니다'
+    return ''
+
+
+def money_problems(cell: str, backing: str) -> list[tuple[str, str]]:
+    """지원 금액 칸의 항목 가운데 근거 글로 확인되지 않는 것과 그 까닭: [(항목, 까닭)]."""
+    known = _Backing(backing)
+    return [(item, problem) for item in _money_items(cell) for problem in [_item_problem(item, known)] if problem]
+
+
+def checked_money(cell: str, backing: str) -> str:
+    """지원 금액 칸을 근거 글(발췌·출처 요약)로 맞춘다. 항목(" · " 로 나뉜 것)마다 금액·비율이 발췌에 있고, 기간·단계 같은 수(6개월, 2단계)와
+    나머지 낱말도 발췌에 있을 때만 남긴다. 앞에서부터 MONEY_ITEMS 개, MONEY_CHARS 자까지. 금액·비율이 든 항목이 하나도 남지 않으면 "공고문 확인"."""
+    if not str(backing or '').strip():
+        return UNKNOWN_MONEY
+    known = _Backing(backing)
+    kept: list[str] = []
+    priced = False
+    for item in _money_items(cell):
+        if _item_problem(item, known):
+            continue
+        money, rates = _money(item), {float(rate) for rate in _PERCENT.findall(item)}
+        if len(kept) >= MONEY_ITEMS or len(' · '.join([*kept, item])) > MONEY_CHARS:
+            break
+        kept.append(item)
+        priced = priced or bool(money) or bool(rates and _PRICED_RATE.search(item)) or bool(_FREE.search(item))
+    return ' · '.join(kept) if priced else UNKNOWN_MONEY
+
+
+# 우리 쪽이 내는 몫은 기업 형태마다 다르다("중소기업 25% 이상, 중견기업 30% 이상"). 내 기업 형태가 아닌 형태의 비율만 적힌 항목은 뺀다
+# (실측 12-03: 예비창업자 보고에 "중소기업은 25% 이상 기관부담"이 실렸다 — 프롬프트로 시켜도 모델이 지키지 않았다)
+_SHARE_TYPE = re.compile(r'중소\s*기업|중견\s*기업|(?<![가-힣])대\s*기업|공기업|비영리|대학|연구\s*기관|예비\s*창업자|소상공인|개인\s*사업자')
+_MY_TYPES = {'예비창업자': ('예비창업자',), '개인사업자': ('개인사업자', '소상공인', '중소기업'), '법인 중소기업': ('중소기업', '소상공인'),
+             '중견기업': ('중견기업',), '대학·연구기관': ('대학', '연구기관', '비영리')}
+
+
+def mine_only(cell: str, applicant: str) -> str:
+    """지원 금액 칸에서, 기업 형태 이름이 붙은 비율 항목 가운데 내 기업 형태(applicant)가 아닌 것만 가리키는 항목을 뺀다.
+    기업 형태를 모르면 그런 항목은 모두 뺀다. 금액·비율이 든 항목이 하나도 남지 않으면 "공고문 확인"."""
+    if not cell or cell == UNKNOWN_MONEY:
+        return cell
+    mine = _MY_TYPES.get(applicant or '', ())
+    kept = []
+    for item in cell.split(' · '):
+        names = {re.sub(r'\s', '', name) for name in _SHARE_TYPE.findall(item)} if _PERCENT.search(item) else set()
+        if names and not any(own in name for name in names for own in mine):
+            continue
+        kept.append(item)
+    if any(_money(item) or _PERCENT.search(item) or _FREE.search(item) for item in kept):
+        return ' · '.join(kept)
+    return UNKNOWN_MONEY
+
+
+# ── 지원 금액: 공고마다 공고문 전체를 읽혀 쓰기 ───────────────────────
+# 사용자 의견 12-03: 대구 AX R&D 공고는 금액·자부담이 PDF 공고문 뒤쪽에 있었는데 발췌가 놓쳐 칸이 비었다. 보고를 쓰는 모델에 공고문을
+# 다 넣기에는 길어(접수 중 공고문 중간값 7천 자, 상위 10% 2.7만 자 이상), 보고를 다 쓴 뒤 공고마다 따로 공고문 전체를 주고 이 칸만 쓰게 한다.
+# 그 결과도 공고문 전체와 대조해(checked_money) 공고문에 없는 금액·비율·낱말이 든 항목은 뺀다.
+READ_DOCUMENT = 'read_history_document'
+MONEY_DOC_CHARS = 60000          # 공고문을 이만큼까지 읽힌다(이보다 긴 공고문은 앞쪽만. 금액은 대개 앞쪽 "지원 내용"에 있다)
+MONEY_PARALLEL = 2               # 모델 서버에 한꺼번에 보내는 수
+MONEY_TIMEOUT = 600.0            # 이 칸을 쓰는 데 쓰는 시간 전체(넘으면 다 쓴 것까지만 쓰고, 나머지는 보고에 적힌 대로 둔다)
+MONEY_PROMPT = """아래는 지원사업 공고문 전문입니다. 이 공고에 뽑히면 받는 지원을, 메일의 "지원 금액" 칸에 넣을 한 줄로 적어 주세요.
+
+- 현금(지원금)으로 받는 것이 아니면 맨 앞 항목에 받는 방식을 공고문의 말로 적습니다(예: 연구개발비, 바우처, 컨설팅, 융자, 무상 이용).
+  공고문에 그 말이 없으면 붙이지 않습니다(연구개발 과제가 아닌 사업을 "연구개발비"라 하지 않습니다).
+- 우리 쪽이 내는 금액(이용료·기업부담금)은 받는 금액과 헷갈리지 않게 "기업부담금", "이용료"처럼 공고문의 말을 붙입니다.
+- 얼마를 얼마 동안 받는지 공고문에 적힌 금액·비율·기간을 그대로 옮깁니다. 금액이 "[단위 : 억원]" 같은 표에 수만 있으면 그 단위를 붙입니다.
+- 단계·연차·차수별로 금액이 다르면 단계마다 한 항목으로 "단계(기간) 하는 일: 금액" 꼴로 적습니다. 하는 일은 공고문에 적힌 말로 짧게.
+- 우리 쪽이 함께 내야 하는 몫(기관부담·민간부담·자부담·매칭)이 있으면, 우리 기업 형태({applicant})에 맞는 비율 하나만 기업 형태 이름과 함께 적습니다.
+  공고문에 우리 기업 형태의 비율이 없으면 이 항목은 쓰지 않습니다.
+- 총액은 공고문에 적혀 있을 때만 적습니다. 단계별 금액을 더하거나 월 금액에 개월 수를 곱해 총액을 만들지 않습니다.
+- 금액은 공고문의 단위 그대로 옮깁니다("10,000천원"은 그대로 적거나 "1천만 원"으로).
+- 항목은 " · "로 잇고 4개, 170자를 넘지 않게 씁니다. 설명·인사·따옴표 없이 그 한 줄만 답합니다. 공고문에 금액이 없으면 "공고문 확인"이라고만 답합니다.
+
+예:
+연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)
+1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원
+기업당 최대 5천만 원(사업비의 70%, 자부담 30%) · 협약일부터 8개월
+바우처 기업당 최대 3천만 원 · 자부담 20%
+
+공고명: {title}
+우리 기업 형태: {applicant}
+
+공고문:
+{document}"""
+
+
+LAYOUT, PARTS = 'read_history_layout', 'view_history_parts'
+MONEY_IMAGES = 4                 # 공고 하나에 그림으로 붙이는 표·그림 조각 수
+_PART_HEAD = re.compile(r'지원\s*금액|지원\s*규모|지원\s*한도|지원\s*내용|연구\s*비|사업\s*비|예산|부담\s*금|매칭|보조금|출연금')
+_PART_MONEY = re.compile(r'\d[\d,.]*\s*(?:조|억|천만|백만|만|천)?\s*원|금액|부담|\d\s*%|한도')
+MONEY_LAYOUT_NOTE = ('\n\n공고문의 "[표 n 시작] … [표 n 끝]" 사이 글은 PDF 표에서 뽑은 것이라 칸 순서가 섞여 있을 수 있습니다. '
+                     '금액과 관계있는 표·그림({names})은 아래에 그림으로 붙였으니, 표는 그림을 보고 읽습니다.')
+MONEY_REPAIR = """방금 쓴 줄에서 아래 항목은 공고문에서 확인되지 않았습니다.
+{problems}
+공고문(붙인 표 그림 포함)에 적힌 말과 금액 그대로, 같은 꼴의 한 줄을 다시 써 주세요. 사업·항목 이름은 공고문의 글자 그대로 쓰고,
+공고문에서 확인할 수 없는 항목은 지어내지 말고 뺍니다. 설명 없이 그 한 줄만 답합니다."""
+
+
+def money_parts(parts: list[dict[str, Any]]) -> list[int]:
+    """read_history_layout 의 표·그림 조각 가운데 금액과 관계있는 것(그림으로 붙일 것)의 번호. 표 안의 금액·머리말과
+    바로 앞 줄의 단위 표기로 점수를 매겨 MONEY_IMAGES 개까지(실측 12-03: 대구 AX 공고는 표 16개 가운데 금액표가 앞쪽이 아니었다)."""
+    def score(part: dict[str, Any]) -> int:
+        body, before = str(part.get('text') or ''), str(part.get('before') or '')
+        return (len(_PART_MONEY.findall(body)) + 3 * len(_PART_HEAD.findall(body)) + 2 * len(_PART_HEAD.findall(before))
+                + 5 * bool(_TABLE_UNIT.search(before + body[:200])))
+    ranked = sorted((part for part in parts if isinstance(part, dict) and isinstance(part.get('n'), int) and score(part) >= 3),
+                    key=score, reverse=True)[:MONEY_IMAGES]
+    return sorted(part['n'] for part in ranked)
+
+
+async def _read_whole(hub: Any, tool: str, notice: str, document: str) -> tuple[str, dict[str, Any]]:
+    """자료 서버의 읽기 도구로 글을 MONEY_DOC_CHARS 자까지 이어 읽는다. (글, 첫 응답). 못 읽으면 ('', {})."""
+    parts, offset, first = [], 0, {}
+    while offset is not None and offset < MONEY_DOC_CHARS:
+        result = await hub.call(tool, {'notice_id': notice, 'document_id': document, 'offset': offset,
+                                       'limit': min(30000, MONEY_DOC_CHARS - offset)})
+        if result.is_error:
+            break
+        try:
+            data = json.loads(result.text)
+        except ValueError:
+            break
+        first = first or data
+        parts.append(str(data.get('content') or ''))
+        offset = data.get('next_offset')
+    return ''.join(parts), first
+
+
+async def notice_document(hub: Any, notice: str, excerpt: dict[str, Any]) -> tuple[str, list[tuple[str, str]], list[str]]:
+    """공고문 글과, PDF 면 금액과 관계있는 표·그림 조각의 그림. 돌려주는 것: (글, [(mime, base64)], 조각 이름들).
+    PDF 는 표 칸 순서가 섞이지 않게 표·그림을 따로 잘라 받는다(read_history_layout). 그 밖의 문서(HWP 등)는 글만 받는다."""
+    document = str(excerpt.get('document_id') or '')
+    if str(excerpt.get('document') or '').lower().endswith('.pdf') and LAYOUT in getattr(hub, 'tools', {}):
+        text, first = await _read_whole(hub, LAYOUT, notice, document)
+        if text.strip():
+            names, images = [], []
+            chosen = money_parts(first.get('parts') or [])
+            if chosen and PARTS in hub.tools:
+                result = await hub.call(PARTS, {'notice_id': notice, 'document_id': document, 'parts': chosen})
+                if not result.is_error and result.images:
+                    kinds = {part['n']: part.get('kind') for part in first.get('parts') or [] if isinstance(part, dict)}
+                    names = [('그림' if kinds.get(number) == 'figure' else '표') + f' {number}' for number in chosen][:len(result.images)]
+                    images = result.images[:len(names)]
+            return text, images, names
+    text, _ = await _read_whole(hub, READ_DOCUMENT, notice, document)
+    return text, [], []
+
+
+async def notice_money(llm: Any, hub: Any, excerpts: dict[str, dict[str, Any]], applicant: str,
+                       timeout: float = MONEY_TIMEOUT) -> dict[str, dict[str, str]]:
+    """공고마다 공고문 전체(PDF 면 금액 표·그림은 그림으로도)를 모델에 주고 지원 금액 칸을 쓰게 한다.
+    돌려주는 것: 공고 번호 → {'cell': 모델이 쓴 칸, 'backing': 공고문 글}. 모델·자료 서버가 없거나 공고문이 없는 공고는 빠진다.
+    쓴 칸에 공고문으로 확인되지 않는 항목이 있으면 그 까닭을 짚어 한 번 다시 쓰게 한다(사용자 의견 12-03: 모델이 공고문에 없는 이름을
+    붙이면 그 줄의 맞는 금액까지 통째로 빠졌다 — "연구개발비 최대 16,000천원"이 정부지원금인데 연구개발비라 붙여서). 다시 쓴 것이
+    확인되는 항목을 더 많이 남기면 그것을 쓴다."""
+    found: dict[str, dict[str, str]] = {}
+    if llm is None or hub is None or READ_DOCUMENT not in getattr(hub, 'tools', {}):
+        return found
+    gate = asyncio.Semaphore(MONEY_PARALLEL)
+
+    async def one(notice: str, excerpt: dict[str, Any]) -> None:
+        async with gate:
+            document, images, names = await notice_document(hub, notice, excerpt)
+            if not document.strip():
+                return
+            prompt = MONEY_PROMPT.format(applicant=applicant or '모름', title=str(excerpt.get('title') or ''), document=document)
+            content: Any = prompt
+            if images:
+                content = [{'type': 'text', 'text': prompt + MONEY_LAYOUT_NOTE.format(names=', '.join(names))}]
+                for name, (mime, data) in zip(names, images):
+                    content += [{'type': 'text', 'text': f'{name}:'}, {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}}]
+            messages = [{'role': 'user', 'content': content}]
+            reply = await llm.complete(messages, thinking=False, max_tokens=600)
+            cell = ' '.join(str(reply.get('content') or '').split()).strip('"“”')
+            problems = money_problems(cell, document)
+            if cell and problems:
+                listed = '\n'.join(f'- {item} — {why}' for item, why in problems)
+                messages += [{'role': 'assistant', 'content': cell}, {'role': 'user', 'content': MONEY_REPAIR.format(problems=listed)}]
+                again = ' '.join(str((await llm.complete(messages, thinking=False, max_tokens=600)).get('content') or '').split()).strip('"“”')
+                if again and len(_money_items(checked_money(again, document))) >= len(_money_items(checked_money(cell, document))):
+                    cell = again
+            if cell:
+                found[notice] = {'cell': cell, 'backing': document}
+    jobs = [one(notice, excerpt) for notice, excerpt in excerpts.items()
+            if isinstance(excerpt, dict) and not excerpt.get('error') and excerpt.get('document_id')]
+    try:
+        await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout)
+    except Exception:                                    # 시간이 넘어도 다 쓴 것까지는 쓴다
+        pass
+    return found
 
 
 # ── 준비할 것: 발췌에 적힌 서류·요건만 남기기 ───────────────────────
@@ -773,12 +1088,15 @@ def report_notices(answer: str, sources: list[dict[str, Any]]) -> list[str]:
 
 
 def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: list[str] | None, company: dict[str, Any] | None,
-               excerpts: dict[str, dict[str, Any]] | None = None) -> tuple[str, int]:
+               excerpts: dict[str, dict[str, Any]] | None = None, money: dict[str, dict[str, str]] | None = None) -> tuple[str, int]:
     """데일리 보고의 공고 표(머리글에 공고명과 마감)를 줄마다 원자료와 맞춘다. 바꾼 칸 수를 함께 돌려준다.
     - 신청 마감: 그 줄이 가리키는 출처의 접수 마감일과 다르면(또는 비었으면) 출처의 날짜로.
     - 내 조건: 공고문 발췌(excerpts: 공고 번호 → get_history_requirements 결과)의 신청 자격과 내용 요약을 근거로
       interests.fix_judgements 를 다시 돌린다(모르는 사실로 "가능"이라 하지 않는다). missing 이 None 이면(내 정보를 모르는 실행) 건드리지 않는다.
     - 사업 내용(옛 보고는 내용 요약): 발췌가 있으면, 발췌에 없는 금액·비율을 뺀다. 문장마다 길이를 줄인다(short_description).
+    - 지원 금액: 공고마다 공고문 전체로 쓴 칸(money: 공고 번호 → notice_money 결과)이 있으면 그것을 공고문과 대조해 쓰고, 없거나 남는 것이
+      없으면 보고의 칸을 발췌와 대조한다. 발췌·공고문에 있는 금액·비율·기간·낱말로만 된 항목만 남긴다(checked_money). 내 기업 형태가 아닌
+      형태의 비율 항목은 뺀다(mine_only, 내 정보를 아는 실행만). 근거가 없으면 "공고문 확인".
     - 준비할 것: 발췌에 글자로 있는 항목만 남긴다(checked_prepare). 발췌가 없으면 "공고문 확인".
     - 코드가 내 조건을 "확인 필요 — ○○ 미입력"으로 바꾸면 모델이 쓴 공고의 조건을 앞에 되살린다(enrich_reason)."""
     if '|' not in (answer or ''):
@@ -815,6 +1133,16 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
             cells[summary_at] = summary = _unbacked(summary, backing + ' ' + str((item or {}).get('snippet') or ''))
         if summary:
             cells[summary_at] = short_description(summary)          # 내 조건 판정(아래)에는 줄이기 전의 글을 쓴다
+        money_at = columns.get('money')
+        if money_at is not None and money_at < len(cells):
+            backing = ' '.join(str(part) for value in (excerpt or {}).values() for part in (value if isinstance(value, list) else [value])
+                               if isinstance(part, (str, int, float))) if excerpt else ''
+            snippet = str((item or {}).get('snippet') or '')
+            read = (money or {}).get(key[0]) if key else None
+            whole = checked_money(read['cell'], f"{read['backing']} {snippet}") if read else UNKNOWN_MONEY
+            cells[money_at] = whole if whole != UNKNOWN_MONEY else checked_money(cells[money_at], f'{backing} {snippet}')
+            if missing is not None:
+                cells[money_at] = mine_only(cells[money_at], (company or {}).get('applicant') or '')
         if judge_at is not None and judge_at < len(cells) and missing is not None:
             if not cells[judge_at].strip():
                 cells[judge_at] = '확인 필요 — 신청 자격 공고문 확인'
@@ -895,15 +1223,41 @@ def trim_references(answer: str) -> str:
     return '\n'.join(lines[:end]).rstrip()
 
 
-async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, day: str) -> str:
+def newest_first(answer: str, sources: list[dict[str, Any]], excerpts: dict[str, dict[str, Any]] | None) -> str:
+    """공고 표마다 줄을 등록일이 최근인 것부터 다시 늘어놓는다(9라운드 사용자 의견: 마감순보다 최신순). 모델이 차례를 지키지 않을 때가 있어
+    코드가 맞춘다. 등록일은 발췌(get_history_requirements 의 posted_at)에서 읽고, 모르는 줄은 쓴 차례대로 맨 뒤에 둔다. 줄의 글은 바꾸지 않는다."""
+    items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
+    lines = (answer or '').split('\n')
+
+    def posted(line: str) -> str:
+        key = _PBLN.search(str((_row_source(_cells(line), items) or {}).get('url') or ''))
+        found = re.match(r'\s*(20\d{2}-\d{2}-\d{2})', str(((excerpts or {}).get(key[0]) or {}).get('posted_at') or '')) if key else None
+        return found[1] if found else ''
+    index = 0
+    while index < len(lines):
+        if _TABLE_RULE.match(lines[index]) and index and _TABLE_ROW.match(lines[index - 1]) and mailer.notice_columns(_cells(lines[index - 1])):
+            end = index + 1
+            while end < len(lines) and _TABLE_ROW.match(lines[end]):
+                end += 1
+            rows = lines[index + 1:end]
+            dated = sorted((row for row in rows if posted(row)), key=posted, reverse=True)      # sorted 는 같은 날짜끼리 쓴 차례를 지킨다
+            lines[index + 1:end] = dated + [row for row in rows if not posted(row)]
+            index = end
+        index += 1
+    return '\n'.join(lines)
+
+
+async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, day: str, llm: Any = None) -> str:
     """데일리 보고를 내보내기 전에 공고 표를 원자료와 맞춘다(fix_report). 내 정보는 local.profile(interests.profile_state)로,
-    발췌는 local.hub 의 자료 서버에서 직접 받는다."""
+    발췌는 local.hub 의 자료 서버에서 직접 받는다. llm 을 주면 지원 금액 칸을 공고마다 공고문 전체로 다시 쓴다(notice_money)."""
     answer = trim_references(trim_preamble(answer))
     if '|' not in (answer or ''):
         return answer
-    excerpts = await notice_excerpts(getattr(local, 'hub', None), report_notices(answer, sources))
+    hub = getattr(local, 'hub', None)
+    excerpts = await notice_excerpts(hub, report_notices(answer, sources))
     missing, company = interests.profile_state(local)
-    return fix_report(answer, sources, day, missing, company, excerpts)[0]
+    money = await notice_money(llm, hub, excerpts, (company or {}).get('applicant') or '')
+    return newest_first(fix_report(answer, sources, day, missing, company, excerpts, money)[0], sources, excerpts)
 
 
 def daily_mail(company: dict[str, Any], where: str, topics: list[str], app_url: str) -> dict[str, str]:

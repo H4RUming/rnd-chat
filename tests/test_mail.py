@@ -103,6 +103,24 @@ class CardTests(unittest.TestCase):
                       '준비할 것: 사업계획서 · 중소기업확인서 · 국세·지방세 납세증명서\n' + URL, plain)
         self.assertIn('내 조건: 가능 — 강원 소재 중소기업 대상, 춘천 소재 법인으로 충족\n' + URL2, plain)
 
+    def test_money_column_is_a_labelled_block_one_line_per_stage(self):
+        seven = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
+        body = seven + ('| AI 공정 실증[1] | 전국 | 2026-12-20 | 공정에 AI를 붙이는 사업. | 1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원 '
+                        '| 사업계획서 | 가능 — 중소기업 대상, 충족 |\n'
+                        '| 디지털헬스 실증[2] | 전국 | 2026-12-20 | 실증 사업. | 공고문 확인 | 공고문 확인 | 가능 — x |\n')
+        page, plain = self.render(body, [source(1, URL, 'a'), source(2, URL2, 'b')])
+        first, second = cards_of(page)
+        self.assertIn('>지원 금액</span>1단계(6개월) 진단·설계: <strong>최대 5천만 원</strong><br>2단계(1년) 구축·실증: <strong>최대 2억 원</strong>', first)
+        self.assertLess(first.index('공정에 AI를'), first.index('>지원 금액<'))                  # 사업 내용 아래, 나뉨 선 위
+        self.assertLess(first.index('>지원 금액<'), first.index('height:1px'))
+        self.assertNotIn('지원 금액', second)                                                   # "공고문 확인"은 싣지 않는다
+        self.assertNotIn('지원 금액 · ', page)                                                  # 회색 덧붙임 줄(extra)이 아니다
+        self.assertIn('공정에 AI를 붙이는 사업.\n지원 금액: 1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원\n', plain)
+        columns = mailer.notice_columns(['공고명', '신청 마감', '사업 내용', '지원 금액', '내 조건'])
+        self.assertEqual((columns['summary'], columns['money'], columns['extra']), (2, 3, []))
+        old = mailer.notice_columns(['공고명', '신청 마감', '지원 내용', '내 조건'])               # 옛 보고의 "지원 내용"은 사업 내용으로 읽는다
+        self.assertEqual((old['summary'], old['money']), (2, None))
+
     def test_prepare_column_is_found_and_unknown_items_are_dropped(self):
         columns = mailer.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건'])
         self.assertEqual({key: columns[key] for key in ('summary', 'prepare', 'verdict')}, {'summary': 3, 'prepare': 4, 'verdict': 5})
@@ -200,11 +218,11 @@ class CardTests(unittest.TestCase):
 
 
 class ReportPromptTests(unittest.TestCase):
-    def test_daily_prompt_asks_for_the_six_notice_columns(self):
+    def test_daily_prompt_asks_for_the_seven_notice_columns(self):
         order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
-        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 준비할 것 | 내 조건 |')
+        self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 |')
         self.assertIn(tasks.NOTICE_HEADER, order)
-        for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 목적·금액·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가',
+        for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 목적·대상·조건은 쓰지 않습니다', '더하거나 월 금액에', '가능 / 확인 필요 / 불가',
                          '"가능"이라 쓰지 않고', '맨 첫 줄에는 오늘 보고의 요점', '**이번 주 마감**', '**새 공고**', '**지금 신청할 수 있는 공고**'):
             self.assertIn(expected, order)
         self.assertNotIn('소관', order)
@@ -260,12 +278,216 @@ class DescriptionTests(unittest.TestCase):
 
     def test_fix_report_trims_the_description_and_drops_unbacked_money(self):
         header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
-        answer = header + '| 공고[1] | 전국 | 2026-12-05 | 의료기기 기업의 해외 인허가를 돕는 사업. 기업당 최대 9억 원 지원. | 공고문 확인 | 확인 필요 — x |\n'
+        answer = header + '| 공고[1] | 전국 | 2026-12-05 | 의료기기 기업의 해외 인허가를 돕는 사업. 기업당 최대 9억 원 지원. | 최대 9억 원 | 공고문 확인 | 확인 필요 — x |\n'
         excerpt = {'PBLN_000000000000001': {'support': ['해외 인허가 컨설팅 비용 지원'], 'eligibility': [], 'documents': [], 'overview': []}}
         fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
         row = next(line for line in fixed.split('\n') if line.startswith('| 공고[1]'))
         self.assertIn('의료기기 기업의 해외 인허가를 돕는 사업.', row)
-        self.assertNotIn('9억', row)                                                   # 발췌에 없는 금액은 뺀다
+        self.assertNotIn('9억', row)                                                   # 발췌에 없는 금액은 뺀다(사업 내용에서도, 지원 금액에서도)
+        self.assertEqual(tasks._cells(row)[4], '공고문 확인')
+
+
+class WholeDocumentMoneyTests(unittest.TestCase):
+    """사용자 의견 12-03: 지원 금액 칸은 공고마다 공고문 전체를 읽혀 쓴다(notice_money). 그 결과도 공고문과 대조하고, 내 기업 형태가 아닌 비율은 뺀다."""
+    DOCUMENT = ("□ 목차 10. 정부지원연구개발비 지원기준 ······ 14\n" + '안내 문장. ' * 5000
+                + "\n[단위 : 억원] '26년연구비 (국비+지방비) 12.9(11.02+1.88) 총연구비 132.75(113.75+19) ~ 2030년 12월 31일\n"
+                + '중소기업·초기중견기업은 25% 이상, 중견기업은 30% 이상 기관부담연구개발비(민간부담금) 매칭\n')
+    CELL = "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)"
+
+    def test_shares_for_other_company_types_are_dropped(self):
+        self.assertEqual(tasks.mine_only(self.CELL, '법인 중소기업'), self.CELL)
+        self.assertEqual(tasks.mine_only(self.CELL, '예비창업자'), "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지)")
+        self.assertEqual(tasks.mine_only('중견기업은 30% 이상 기관부담', '법인 중소기업'), '공고문 확인')
+        self.assertEqual(tasks.mine_only('중견기업은 30% 이상 기관부담', '중견기업'), '중견기업은 30% 이상 기관부담')
+        self.assertEqual(tasks.mine_only('기업당 최대 2억 원(사업비의 70%)', ''), '기업당 최대 2억 원(사업비의 70%)')      # 기업 형태 이름이 없는 비율은 둔다
+
+    def test_notice_money_reads_the_whole_document_and_asks_per_notice(self):
+        asked, prompts = [], []
+        document = self.DOCUMENT
+
+        class Hub:
+            tools = {'read_history_document': object()}
+
+            async def call(self, name, arguments):
+                asked.append(arguments)
+                start = arguments['offset']
+                end = min(len(document), start + arguments['limit'])
+                return ToolResult(json.dumps({'content': document[start:end], 'next_offset': end if end < len(document) else None},
+                                             ensure_ascii=False))
+
+        class Llm:
+            async def complete(self, messages, thinking=None, max_tokens=None, **_):
+                prompts.append(messages[0]['content'])
+                return {'content': '"' + WholeDocumentMoneyTests.CELL + '"'}
+        excerpts = {'PBLN_000000000000001': {'document_id': 'FILE_1', 'title': 'AX R&D'},
+                    'PBLN_000000000000002': {'error': '이력에 없는 공고입니다.'}}
+        found = asyncio.run(tasks.notice_money(Llm(), Hub(), excerpts, '법인 중소기업'))
+        self.assertEqual(list(found), ['PBLN_000000000000001'])
+        self.assertEqual(found['PBLN_000000000000001']['cell'], self.CELL)                      # 따옴표는 뗀다
+        self.assertEqual(found['PBLN_000000000000001']['backing'], document)
+        self.assertEqual([call['offset'] for call in asked], [0, 30000])                    # 자료 서버가 한 번에 주는 만큼씩 이어 읽는다
+        self.assertIn('우리 기업 형태: 법인 중소기업', prompts[0])
+        self.assertIn('12.9(11.02+1.88)', prompts[0])
+        self.assertEqual(asyncio.run(tasks.notice_money(None, Hub(), excerpts, '')), {})
+
+    def test_amounts_split_from_their_unit_in_pdf_tables_are_backed(self):
+        # 실측 12-03: PDF 표에서 뽑은 글은 "최대 백만원 건50"처럼 섞이고, 단위는 머리에만 "지원금액(천원)"으로 적힌다
+        layout = ('[표 2 시작]\n구분 프로그램명 지원내용 지원금액(천원) 지원건수\n' + '시험·평가 지원 문장. ' * 60
+                  + '\n규제 맞춤형 적합성 평가 6,000 이내/건 (기업부담금 30%)\n[표 2 끝]\n- 최대 백만원 건50 /\n')
+        self.assertEqual(tasks.checked_money('규제 맞춤형 적합성 평가: 6,000천원 이내/건(기업부담금 30%)', layout),
+                         '규제 맞춤형 적합성 평가: 6,000천원 이내/건(기업부담금 30%)')
+        self.assertEqual(tasks.checked_money('최대 5천만 원/건', layout), '최대 5천만 원/건')
+        self.assertEqual(tasks.checked_money('최대 7천만 원/건', layout), '공고문 확인')
+
+    def test_problems_name_the_reason(self):
+        problems = dict(tasks.money_problems('연구개발비 최대 16,000천원 · 민간부담금 20% · 최대 9억 원', '정부지원금 최대 16,000천원 민간부담금 20%'))
+        self.assertEqual(problems, {'연구개발비 최대 16,000천원': '공고문에 없는 말: "연구개발비"', '최대 9억 원': '공고문에서 찾지 못한 금액: 9억 원'})
+
+    def test_money_parts_prefer_the_amount_table(self):
+        parts = [{'n': 1, 'kind': 'table', 'text': '제출 서류명 연구개발계획서 사업자등록증', 'before': ''},
+                 {'n': 2, 'kind': 'table', 'text': "과제명 '26년연구비 (국비+지방비) 총연구비 12.9 132.75", 'before': '[단위 : 억원, 개]'},
+                 {'n': 3, 'kind': 'table', 'text': '평가항목 배점 5 10', 'before': ''},
+                 {'n': 4, 'kind': 'table', 'text': '중소기업 기관부담연구개발비의 10%이상 현금부담', 'before': '□ 기관부담연구개발비 현금부담 기준'}]
+        self.assertEqual(tasks.money_parts(parts), [2, 4])
+
+    def test_pdf_notices_send_amount_tables_as_pictures_and_retry_unbacked_items(self):
+        layout = "## 페이지 4\n[단위 : 억원]\n[표 2 시작]\n'26년연구비 (국비+지방비) 12.9 정부지원금\n[표 2 끝]\n중소기업은 25% 이상 기관부담"
+        calls, seen = [], []
+
+        class Hub:
+            tools = {'read_history_document': object(), 'read_history_layout': object(), 'view_history_parts': object()}
+
+            async def call(self, name, arguments):
+                calls.append(name)
+                if name == 'read_history_layout':
+                    return ToolResult(json.dumps({'content': layout, 'next_offset': None, 'parts': [
+                        {'n': 2, 'kind': 'table', 'text': "'26년연구비 (국비+지방비) 12.9", 'before': '[단위 : 억원]'}]}, ensure_ascii=False))
+                if name == 'view_history_parts':
+                    self.parts = arguments['parts']
+                    return ToolResult('{}', images=[('image/jpeg', 'AAAA')])
+                raise AssertionError(name)
+
+        replies = iter(["연구개발비 '26년 12.9억 원 · 중소기업은 25% 이상 기관부담", "정부지원금 '26년 12.9억 원 · 중소기업은 25% 이상 기관부담"])
+
+        class Llm:
+            async def complete(self, messages, thinking=None, max_tokens=None, **_):
+                seen.append(messages)
+                return {'content': next(replies)}
+        hub = Hub()
+        excerpts = {'PBLN_000000000000001': {'document_id': 'FILE_1', 'document': '공고문.pdf', 'title': 'AX R&D'}}
+        found = asyncio.run(tasks.notice_money(Llm(), hub, excerpts, '법인 중소기업'))
+        self.assertEqual(calls, ['read_history_layout', 'view_history_parts'])
+        self.assertEqual(hub.parts, [2])
+        first = seen[0][0]['content']
+        self.assertEqual(first[-1], {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,AAAA'}})
+        self.assertIn('표 2', first[0]['text'])
+        repair = seen[1][-1]['content']                                                   # 공고문에 없는 이름을 짚어 다시 쓰게 했다
+        self.assertIn('공고문에 없는 말: "연구개발비"', repair)
+        self.assertEqual(found['PBLN_000000000000001']['cell'], "정부지원금 '26년 12.9억 원 · 중소기업은 25% 이상 기관부담")
+
+    def test_fix_report_prefers_the_whole_document_cell_and_falls_back(self):
+        header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
+        answer = header + '| 공고[1] | 대구 | 2026-12-04 | 의료 AX 모델을 만드는 사업. 선정 기관은 연구개발비를 지원받는다. | 공고문 확인 | 공고문 확인 | 불가 — x |\n'
+        excerpt = {'PBLN_000000000000001': {'support': ['연구개발기간 협약일부터'], 'eligibility': [], 'documents': [], 'overview': ''}}
+        sources = [source(1, URL, '공고')]
+
+        def money_cell(money, company):
+            fixed, _ = tasks.fix_report(answer, sources, DAY, [], company, excerpt, money)
+            return tasks._cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4]
+        whole = {'PBLN_000000000000001': {'cell': self.CELL, 'backing': self.DOCUMENT}}
+        self.assertEqual(money_cell(whole, {'applicant': '법인 중소기업'}), self.CELL)
+        self.assertEqual(money_cell(whole, {'applicant': '예비창업자'}), "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지)")
+        made_up = {'PBLN_000000000000001': {'cell': '현금 지원 최대 20억 원', 'backing': self.DOCUMENT}}
+        self.assertEqual(money_cell(made_up, {'applicant': '법인 중소기업'}), '공고문 확인')
+        self.assertEqual(money_cell(None, {'applicant': '법인 중소기업'}), '공고문 확인')
+
+
+class OrderTests(unittest.TestCase):
+    """9라운드: 표 안의 공고는 등록일이 최근인 것부터(마감순이 아니다). 코드가 발췌의 posted_at 으로 맞춘다."""
+    def test_rows_are_sorted_newest_first_within_each_table(self):
+        header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
+        row = '| {}[{}] | 전국 | 2026-12-05 | s | 공고문 확인 | 공고문 확인 | 확인 필요 — x |'
+        answer = ('요점\n\n**이번 주 마감**\n\n' + header + '\n'.join(row.format(name, n) for name, n in (('가', 1), ('나', 2), ('다', 3), ('라', 4)))
+                  + '\n\n그 밖에 2건\n\n**새 공고**\n\n' + header + row.format('마', 5) + '\n')
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000{}'
+        sources = [source(n, url.format(n), str(n)) for n in range(1, 6)]
+        posted = {1: '2026-11-20', 2: '2026-11-28', 3: '', 4: '2026-11-28'}
+        excerpts = {f'PBLN_00000000000000{n}': {'posted_at': day} for n, day in posted.items() if day}
+        ordered = tasks.newest_first(answer, sources, excerpts)
+        names = [line.split('|')[1].strip() for line in ordered.split('\n') if line.startswith('| ') and '[' in line]
+        self.assertEqual(names, ['나[2]', '라[4]', '가[1]', '다[3]', '마[5]'])        # 같은 날은 쓴 차례, 모르는 줄은 뒤로, 표끼리 섞지 않는다
+        self.assertIn('\n\n그 밖에 2건\n\n**새 공고**', ordered)
+        self.assertEqual(sorted(ordered.split('\n')), sorted(answer.split('\n')))      # 줄의 글은 그대로
+        order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
+        self.assertIn('최근에 등록된 공고부터', order)
+        self.assertNotIn('마감이 가까운 순으로', order)
+
+
+class MoneyTests(unittest.TestCase):
+    """9라운드: 지원 금액 칸. 발췌에 없는 금액·기간·낱말이 든 항목은 통째로 뺀다(총액을 더해 만들지 않는다)."""
+    BACKING = ('□ 지원내용 ○ 1단계(6개월) 공정 진단 및 설계: 최대 50,000천원 ○ 2단계(1년) 구축·실증: 최대 2억원 '
+               '* 1단계 수행기업 중 평가를 거쳐 2단계 선정 ○ 정부지원 70%, 기업부담 30%(현금 10%)')
+
+    def test_items_backed_by_the_notice_are_kept(self):
+        cell = '1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원 · 정부지원 70%, 기업부담 30%'
+        self.assertEqual(tasks.checked_money(cell, self.BACKING), cell)            # 50,000천원 = 5천만 원
+        yearly = '1년차 월 110만 원 · 2년차 월 100만 원 · 3년차 월 90만 원'
+        self.assertEqual(tasks.checked_money(yearly, '지원기준 및 한도 : 1년차 월 110만원, 2년차 월 100만원, 3년차 월 90만원'), yearly)
+
+    def test_made_up_totals_units_periods_and_words_are_dropped(self):
+        cases = {
+            '1단계(6개월) 진단·설계: 최대 5천만 원 · 총 2억 5천만 원': '1단계(6개월) 진단·설계: 최대 5천만 원',      # 더해 만든 총액
+            '1단계: 최대 5억 원 · 2단계: 최대 2억 원': '2단계: 최대 2억 원',                                    # 단위를 잘못 옮긴 금액
+            '1단계(8개월) 진단: 최대 5천만 원 · 2단계: 최대 2억 원': '2단계: 최대 2억 원',                        # 공고에 없는 기간
+            '1단계 시제품 제작: 최대 5천만 원 · 2단계 구축: 최대 2억 원': '2단계 구축: 최대 2억 원',               # 공고에 없는 하는 일
+            '정부지원 80% · 최대 2억 원': '최대 2억 원',                                                        # 공고에 없는 비율
+        }
+        for cell, expected in cases.items():
+            with self.subTest(cell=cell):
+                self.assertEqual(tasks.checked_money(cell, self.BACKING), expected)
+
+    def test_unknown_when_nothing_priced_is_backed(self):
+        for cell, backing in (('최대 9억 원', self.BACKING), ('최대 2억 원', ''), ('공고문 확인', self.BACKING), ('', self.BACKING),
+                              ('2단계(1년) 구축·실증', self.BACKING),               # 금액·비율이 없는 항목만 남으면 금액 칸으로 쓸모가 없다
+                              ('10개사(강원 소재 50%, 그 외 50%)', '모집 10개사(강원 소재 50%, 그 외 50%)')):      # 지원·부담의 비율이 아니다
+            with self.subTest(cell=cell):
+                self.assertEqual(tasks.checked_money(cell, backing), '공고문 확인')
+        many = ' · '.join(f'{n}년차 월 {n}0만 원' for n in range(1, 7))
+        kept = tasks.checked_money(many, ' '.join(f'{n}년차 월 {n}0만원' for n in range(1, 7)))
+        self.assertEqual(kept.count(' · '), tasks.MONEY_ITEMS - 1)                  # 앞에서부터 MONEY_ITEMS 개까지
+
+    def test_rnd_amounts_in_a_unit_table_and_our_share_are_kept(self):
+        # 실측 12-03(대구 AX R&D): 금액은 "[단위 : 억원]" 표에 수만 있고, 우리가 낼 몫은 기업 형태별 비율로 적혀 있다
+        backing = ("[단위 : 억원, 개(RFP 기준)] 과제명 과제수 '26년연구비 (국비+지방비) 총연구비 (국비+지방비) "
+                   '바이오 제조 공정 1 12.9(11.02+1.88) 132.75(113.75+19) ~ 2030년 12월 31일 '
+                   'ㅇ (지원조건) 지원금(국비+지방비) 대비 민간부담금 의무매칭 기관부담연구개발비(민간부담금 등) 매칭비율은 '
+                   '중소기업·초기중견기업은 25% 이상, 중견기업은 30% 이상, 공기업·대기업은 50% 이상 매칭')
+        cell = "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)"
+        self.assertEqual(tasks.checked_money(cell, backing), cell)
+        self.assertEqual(tasks.checked_money('총 150억 원 · 중소기업은 20% 이상 기관부담', backing), '공고문 확인')
+
+    def test_free_services_keep_the_cell(self):
+        backing = 'AI실증지원센터 고성능 컴퓨터(HPC) 무상 이용 지원 1회 최대 5일(연장 시 최대 20일)'
+        cell = '고성능 컴퓨터(HPC) 무상 이용 지원 · 1회 최대 5일(연장 시 최대 20일)'
+        self.assertEqual(tasks.checked_money(cell, backing), cell)
+        self.assertEqual(tasks.checked_money('컨설팅 무료 · 1회 최대 5일', '컨설팅 1회 최대 5일'), '공고문 확인')      # 공고문에 없는 "무료"
+
+    def test_money_called_cash_needs_the_notice_to_say_cash(self):
+        backing = '정부지원연구개발비 최대 2억원 · 기관부담연구개발비의 10% 이상 현금 부담'
+        self.assertEqual(tasks.checked_money('현금 지원 최대 2억 원 · 기관부담연구개발비의 10% 이상 현금 부담', backing),
+                         '기관부담연구개발비의 10% 이상 현금 부담')                        # 연구개발비를 현금으로 준다고 하지 않는다
+        self.assertEqual(tasks.checked_money('기업당 현금 2천만 원', '기업당 2천만원을 현금으로 지급'), '기업당 현금 2천만 원')
+
+    def test_fix_report_checks_the_money_column_against_the_excerpt(self):
+        header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
+        answer = header + ('| 공고[1] | 전국 | 2026-12-05 | 공정에 AI를 붙이는 사업. 선정 기업은 진단과 구축을 지원받는다. | '
+                           '1단계(6개월) 진단·설계: 최대 5천만 원 · 총 2억 5천만 원[1] | 공고문 확인 | 확인 필요 — x |\n')
+        excerpt = {'PBLN_000000000000001': {'support': [self.BACKING], 'eligibility': [], 'documents': [], 'overview': ''}}
+        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
+        row = next(line for line in fixed.split('\n') if line.startswith('| 공고[1]'))
+        self.assertEqual(tasks._cells(row)[4], '1단계(6개월) 진단·설계: 최대 5천만 원')
+        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})       # 발췌를 못 받으면 금액을 믿지 않는다
+        self.assertEqual(tasks._cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4], '공고문 확인')
 
 
 class SummaryLengthTests(unittest.TestCase):
