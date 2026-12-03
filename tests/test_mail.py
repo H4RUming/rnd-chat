@@ -339,6 +339,20 @@ class WholeDocumentMoneyTests(unittest.TestCase):
         self.assertEqual(tasks.checked_money('최대 5천만 원/건', layout), '최대 5천만 원/건')
         self.assertEqual(tasks.checked_money('최대 7천만 원/건', layout), '공고문 확인')
 
+    def test_notices_without_money_say_what_they_give_instead(self):
+        # 사용자 의견 12-03: 금액이 없으면 "공고문 확인"이 아니라 금액 지원이 아닌 공고라고 알려야 한다
+        service = '□ 지원내용 ○ 기술지도(1시간 수준) ○ 지원기간 : 협약체결일 ~ 2026. 11. 15. ○ 매출액 120억원 이하 기업'
+        cell = '금액 지원 없음 — 기술지도(1시간 수준) · 협약체결일 ~ 2026. 11. 15'
+        self.assertEqual(tasks.checked_money(cell, service, whole=True), cell)
+        self.assertEqual(tasks.checked_money('금액지원 없음: 기술지도(1시간 수준)', service, whole=True), '금액 지원 없음 — 기술지도(1시간 수준)')
+        self.assertEqual(tasks.checked_money(cell, service), '공고문 확인')                   # 발췌만 보고는 없다고 하지 않는다
+        self.assertEqual(tasks.checked_money('금액 지원 없음 — 컨설팅', service, whole=True), '공고문 확인')      # 공고문에 없는 말
+        paid = service + '\n○ 지원규모 : 기업당 최대 2천만원'
+        self.assertEqual(tasks.checked_money(cell, paid, whole=True), '공고문 확인')           # 지원 금액이 적힌 공고
+        self.assertEqual(tasks.checked_money(cell, '[단위 : 억원] 바이오 12.9 ' + service, whole=True), '공고문 확인')
+        self.assertEqual(tasks.money_problems(cell, paid)[0][1], '공고문에 지원 금액이 적혀 있습니다')
+        self.assertEqual(tasks.mine_only(cell, '예비창업자'), cell)
+
     def test_problems_name_the_reason(self):
         problems = dict(tasks.money_problems('연구개발비 최대 16,000천원 · 민간부담금 20% · 최대 9억 원', '정부지원금 최대 16,000천원 민간부담금 20%'))
         self.assertEqual(problems, {'연구개발비 최대 16,000천원': '공고문에 없는 말: "연구개발비"', '최대 9억 원': '공고문에서 찾지 못한 금액: 9억 원'})

@@ -676,16 +676,41 @@ _CASH_CLAIM = re.compile(r'현금(?!\s*(?:으로\s*)?(?:부담|매칭|출자|비
 _CASH_BACKED = re.compile(r'현금\s*(?:으로\s*)?(?:지원|지급|지원금|보조)')
 
 
+# 돈을 주지 않는 사업(기술지도·교육·장비 이용)은 "공고문 확인" 대신 "금액 지원 없음 — 무엇을 지원"으로 적는다(사용자 의견 12-03: 금액이
+# 없으면 공고를 확인하라는 말이 아니라 금액 지원이 아닌 공고라고 알려야 한다). 공고문 전체를 읽은 칸에서만 받는다(발췌는 일부라
+# 금액 대목이 빠져 있을 수 있다). 공고문에 지원·사업비 같은 말과 함께 적힌 금액이나 단위 표기("단위 : 억원")가 있으면 받지 않는다.
+NO_MONEY = '금액 지원 없음'
+_NO_MONEY = re.compile(r'^\s*(?:금액|현금|자금)\s*지원\s*(?:없음|없는\s*사업|아님)\s*[—–\-:：]?\s*')
+_SUPPORT_LINE = re.compile(r'지원|한도|규모|사업비|보조|출연|국비|상금|바우처')
+
+
+_NOT_SUPPORT_MONEY = re.compile(r'(?:매출|자산|자본|부채|투자|수출|연봉|임금|급여|보증|과태료|위약)[^\n]{0,12}$')
+
+
+def _support_money(backing: str) -> bool:
+    """공고문에 지원 금액으로 보이는 것이 있는가(지원·사업비 같은 말이 있는 줄의 금액, 또는 금액표의 단위 표기).
+    "매출액 120억원 이하"처럼 자격 조건의 금액은 지원 금액으로 치지 않는다."""
+    if _TABLE_UNIT.search(backing or ''):
+        return True
+    for line in (backing or '').split('\n'):
+        if not _SUPPORT_LINE.search(line):
+            continue
+        if any(not _NOT_SUPPORT_MONEY.search(line[:found.start()]) for found in _MONEY.finditer(line) if _money(found.group(0))):
+            return True
+    return False
+
+
 def _money_items(cell: str) -> list[str]:
     text = ' '.join(re.sub(r'\[\d{1,3}(?:\s*,\s*\d{1,3})*\]|\*\*|<br\s*/?>', ' ', str(cell or '')).split())
     return [item for item in (part.strip(' .,') for part in _MONEY_SPLIT.split(text)) if item and _bare(item) != _bare(UNKNOWN_MONEY)]
 
 
 class _Backing:
-    """근거 글에서 한 번만 셈해 두는 것: 아는 금액·비율, 견줄 모양."""
+    """근거 글에서 한 번만 셈해 두는 것: 아는 금액·비율, 견줄 모양. whole: 공고문 전체인가(발췌가 아닌가)."""
 
-    def __init__(self, backing: str):
+    def __init__(self, backing: str, whole: bool = False):
         self.text = str(backing or '')
+        self.no_money = whole and not _support_money(self.text)
         self.money = _money(self.text) | _table_money(self.text)
         self.rates = {float(rate) for rate in _PERCENT.findall(self.text)}
         self.bare = _bare(self.text)
@@ -694,6 +719,13 @@ class _Backing:
 
 def _item_problem(item: str, known: _Backing) -> str:
     """항목이 근거 글로 확인되지 않는 까닭(모델에 되물을 때 쓴다). 확인되면 ''."""
+    said = _NO_MONEY.match(item)
+    if said:
+        if not known.no_money:
+            return '공고문에 지원 금액이 적혀 있습니다' if known.text and _support_money(known.text) else '금액 지원이 없는지 공고문 전체로 확인하지 못했습니다'
+        item = item[said.end():]
+        if not item.strip():
+            return ''
     unknown_money = [found.group(0).strip() for found in _MONEY.finditer(item) if not _money(found.group(0)) <= known.money]
     if unknown_money:
         return '공고문에서 찾지 못한 금액: ' + ', '.join(unknown_money)
@@ -711,28 +743,32 @@ def _item_problem(item: str, known: _Backing) -> str:
     return ''
 
 
-def money_problems(cell: str, backing: str) -> list[tuple[str, str]]:
-    """지원 금액 칸의 항목 가운데 근거 글로 확인되지 않는 것과 그 까닭: [(항목, 까닭)]."""
-    known = _Backing(backing)
+def money_problems(cell: str, backing: str, whole: bool = True) -> list[tuple[str, str]]:
+    """지원 금액 칸의 항목 가운데 근거 글로 확인되지 않는 것과 그 까닭: [(항목, 까닭)]. whole: 근거가 공고문 전체인가."""
+    known = _Backing(backing, whole)
     return [(item, problem) for item in _money_items(cell) for problem in [_item_problem(item, known)] if problem]
 
 
-def checked_money(cell: str, backing: str) -> str:
+def checked_money(cell: str, backing: str, whole: bool = False) -> str:
     """지원 금액 칸을 근거 글(발췌·출처 요약)로 맞춘다. 항목(" · " 로 나뉜 것)마다 금액·비율이 발췌에 있고, 기간·단계 같은 수(6개월, 2단계)와
-    나머지 낱말도 발췌에 있을 때만 남긴다. 앞에서부터 MONEY_ITEMS 개, MONEY_CHARS 자까지. 금액·비율이 든 항목이 하나도 남지 않으면 "공고문 확인"."""
+    나머지 낱말도 발췌에 있을 때만 남긴다. 앞에서부터 MONEY_ITEMS 개, MONEY_CHARS 자까지. 금액·비율이 든 항목이 하나도 남지 않으면 "공고문 확인".
+    whole(근거가 공고문 전체)일 때만 "금액 지원 없음 — …" 항목을 받는다(공고문에 지원 금액이 없을 때)."""
     if not str(backing or '').strip():
         return UNKNOWN_MONEY
-    known = _Backing(backing)
+    known = _Backing(backing, whole)
     kept: list[str] = []
     priced = False
     for item in _money_items(cell):
         if _item_problem(item, known):
             continue
         money, rates = _money(item), {float(rate) for rate in _PERCENT.findall(item)}
+        said = _NO_MONEY.match(item)
+        if said:                                         # 모양을 "금액 지원 없음 — …"으로 맞춘다
+            item = NO_MONEY + (' — ' + item[said.end():].strip() if item[said.end():].strip() else '')
         if len(kept) >= MONEY_ITEMS or len(' · '.join([*kept, item])) > MONEY_CHARS:
             break
         kept.append(item)
-        priced = priced or bool(money) or bool(rates and _PRICED_RATE.search(item)) or bool(_FREE.search(item))
+        priced = priced or bool(said) or bool(money) or bool(rates and _PRICED_RATE.search(item)) or bool(_FREE.search(item))
     return ' · '.join(kept) if priced else UNKNOWN_MONEY
 
 
@@ -755,7 +791,7 @@ def mine_only(cell: str, applicant: str) -> str:
         if names and not any(own in name for name in names for own in mine):
             continue
         kept.append(item)
-    if any(_money(item) or _PERCENT.search(item) or _FREE.search(item) for item in kept):
+    if any(_money(item) or _PERCENT.search(item) or _FREE.search(item) or _NO_MONEY.match(item) for item in kept):
         return ' · '.join(kept)
     return UNKNOWN_MONEY
 
@@ -779,7 +815,10 @@ MONEY_PROMPT = """아래는 지원사업 공고문 전문입니다. 이 공고�
   공고문에 우리 기업 형태의 비율이 없으면 이 항목은 쓰지 않습니다.
 - 총액은 공고문에 적혀 있을 때만 적습니다. 단계별 금액을 더하거나 월 금액에 개월 수를 곱해 총액을 만들지 않습니다.
 - 금액은 공고문의 단위 그대로 옮깁니다("10,000천원"은 그대로 적거나 "1천만 원"으로).
-- 항목은 " · "로 잇고 4개, 170자를 넘지 않게 씁니다. 설명·인사·따옴표 없이 그 한 줄만 답합니다. 공고문에 금액이 없으면 "공고문 확인"이라고만 답합니다.
+- 항목은 " · "로 잇고 4개, 170자를 넘지 않게 씁니다. 설명·인사·따옴표 없이 그 한 줄만 답합니다.
+- 돈(지원금·사업비)을 주지 않고 기술지도·컨설팅·교육·장비 이용처럼 다른 것을 지원하는 사업이면 "금액 지원 없음 — " 뒤에 무엇을
+  지원받는지 공고문의 말로 짧게 적습니다(예: "금액 지원 없음 — 기술지도(1시간 수준) · 협약체결일 ~ 2026. 11. 15.").
+- 금액이 있는지 공고문에서 확인하지 못했으면 "공고문 확인"이라고만 답합니다.
 
 예:
 연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)
@@ -887,7 +926,7 @@ async def notice_money(llm: Any, hub: Any, excerpts: dict[str, dict[str, Any]], 
                 listed = '\n'.join(f'- {item} — {why}' for item, why in problems)
                 messages += [{'role': 'assistant', 'content': cell}, {'role': 'user', 'content': MONEY_REPAIR.format(problems=listed)}]
                 again = ' '.join(str((await llm.complete(messages, thinking=False, max_tokens=600)).get('content') or '').split()).strip('"“”')
-                if again and len(_money_items(checked_money(again, document))) >= len(_money_items(checked_money(cell, document))):
+                if again and len(_money_items(checked_money(again, document, True))) >= len(_money_items(checked_money(cell, document, True))):
                     cell = again
             if cell:
                 found[notice] = {'cell': cell, 'backing': document}
@@ -1139,7 +1178,7 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
                                if isinstance(part, (str, int, float))) if excerpt else ''
             snippet = str((item or {}).get('snippet') or '')
             read = (money or {}).get(key[0]) if key else None
-            whole = checked_money(read['cell'], f"{read['backing']} {snippet}") if read else UNKNOWN_MONEY
+            whole = checked_money(read['cell'], f"{read['backing']} {snippet}", whole=True) if read else UNKNOWN_MONEY
             cells[money_at] = whole if whole != UNKNOWN_MONEY else checked_money(cells[money_at], f'{backing} {snippet}')
             if missing is not None:
                 cells[money_at] = mine_only(cells[money_at], (company or {}).get('applicant') or '')
