@@ -33,6 +33,7 @@ SPECS = [
 
 edits 는 고칠 내용의 목록이고, 좌표는 첨부 설명의 "개요"에 적힌 것을 쓴다(모두 0 부터 센다):
 - {"op": "set_cell", "table": 3, "row": 1, "col": 2, "text": "…"}   표의 칸 내용을 바꾼다. 합쳐진 칸은 개요에 나온 좌표(왼쪽 위)에 쓴다.
+  다른 표의 칸 안에 든 표("+표" 표시 뒤에 "[표 N] …, 표 M의 rXcY 칸 안"으로 나오는 것)도 그 표 번호로 쓴다.
 - {"op": "replace_text", "find": "…", "replace": "…"}               문서 전체에서 글을 바꾼다. find 는 문서에 있는 그대로 적는다.
 - {"op": "set_paragraph", "paragraph": 12, "text": "…"}             문단(p번호)의 글을 통째로 바꾼다. 빈 문단을 채울 때도 쓴다.
 - {"op": "add_paragraphs", "after": 12, "lines": ["…", "…"]}       문단 뒤에 새 문단들을 넣는다(서술형 항목을 길게 쓸 때).
@@ -238,7 +239,7 @@ def _overview_target(overview: Any) -> str:
 
 def _change(entry: dict[str, Any]) -> dict[str, Any]:
     """화면의 '바뀐 내용'에 싣는 한 줄(긴 글은 줄인다)."""
-    kept = {key: entry[key] for key in ('op', 'ok', 'table', 'row', 'col', 'paragraph', 'after', 'name', 'find', 'replaced', 'added', 'error') if key in entry}
+    kept = {key: entry[key] for key in ('op', 'ok', 'table', 'row', 'col', 'label', 'inside', 'paragraph', 'after', 'name', 'find', 'replaced', 'added', 'error') if key in entry}
     for key in ('old', 'new', 'replace'):
         if key in entry:
             kept[key] = str(entry[key])[:240]
@@ -335,13 +336,13 @@ class LocalTools:
         overflow = [entry for entry in report if entry.get('overflow')]
         if overflow:
             note['overflow'] = [{key: entry.get(key) for key in ('table', 'row', 'col', 'new', 'overflow')} for entry in overflow[:20]]
+        changes = [_change(entry) for entry in report[:MAX_CHANGES_KEPT]]
         images: list[tuple[str, str]] = []
         try:                                             # 고친 쪽을 그림으로 돌려줘 모델이 직접 확인하게 한다
             pdf = await self.previews.pdf(self.user, saved, result)
             pages = await asyncio.to_thread(pdf_pages, pdf)
             texts = [str(entry.get('new') or entry.get('replace') or '') for entry in report if entry.get('ok')]
             # 바뀐 내용마다 몇 쪽에 있는지 적어 둔다(미리보기에서 눌러 바로 찾아가게)
-            changes = [_change(entry) for entry in report[:MAX_CHANGES_KEPT]]
             where = await asyncio.to_thread(locate, pdf, [str(change.get('new') or change.get('replace') or '').split('\n')[0] if change.get('ok') else '' for change in changes])
             for change, page in zip(changes, where):
                 if page:
@@ -354,8 +355,13 @@ class LocalTools:
             note['total_pages'] = pages
         except FileError as exc:
             note['preview'] = f'쪽 그림을 만들지 못했습니다({exc}). 내용은 저장되었습니다.'
+        # 칸마다 실제로 들어간 자리(표·칸 이름표·쪽). 모델이 의도가 아니라 이 기록으로 "어디에 무엇을 채웠는지" 말하게 한다
+        note['filled'] = [{key: change[key] for key in ('table', 'row', 'col', 'label', 'inside', 'page', 'new') if key in change}
+                          for change in changes if change.get('ok') and change.get('op') == 'set_cell'][:80]
         note['note'] = ('고친 문서가 사용자 화면에 카드로 표시되었습니다. 함께 온 쪽 그림으로 값이 제자리에 들어갔는지, 칸을 넘치지 않는지 확인하세요. '
-                        '고칠 곳이 남았으면 위 file_id 로 edit_document 를 다시 부르고, 끝났으면 무엇을 채웠고 무엇을 비워 두었는지 답하세요.')
+                        'filled 는 칸마다 실제로 쓴 자리(label = 그 칸의 이름표, inside = 다른 표의 칸 안에 든 표, page = 쪽)입니다. '
+                        '고칠 곳이 남았으면 위 file_id 로 edit_document 를 다시 부르고, 끝났으면 filled 와 쪽 그림에서 확인한 것만으로 '
+                        '무엇을 어디에 채웠고 무엇을 비워 두었는지 답하세요. 쓰지 않은 칸을 채웠다고 하지 마세요.')
         return ToolResult(json.dumps(note, ensure_ascii=False), images=images, files=[saved],
                           summary={'saved': saved['name'], 'applied': len(report) - len(failed), 'failed': len(failed)})
 

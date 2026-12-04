@@ -8,7 +8,7 @@ import unittest
 from docx import Document
 from docx.oxml.ns import qn
 
-from chat import docs, editing, hwp
+from chat import docs, editing, hwp, hwpx
 from chat.sources import Sources, cited_numbers, renumber, _snippet
 
 
@@ -86,6 +86,11 @@ class DocxEditingTests(unittest.TestCase):
             editing.apply(b'%PDF-1.4', 'pdf', [{'op': 'replace_text', 'find': 'a', 'replace': 'b'}])
 
 
+def zipfile_open(data: bytes):
+    import zipfile
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
 ENGINE = os.environ.get('RHWP', '') or shutil.which('rhwp') or ''
 
 
@@ -135,6 +140,77 @@ class HwpEditingTests(unittest.TestCase):
         self.assertEqual(editing.outline_text(editing.outline(self.form, 'hwpx')).count('ㅇㅇ기업'), 1)   # 원본은 그대로다
         with self.assertRaises(editing.EditError):
             editing.apply(self.form, 'hwpx', [{'op': 'replace_text', 'find': '없는 글', 'replace': 'x'}])
+
+    def nested_form(self) -> bytes:
+        """신청서 틀 표의 칸 안에 실제 입력 표가 든 양식(앵커 사업 지원신청서 첫 쪽 모양). 엔진으로 표 둘을 만든 뒤 둘째 표를
+        첫째 표의 칸 안으로 옮기고, 입력 칸에는 양식에 흔한 내어쓰기와 파란 안내문 글씨를 건다."""
+        import zipfile
+        from lxml import etree
+        built = hwp.build([{'type': 'table', 'rows': [['신청서'], ['']]},
+                           {'type': 'table', 'rows': [['기업명', ''], ['핵심 키워드', '']]}], '지원신청서')
+        package = hwpx.Package(built)
+        (section, outer), (_, inner) = package.top_tables()[:2]
+        holder = inner.getparent()
+        holder.remove(inner)
+        target = package.cell(outer, 1, 0).find('hp:subList/hp:p', hwpx.NS)
+        run = target.find('hp:run', hwpx.NS)
+        if run is None:
+            run = etree.SubElement(target, f'{{{hwpx.HP}}}run')
+        run.append(inner)
+        para = package.cell(inner, 1, 1).find('hp:subList/hp:p', hwpx.NS)
+        hanging = package._clone('para', para.get('paraPrIDRef', '0'), lambda node: [i.set('value', '-5360') for i in node.iter(f'{{{hwpx.HC}}}intent')] or True)
+        para.set('paraPrIDRef', hanging)
+        cell = package.cell(inner, 0, 1).find('hp:subList/hp:p/hp:run', hwpx.NS)
+        blue = package._clone('char', cell.get('charPrIDRef', '0'), lambda node: node.set('textColor', '#0000FF') or True)
+        cell.set('charPrIDRef', blue)
+        etree.SubElement(cell, f'{{{hwpx.HP}}}t').text = '(기업명)'
+        package.changed |= {section, 'Contents/header.xml'}
+        return package.data()
+
+    def test_cells_of_a_table_inside_a_cell_can_be_filled(self):
+        data = self.nested_form()
+        outline = editing.outline(data, 'hwpx')
+        text = editing.outline_text(outline)
+        self.assertIn('r1: c0 "" +표', text)
+        self.assertLess(text.index('[표 0]'), text.index('[표 1] 2행×2열, 표 0의 r1c0 칸 안'))   # 부모 표 바로 뒤에 보인다
+        result, report = editing.apply(data, 'hwpx', [
+            {'op': 'set_cell', 'table': 1, 'row': 0, 'col': 1, 'text': '(주)원주에이아이랩'},
+            {'op': 'set_cell', 'table': 1, 'row': 1, 'col': 1, 'text': '행정문서 자동화\n대학 행정'},
+            {'op': 'set_cell', 'table': 0, 'row': 0, 'col': 0, 'text': '2026년 지원신청서'},
+            {'op': 'set_cell', 'table': 1, 'row': 5, 'col': 0, 'text': 'x'},
+            {'op': 'add_row', 'table': 1, 'row': 0},
+            {'op': 'set_cell', 'table': 9, 'row': 0, 'col': 0, 'text': 'x'}])
+        self.assertEqual([entry['ok'] for entry in report], [True, True, True, False, False, False])
+        self.assertEqual((report[0]['old'], report[0]['label'], report[0]['inside']), ('(기업명)', '기업명', '표 0의 r1c0 칸'))
+        self.assertEqual(report[1]['label'], '핵심 키워드')            # 앞서 채운 값이 아니라 원본의 이름표
+        self.assertIn('행을 넣을 수 없습니다', report[4]['error'])
+        after = editing.outline_text(editing.outline(result, 'hwpx'))
+        for expected in ('c1 "(주)원주에이아이랩"', 'c1 "행정문서 자동화 대학 행정"', 'c0 "2026년 지원신청서"'):
+            self.assertIn(expected, after)
+        package = hwpx.Package(result)
+        inner = package.resolve((0, (1, 0, 0)))[1]
+        heads = package.header.find('.//hh:charProperties', hwpx.NS)
+        run = package.cell(inner, 0, 1).find('hp:subList/hp:p/hp:run', hwpx.NS)
+        self.assertEqual(heads.find(f'hh:charPr[@id="{run.get("charPrIDRef")}"]', hwpx.NS).get('textColor'), '#000000')   # 안내문 파란 글씨는 검정으로
+        paras = package.header.find('.//hh:paraProperties', hwpx.NS)
+        for p in package.cell(inner, 1, 1).findall('hp:subList/hp:p', hwpx.NS):    # 글머리표 없는 값: 내어쓰기를 푼다
+            shape = paras.find(f'hh:paraPr[@id="{p.get("paraPrIDRef")}"]', hwpx.NS)
+            self.assertTrue(all(int(i.get('value')) >= 0 for i in shape.iter(f'{{{hwpx.HC}}}intent')))
+        self.assertTrue(hwp.to_pdf(result, 'hwpx').startswith(b'%PDF-'))      # 엔진이 고친 파일을 다시 읽고 그린다
+        with zipfile_open(result) as z:
+            self.assertEqual((z.infolist()[0].filename, z.infolist()[0].compress_type), ('mimetype', 0))
+            self.assertTrue(z.read('Contents/section0.xml').startswith(b'<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>'))
+
+    def test_bulleted_values_keep_the_hanging_indent_and_mismatched_tables_are_not_written(self):
+        data = self.nested_form()
+        result, report = editing.apply(data, 'hwpx', [{'op': 'set_cell', 'table': 1, 'row': 1, 'col': 1, 'text': '- 행정문서 자동화'}])
+        package = hwpx.Package(result)
+        p = package.cell(package.resolve((0, (1, 0, 0)))[1], 1, 1).find('hp:subList/hp:p', hwpx.NS)
+        shape = package.header.find(f'.//hh:paraPr[@id="{p.get("paraPrIDRef")}"]', hwpx.NS)
+        self.assertTrue(any(int(i.get('value')) < 0 for i in shape.iter(f'{{{hwpx.HC}}}intent')))
+        inner = package.resolve((0, (1, 0, 0)))[1]
+        with self.assertRaises(hwpx.HwpxError):                       # 엔진이 읽은 칸 글과 다르면 쓰지 않는다
+            hwpx.check(inner, [{'row': 0, 'col': 0, 'text': '대표자'}])
 
     def test_without_the_engine_documents_are_refused_with_a_reason(self):
         hwp.configure('/nonexistent/rhwp')

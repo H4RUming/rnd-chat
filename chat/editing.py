@@ -63,6 +63,21 @@ def _lines(edit: dict[str, Any]) -> list[str]:
     return [_clean(line).replace('\n', ' ') for line in lines]
 
 
+def cell_label(cells: list[dict[str, Any]], row: int, col: int) -> str:
+    """칸의 이름표: 같은 행(합쳐진 칸 포함)에서 왼쪽으로 가장 가까운 글 있는 칸, 없으면 같은 열에서 가장 위의 글 있는 칸.
+    고친 결과에 실어 모델이 어느 칸에 썼는지 정확히 말하게 한다. 고치기 전 원본의 칸으로 셈한다(앞서 채운 값이 이름표가 되지 않게)."""
+    def covers(cell: dict[str, Any], r: int, c: int) -> bool:
+        return (cell.get('row', 0) <= r < cell.get('row', 0) + cell.get('rowSpan', 1)
+                and cell.get('col', 0) <= c < cell.get('col', 0) + cell.get('colSpan', 1))
+    left = [cell for cell in cells if str(cell.get('text') or '').strip() and cell.get('col', 0) + cell.get('colSpan', 1) <= col
+            and any(covers(cell, row, c) for c in range(col))]
+    if left:
+        return ' '.join(str(max(left, key=lambda cell: cell.get('col', 0))['text']).split())[:30]
+    top = [cell for cell in cells if str(cell.get('text') or '').strip() and cell.get('row', 0) + cell.get('rowSpan', 1) <= row
+           and covers(cell, cell.get('row', 0), col)]
+    return ' '.join(str(min(top, key=lambda cell: cell.get('row', 0))['text']).split())[:30] if top else ''
+
+
 def _short(text: str, limit: int = CELL_CHARS) -> str:
     text = ' '.join(text.split())
     return text if len(text) <= limit else text[:limit] + '…'
@@ -84,7 +99,9 @@ def outline_text(outline: dict[str, Any], limit: int = OUTLINE_CHARS, table: int
                     lines.append(f'p{entry["index"]}: {_short(entry["text"], 110) or "(빈 문단)"}')
             elif entry['type'] == 'table' and (not start or entry.get('after', 0) >= start):
                 lines += _table_lines(tables[entry['index']], full=False)
+                lines += _children(tables, entry['index'])
         placed = {entry['index'] for entry in outline['body'] if entry['type'] == 'table'}
+        placed |= {index for index, item in tables.items() if item.get('parent') is not None}
         for index, item in tables.items():                       # 다른 표의 칸 안에 든 표
             if index not in placed and not start:
                 lines += _table_lines(item, full=False)
@@ -101,6 +118,15 @@ def outline_text(outline: dict[str, Any], limit: int = OUTLINE_CHARS, table: int
         text += (f'… (개요가 길어 여기서 줄였습니다. 남은 {len(lines) - shown}줄은 inspect_document 로 '
                  'table 번호나 from_paragraph 를 주어 이어서 보세요.)\n')
     return text.rstrip()
+
+
+def _children(tables: dict[int, dict[str, Any]], parent: int) -> list[str]:
+    """부모 표 바로 뒤에, 그 칸 안에 든 표들(안의 안까지)."""
+    lines: list[str] = []
+    for index, item in tables.items():
+        if item.get('parent') == parent:
+            lines += _table_lines(item, full=False) + _children(tables, index)
+    return lines
 
 
 def _table_lines(table: dict[str, Any], full: bool) -> list[str]:
@@ -254,7 +280,7 @@ def _docx_set_cell(tables: list[dict[str, Any]], edit: dict[str, Any]) -> dict[s
     else:
         _set_paragraph_text(paragraphs[0], ' '.join(lines), bool(edit.get('keep_style')))
     cell['text'] = text
-    return {'old': old, 'new': text}
+    return {'old': old, 'new': text, 'label': cell_label(table['cells'], row, col)}
 
 
 def _all_paragraphs(document):

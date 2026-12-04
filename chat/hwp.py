@@ -17,7 +17,8 @@ import subprocess
 import tempfile
 from typing import Any
 
-from .editing import MAX_LINES, OPS, EditError, _clean, _integer, _lines
+from . import hwpx
+from .editing import MAX_LINES, OPS, EditError, _clean, _integer, _lines, cell_label
 
 TIMEOUT = 60.0
 _engine_path = ''
@@ -122,6 +123,9 @@ def outline(data: bytes, kind: str) -> dict[str, Any]:
         tables.append({'index': int(table.get('index', len(tables))), 'rows': int(table.get('rows', 0)), 'cols': int(table.get('cols', 0)), 'inside': '',
                        'cells': _cells(table.get('cells') or [])})
         where.setdefault((int(table.get('section', 0)), int(table.get('paragraph', 0))), []).append(tables[-1]['index'])
+    for inner in hwpx.numbered_nested(tables_raw):       # 칸 안의 표: 맨 위층 표 다음 번호. HWPX 만 칸 좌표로 쓸 수 있다
+        tables.append({'index': inner['index'], 'rows': inner['rows'], 'cols': inner['cols'], 'inside': inner['inside'], 'parent': inner['parent'],
+                       'editable': kind == 'hwpx', 'cells': _cells(inner['cells'])})
     body = []
     for index, paragraph in enumerate(paragraphs):
         text = paragraph['text'] or ('(표·그림이 든 문단)' if paragraph['controls'] else '')
@@ -195,6 +199,16 @@ class _Session:
         self.work, self.kind, self.step = work, kind, 0
         self.current = f'step0.{kind}'
         (work / self.current).write_bytes(data)
+        (work / f'original.{kind}').write_bytes(data)
+        self.original: dict[int, dict[str, Any]] | None = None
+        self._first: list[dict[str, Any]] | None = None
+
+    @property
+    def first(self) -> list[dict[str, Any]]:
+        """고치기 전 원본의 표들(이름표를 셀 때 한 번 읽는다)."""
+        if self._first is None:
+            self._first = _json(self.work, 'export-tables', f'original.{self.kind}').get('tables') or []
+        return self._first
 
     def edit(self, *arguments: str) -> dict[str, Any]:
         """edit 하위 명령 하나. 실패하면 EditError(지금 파일은 그대로)."""
@@ -221,17 +235,93 @@ class _Session:
     def data(self) -> bytes:
         return (self.work / self.current).read_bytes()
 
+    def replace(self, data: bytes) -> None:
+        """엔진 밖에서(XML 로) 고친 결과를 다음 명령의 입력으로 삼는다."""
+        self.step += 1
+        target = f'step{self.step}.{self.kind}'
+        (self.work / target).write_bytes(data)
+        (self.work / self.current).unlink(missing_ok=True)
+        self.current = target
+
+    def tables(self) -> list[dict[str, Any]]:
+        return _json(self.work, 'export-tables', self.current).get('tables') or []
+
+    def label(self, index: int, row: int, col: int, cells: list[dict[str, Any]]) -> str:
+        """칸의 이름표를 고치기 전 원본의 표로 센다(그 표의 모양이 그사이 바뀌었으면 지금 표로)."""
+        if self.original is None:
+            self.original = {item['index']: item for item in hwpx.numbered_nested(self.first)} | {
+                int(table.get('index', number)): {'rows': table.get('rows'), 'cells': table.get('cells') or []} for number, table in enumerate(self.first)}
+        before = self.original.get(index)
+        rows_now = 1 + max((cell.get('row', 0) + cell.get('rowSpan', 1) - 1 for cell in cells), default=0)
+        rows_then = 1 + max((cell.get('row', 0) + cell.get('rowSpan', 1) - 1 for cell in before['cells']), default=0) if before else -1
+        return cell_label(before['cells'] if before and rows_now == rows_then else cells, row, col)
+
+
+def _cover(cells: list[dict[str, Any]], row: int, col: int) -> dict[str, Any] | None:
+    return next((cell for cell in cells if cell.get('row', 0) <= row < cell.get('row', 0) + cell.get('rowSpan', 1)
+                 and cell.get('col', 0) <= col < cell.get('col', 0) + cell.get('colSpan', 1)), None)
+
+
+def _nested_set_cell(session: _Session, edit: dict[str, Any], index: int, row: int, col: int, lines: list[str]) -> dict[str, Any]:
+    """칸 안의 표에 쓴다(HWPX 만, XML 로)."""
+    raw = session.tables()
+    inner = next((item for item in hwpx.numbered_nested(raw) if item['index'] == index), None)
+    if inner is None:
+        raise EditError(f'표 {index} 는 없습니다(개요의 표 번호를 쓰세요)')
+    if session.kind != 'hwpx':
+        raise EditError(f'표 {index} 는 다른 표의 칸 안에 든 표라 HWP 문서에서는 칸 좌표로 고칠 수 없습니다. replace_text 로 글을 바꾸세요')
+    cell = _cover(inner['cells'], row, col)
+    if cell is None:
+        raise EditError(f'표 {index} 에 r{row}c{col} 칸이 없습니다({inner["rows"]}행×{inner["cols"]}열)')
+    if (cell['row'], cell['col']) != (row, col):
+        raise EditError(f'r{row}c{col} 은 합쳐진 칸에 가려진 자리입니다. 앵커 좌표 r{cell["row"]}c{cell["col"]} 에 쓰세요')
+    try:
+        package = hwpx.Package(session.data())
+        section, tbl = package.resolve(inner['path'])
+        hwpx.check(tbl, inner['cells'])
+        tc = package.cell(tbl, row, col)
+        old = package.write(section, tc, lines, keep_style=bool(edit.get('keep_style')))
+        package.unindent(section, tc, lines[0] if lines else '')
+        session.replace(package.data())
+    except hwpx.HwpxError as exc:
+        raise EditError(str(exc)) from None
+    return {'old': old, 'new': '\n'.join(lines), 'label': session.label(index, row, col, inner['cells']), 'inside': inner['inside']}
+
+
+def _unindent_top(session: _Session, index: int, row: int, col: int, text: str) -> None:
+    """맨 위층 표 칸에 엔진으로 쓴 뒤, 글머리표 없는 값이면 칸의 내어쓰기를 푼다(HWPX 만). 표를 확실히 맞추지 못하면 그냥 둔다."""
+    if session.kind != 'hwpx':
+        return
+    raw = session.tables()
+    try:
+        package = hwpx.Package(session.data())
+        tops = package.top_tables()
+        if len(tops) != len(raw) or index >= len(tops):
+            return
+        section, tbl = tops[index]
+        hwpx.check(tbl, raw[index].get('cells') or [])
+        tc = package.cell(tbl, row, col)
+        if tc is not None and package.unindent(section, tc, text):
+            session.replace(package.data())
+    except hwpx.HwpxError:
+        return
+
 
 def _set_cell(session: _Session, edit: dict[str, Any]) -> dict[str, Any]:
-    table, row, col = (str(_integer(edit, key)) for key in ('table', 'row', 'col'))
+    index, row_number, col_number = (_integer(edit, key) for key in ('table', 'row', 'col'))
     lines = _clean(edit.get('text')).replace('\t', ' ').split('\n')[:MAX_LINES]
+    raw = session.tables()
+    if index >= len(raw):
+        return _nested_set_cell(session, edit, index, row_number, col_number, lines)
+    table, row, col = str(index), str(row_number), str(col_number)
     where = ('--table', table, '--row', row, '--col', col)
     result = session.edit('set-cell', *where, '--text', lines[0], *(('--keep-style',) if edit.get('keep_style') else ()))
     for number, line in enumerate(lines[1:], start=1):   # 여러 줄: 칸 안의 문단을 갈라 가며 한 줄씩 넣는다
         session.edit('split-paragraph-in-cell', *where, '--cell-para', str(number - 1), '--offset', str(len(lines[number - 1])))
         if line:
             session.edit('insert-text-in-cell', *where, '--cell-para', str(number), '--offset', '0', '--text', line)
-    entry = {'old': str(result.get('oldText') or ''), 'new': '\n'.join(lines)}
+    entry = {'old': str(result.get('oldText') or ''), 'new': '\n'.join(lines), 'label': session.label(index, row_number, col_number, raw[index].get('cells') or [])}
+    _unindent_top(session, index, row_number, col_number, lines[0])
     if result.get('overflow'):                           # 값이 칸 폭을 넘친다(엔진의 어림 계산)
         entry['overflow'] = '값이 칸 너비를 넘칩니다. 더 짧게 줄이거나 그림으로 확인하세요'
     return entry
@@ -297,6 +387,8 @@ def apply(data: bytes, kind: str, edits: list[dict[str, Any]]) -> tuple[bytes, l
                 entry.update(find=_clean(edit.get('find'), 200), replace=_clean(edit.get('replace'), 200))
             try:
                 if op == 'add_row':
+                    if _integer(edit, 'table') >= len(session.tables()):
+                        raise EditError('다른 표의 칸 안에 든 표에는 행을 넣을 수 없습니다. 빈 칸에 set_cell 로 쓰세요')
                     session.edit('insert-row', '--table', str(_integer(edit, 'table')), '--row', str(_integer(edit, 'row')), '--below')
                     entry['new_row'] = _integer(edit, 'row') + 1
                 elif op in handlers:
