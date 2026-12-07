@@ -716,3 +716,16 @@ class RelaxKeepsSentenceTests(unittest.TestCase):
         row = self.fixed('대구 소재 중소기업, 의료기기 제조', '확인 필요 — 대구 소재, 의료기기 제조 해당 여부')
         self.assertTrue(row.endswith('| 확인 필요 — 의료기기 제조 해당 여부 · 소재지 충족(대구), 기업 형태 충족(중소기업) |') or
                         row.endswith('| 확인 필요 — 의료기기 제조 해당 여부 · 소재지 충족(대구) |'), row)
+
+    def test_possible_with_something_left_to_check_becomes_check_needed(self):
+        # 14라운드 실측: 판정은 가능인데 이유에 확인할 것이 남았다
+        cell = '가능 — AI 융합 의료기기(SaMD/SiMD) 제조·R&D 중소기업 대상, 대구 소재 법인 중소기업으로 충족. 의료기기 품목허가(인증·신고) 보유 여부 확인 필요'
+        row = self.fixed('AI 융합 의료기기(SaMD·SiMD) 제품 분야 제조 및 연구개발 중소기업', cell)
+        self.assertTrue(row.endswith('| 확인 필요 — ' + cell.partition('— ')[2] + ' |'), row)
+        for done in ('가능 — 대구 소재 법인 중소기업 대상, 충족', '가능 — 벤처기업 확인서 보유 기업 대상, 벤처기업으로 충족'):
+            with self.subTest(done=done):
+                self.assertTrue(self.fixed('대구 소재 중소기업', done).endswith(f'| {done} |'))      # 확인서 같은 낱말만으로는 낮추지 않는다
+
+    def test_relaxed_cells_are_left_alone_the_second_time(self):
+        cell = '확인 필요 — 소재지 충족(대구), 다른 자격 공고문 확인'
+        self.assertTrue(self.fixed('대구 소재 기업', cell).endswith(f'| {cell} |'))

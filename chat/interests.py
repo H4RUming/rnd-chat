@@ -501,6 +501,7 @@ def unknown_needs(text: str, missing: list[str]) -> list[str]:
 
 _AGE_RULE = re.compile(r'(?:창업|설립|업력)[^|]{0,14}?(\d{1,2})\s*년\s*(이내|미만|이하|초과|이상)|(\d{1,2})\s*년\s*(이내|미만|이하)[^|]{0,6}?(?:창업|설립)')
 _IMPOSSIBLE = re.compile(r'^[\s*_]*불가(?![가-힣])')
+_PENDING = re.compile(r'확인\s*(?:이\s*)?(?:필요|요망)|확인해야|여부\s*(?:는\s*|가\s*)?(?:확인|미확인|불분명|모름)|미확인|불분명')      # 이유에 남은 확인할 것
 _CITES_AGE = re.compile(r'업력|창업|설립|\d+\s*년')
 
 
@@ -543,6 +544,13 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
             continue
         requirement = cells[need] if 0 <= need < len(cells) else ''
         possible, impossible = bool(_POSSIBLE.match(cells[judge])), bool(_IMPOSSIBLE.match(cells[judge]))
+        if possible and _PENDING.search(cells[judge].partition('—')[2]):
+            # 14라운드 실측: "가능 — …, 의료기기 품목허가 보유 여부 확인 필요". 확인할 것이 남았으면 가능이 아니다(이유는 그대로 두고 판정만 낮춘다)
+            cells[judge] = '확인 필요 — ' + cells[judge].partition('—')[2].strip()
+            indent = line[:len(line) - len(line.lstrip())]
+            lines[index] = line = indent + '| ' + ' | '.join(cells) + ' |'
+            fixed += 1
+            possible = False
         stale = _MISSING.search(cells[judge])
         if stale and company:                            # "○○ 미입력"이라 했는데 내 정보에 있다(그 차례에 update_profile 로 저장한 것 등)
             named = [key for key in FACTS if re.search(_FACT_WORDS[key], stale[1])]
@@ -648,7 +656,7 @@ def _relax(cell: str, found: list[tuple[str, str, str]], settled: set[str], comp
     for at in range(0, len(tokens), 2):
         piece = tokens[at]
         keys = {key for key, words in _PART_WORDS.items() if re.search(words, piece)}
-        if keys and keys <= settled and not re.search(r'미입력|어긋|다름|불가', piece) and _only_about(piece, keys, places):
+        if keys and keys <= settled and not re.search(r'미입력|어긋|다름|불가|충족\(', piece) and _only_about(piece, keys, places):      # 충족(…): 이미 코드가 적은 것
             dropped |= keys
             tokens[at] = ''
     if not dropped:
