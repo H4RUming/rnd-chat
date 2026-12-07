@@ -575,3 +575,27 @@ class SettleReportTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OneSectionTests(unittest.TestCase):
+    """프롬프트 정리 뒤 실측: 같은 공고를 "이번 주 마감"과 "새 공고"에 거듭 실었다. 코드가 뒤의 줄을 지운다."""
+    HEAD = '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 |\n|---|---|---|---|---|---|---|\n'
+
+    def test_a_notice_repeated_in_a_later_section_is_dropped(self):
+        sources = [{'n': 1, 'url': 'https://www.bizinfo.go.kr/x?pblancId=PBLN_000000000000001'},
+                   {'n': 2, 'url': 'https://www.bizinfo.go.kr/x?pblancId=PBLN_000000000000002'},
+                   {'n': 7, 'url': 'https://www.bizinfo.go.kr/x?pblancId=PBLN_000000000000001'}]
+        answer = ('**이번 주 마감 1건 · 새 공고 1건 · 지금 신청 가능 2건**\n\n**이번 주 마감**\n\n' + self.HEAD + '| 가[1] | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n\n'
+                  '**새 공고**\n\n' + self.HEAD + '| 가[7] | 전국 | 2026-12-09 | (위와 동일) | (동일) | (동일) | (동일) |\n\n'
+                  '**지금 신청할 수 있는 공고**\n\n' + self.HEAD + '| 나[2] | 대구 | 2026-12-31 | a | b | c | 가능 — y |\n| 가 | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n')
+        fixed = tasks.one_section_each(answer, sources)
+        self.assertEqual(len([line for line in fixed.split('\n') if line.startswith('| 가')]), 1)                                       # 출처 번호가 달라도 같은 공고, 번호 없는 줄은 이름으로
+        self.assertIn('**새 공고**\n\n없음\n', fixed)
+        self.assertTrue(fixed.startswith('**이번 주 마감 1건 · 새 공고 0건 · 지금 신청 가능 1건**'))
+        self.assertEqual(tasks.tally(fixed), {'마감': 1, '새 공고': 0, '접수 중': 1})
+        other = answer.replace('| 가 | 전국', '| 가[2] | 전국').replace('| 나[2]', '| 나[9]')         # 이름이 같아도 번호가 다르면 남긴다
+        self.assertEqual(len([line for line in tasks.one_section_each(other, sources).split('\n') if line.startswith('| 가')]), 2)
+
+    def test_nothing_changes_without_repeats(self):
+        answer = '이번 주 마감 1건\n\n**이번 주 마감**\n\n' + self.HEAD + '| 가[1] | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n'
+        self.assertEqual(tasks.one_section_each(answer, [{'n': 1, 'url': 'PBLN_000000000000001'}]), answer)

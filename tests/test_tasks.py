@@ -25,7 +25,7 @@ class ColumnTests(unittest.TestCase):
         order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
         self.assertIn(tasks.NOTICE_HEADER, order)
         for expected in ('이 일곱 개를', '단계(기간) 하는 일: 금액', '총액은 공고문에 적혀 있을 때만', '내 조건은 늘 맨 끝 칸', '두 문장으로 풀어 씁니다', '제목을 되풀이하지 않습니다', '신청 대상(누가 신청하는지)은 칸으로 따로 두지 않습니다', 'documents',
-                         '"공고문 확인"이라고만', '110자 이내', '빈 항목 이름만 적지 않고', '"30자 안팎"'):
+                         '"공고문 확인"이라고만', '110자 이내', '빈 항목 이름만 적지 않고', '판정은 내 정보 안내대로'):
             self.assertIn(expected, order)
         header = tasks.NOTICE_HEADER.strip('|').split('|')
         columns = mailer.notice_columns(header)

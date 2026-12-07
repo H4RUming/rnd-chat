@@ -69,7 +69,7 @@ class CompanyTests(unittest.TestCase):
         note = interests.note(company, ['인공지능', '디지털헬스'], TODAY)
         for expected in ('- 소재지: 강원 춘천', '- 기업 형태: 법인 중소기업', '- 업력 4년 9개월(2022-03 설립)', '벤처기업 (그 밖의 인증·보유는 없음)',
                          '- 관심 분야: 인공지능, 디지털헬스', '- 비어 있음(모름): 상시근로자 수, 최근 매출, 업종, 대표자', '"내 조건"',
-                         'my_info_check', '"확인 필요"는 판단에 필요한 항목이 비어 있거나', '신청 자격에 없는 조건을 이유로 만들지 않습니다', 'update_profile', 'get_history_requirements'):
+                         'my_info_check', '"확인 필요"는 판단에 필요한 항목이 비어 있거나', '신청 자격에 없는 조건을 이유로 만들기 금지', '따로 정한 것이 없으면 이유는 30자 안팎', 'update_profile', 'get_history_requirements'):
             self.assertIn(expected, note)
         self.assertEqual(interests.note(interests.EMPTY, ['인공지능']), '')                # 적어 둔 것이 없으면 판정 칸도 쓰지 않는다
         self.assertEqual(interests.gaps({**interests.EMPTY, 'applicant': '예비창업자'}), ['region', 'industry', 'certs', 'leader'])
@@ -692,3 +692,27 @@ class Anonymous:
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RelaxKeepsSentenceTests(unittest.TestCase):
+    """14라운드 실측: 이유를 괄호 안의 "/"·"·"까지 잘라 "AI 융합 의료기기(SaMD·주력 제품·기술(…)이 …"로 망가뜨렸다."""
+    COMPANY = interests.clean_company({'region': '대구', 'city': '북구', 'applicant': '법인 중소기업', 'founded': '2021-05', 'employees': 12, 'revenue': 3.5,
+                                       'industry': '정보통신업(SW)', 'product': 'AI 기반 의료영상 분석 SW', 'certs': ['벤처기업']}, today=TODAY)
+
+    def fixed(self, requirement, cell):
+        table = f'| 공고명 | 신청 자격 | 내 조건 |\n|---|---|---|\n| A[1] | {requirement} | {cell} |'
+        return interests.fix_judgements(table, interests.gaps(self.COMPANY), self.COMPANY, TODAY)[0].split('\n')[2]
+
+    def test_a_reason_about_other_conditions_is_kept_whole(self):
+        for requirement, cell in (
+                ('AI 융합 의료기기(SaMD·SiMD) 제품 분야 제조 및 연구개발 중소기업',
+                 '확인 필요 — AI 융합 의료기기(SaMD/SiMD) 제조 및 연구개발 중소기업 대상, 주력 제품·기술(AI 의료영상 분석 SW)이 SaMD/SiMD에 해당하는지 확인 필요'),
+                ('대구 소재 중소·중견기업 중 5대 신산업(헬스케어, 로봇, 미래모빌리티, ABB, 반도체) 분야 법인기업',
+                 '확인 필요 — 대구 5대 신산업(헬스케어, 로봇, 미래모빌리티, ABB, 반도체) 분야 법인기업 대상, 주력 제품·기술(AI 의료영상 분석 SW)이 헬스케어에 해당하는지 확인 필요')):
+            with self.subTest(cell=cell):
+                self.assertTrue(self.fixed(requirement, cell).endswith(f'| {cell} |'))
+
+    def test_a_piece_only_about_a_met_item_is_still_dropped(self):
+        row = self.fixed('대구 소재 중소기업, 의료기기 제조', '확인 필요 — 대구 소재, 의료기기 제조 해당 여부')
+        self.assertTrue(row.endswith('| 확인 필요 — 의료기기 제조 해당 여부 · 소재지 충족(대구), 기업 형태 충족(중소기업) |') or
+                        row.endswith('| 확인 필요 — 의료기기 제조 해당 여부 · 소재지 충족(대구) |'), row)

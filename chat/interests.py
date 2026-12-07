@@ -450,23 +450,22 @@ def note(company: dict[str, Any], tags: list[str] | None = None, today: date | N
 
 사용자가 "내 정보"에 적어 둔 기업 정보입니다(오늘 {today.isoformat()} 기준, 업력은 셈해 둔 값). 공고의 신청 자격을 이것과 대조합니다.
 {listing}
-- 공고를 표로 정리할 때 마지막 칸 "내 조건"에 공고문의 신청 자격(get_history_requirements 발췌)을 위 정보와 대조한 결과를 가능 / 불가 / 확인 필요 가운데 하나로 적고,
-  이유를 30자 안팎으로 붙입니다(예: "가능 — 춘천 소재·중소기업·업력 4년", "불가 — 예비창업자 전용", "확인 필요 — 매출 미입력"). 불가인 공고도 표에서 빼지 않습니다.
-- 발췌의 공고마다 붙은 my_info_check 는 코드가 자격 글을 위 정보와 글자로 맞춰 본 결과입니다(충족 · 어긋남 · 미입력). 충족으로 나온 항목은 확인 필요의
-  이유로 쓰지 않습니다(예: 춘천 회사에 "춘천·강릉 소재" 조건은 충족). 글자로만 맞춘 것이라 발췌 글과 다르면 발췌를 따릅니다.
+- 공고 표의 마지막 칸 "내 조건": 공고문의 신청 자격(get_history_requirements 발췌)을 위 정보와 대조해 가능 / 불가 / 확인 필요 가운데 하나와 이유
+  (예: "가능 — 춘천 소재·중소기업·업력 4년", "불가 — 예비창업자 전용", "확인 필요 — 매출 미입력"). 따로 정한 것이 없으면 이유는 30자 안팎,
+  불가인 공고도 표에 남기고 가능 → 확인 필요 → 불가 순(검색 조건이 정한 지역 순서가 있으면 그 안에서).
+- 발췌의 공고마다 붙은 my_info_check 는 코드가 자격 글을 위 정보와 글자로 맞춰 본 결과입니다(충족 · 어긋남 · 미입력). 충족인 항목은 확인 필요의
+  이유로 쓰지 않습니다(예: 춘천 회사에 "춘천·강릉 소재" 조건은 충족). 발췌 글과 다르면 발췌를 따릅니다.
 - 판정은 위 정보의 항목(소재지·기업 형태·업력·상시근로자·매출·업종·주력 제품·기술·인증·대표자)으로 따질 수 있는 조건만 봅니다. 그런 조건이 모두 충족이면 "가능"입니다.
-  상시근로자·매출은 구간으로 적혀 있습니다: 기준이 구간 안에 걸려 정할 수 없으면(예: 10~49명인데 "30인 이상") "확인 필요"입니다.
-- 공고가 대상 기업의 제품·기술을 정해 두면(예: "AI 의료기기 제조 기업", "슬립테크 기업", "의료로봇 개발 기업") 위의 주력 제품·기술과 대조합니다.
-  맞으면 충족, 분명히 다른 분야면 불가, 애매하면 확인 필요입니다. 주력 제품·기술이 비어 있으면 그런 조건은 "확인 필요 — 주력 제품·기술 미입력"으로 적습니다.
-  그 밖의 사업 내용에 관한 조건(AI 도입 수요, 수출 계획, 과제 주제처럼 위 정보에 없는 것)은 판정을 미루는 이유가 아니라 덧붙임입니다(예: "가능 — 강원 소재·중소기업, AI 도입 과제 필요").
-- "확인 필요"는 판단에 필요한 항목이 비어 있거나 위 정보만으로 정할 수 없을 때만 씁니다(예: 업종이 비어 있는데 제조업만 받음 → "확인 필요 — 업종 미입력").
-  비어 있는 항목을 짐작으로 채우지 않고, 신청 자격에 없는 조건을 이유로 만들지 않습니다.
-- 업력 조건(창업 n년 이내·미만 등)은 위의 업력으로 따집니다(업력이 n년보다 짧으면 충족). 인증·보유와 대표자는 적힌 것만 해당하고 나머지는 해당하지 않는 것으로 봅니다.
-- 표에는 가능 → 확인 필요 → 불가 순으로 싣습니다(검색 조건이 정한 지역 순서가 있으면 그 안에서).
+  - 상시근로자·매출은 구간 값: 기준이 구간 안에 걸려 정할 수 없으면(예: 10~49명인데 "30인 이상") "확인 필요".
+  - 업력 조건(창업 n년 이내·미만 등)은 위의 업력으로(업력이 n년보다 짧으면 충족). 인증·보유와 대표자는 적힌 것만 해당, 나머지는 해당 없음.
+  - 공고가 대상 기업의 제품·기술을 정해 두면(예: "AI 의료기기 제조 기업", "슬립테크 기업", "의료로봇 개발 기업") 위의 주력 제품·기술과 대조합니다.
+    맞으면 충족, 분명히 다른 분야면 불가, 애매하면 확인 필요. 주력 제품·기술이 비어 있으면 그런 조건은 "확인 필요 — 주력 제품·기술 미입력".
+  - 그 밖의 사업 내용 조건(AI 도입 수요, 수출 계획, 과제 주제처럼 위 정보에 없는 것)은 판정을 미루는 이유가 아니라 덧붙임(예: "가능 — 강원 소재·중소기업, AI 도입 과제 필요").
+- "확인 필요"는 판단에 필요한 항목이 비어 있거나 위 정보만으로 정할 수 없을 때만(예: 업종이 비어 있는데 제조업만 받음 → "확인 필요 — 업종 미입력").
+  비어 있는 항목을 짐작으로 채우기 금지, 신청 자격에 없는 조건을 이유로 만들기 금지.
 - 표를 쓰기 전에 셉니다: 표에 실을 공고 가운데 3건 이상이 같은 빈 항목 하나 때문에 확인 필요가 되면(예: 여러 공고가 제조업·정보통신업만 받는데
-  업종이 비어 있음, 여러 공고가 매출 기준을 두는데 매출이 비어 있음), 표를 쓰지 말고 그 빈 항목만 ask_user 로 묻습니다(한 번에 1~3개, 고를 수 있는 답으로).
-  답을 받으면 update_profile 로 저장한 뒤 표를 씁니다. 한두 건에만 걸리는 항목은 묻지 않고 확인 필요로 둡니다.
-- 사용자가 자기 정보를 새로 알려 주면(질문 카드의 답 포함) 그 항목을 update_profile 로 저장합니다. 내 정보에 없는 사정은 save_note 로 메모합니다.'''
+  업종이 비어 있음), 표를 쓰지 말고 그 빈 항목만 ask_user 로 묻습니다(한 번에 1~3개, 고를 수 있는 답으로). 답을 받으면 update_profile 로 저장한 뒤
+  표를 씁니다. 한두 건에만 걸리는 항목은 묻지 않고 확인 필요로 둡니다.'''
 
 
 # ── 판정 칸 바로잡기 ────────────────────────────────────────
@@ -558,7 +557,7 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
         found = matching.check(requirement, company, today) if company and requirement else []
         settled = {key for key in FACTS if any(entry[0] == key for entry in found) and all(entry[1] == 'ok' for entry in found if entry[0] == key)}
         if not possible and not impossible:
-            relaxed = _relax(cells[judge], found, settled)
+            relaxed = _relax(cells[judge], found, settled, company)
             if relaxed is None:
                 continue
             cells[judge] = relaxed
@@ -608,27 +607,62 @@ _PART_WORDS = {**_FACT_WORDS, 'region': rf'소재|지역|관내|본사|주소|{_
                'applicant': r'기업\s*형태|중소\s*기업|중견|법인|기업\s*규모', 'founded': r'설립|업력|창업\s*(?:\d|기업)|\d+\s*년'}
 
 
-def _relax(cell: str, found: list[tuple[str, str, str]], settled: set[str]) -> str | None:
+_FILLER = re.compile(r'소재지|확인서|미확인|상시|규모|수|대상|기업|업체|소재|확인|필요|여부|요건|조건|충족|해당|기준|보유|이어야|여야|만|및|등|내|함|의|이|가|은|는|으로|로')
+
+
+def _pieces(reason: str) -> list[str]:
+    """이유 글을 괄호 밖의 [·,/] 에서 나눈다. 나눈 자리의 구분자도 조각으로 남겨, 빼고 남은 것을 원래 모양대로 다시 이을 수 있게 한다.
+    실측(14라운드): 괄호 안까지 나눠 "AI 융합 의료기기(SaMD/SiMD) 제조 및 연구개발 중소기업 대상"이 "AI 융합 의료기기(SaMD·…"로 망가졌다."""
+    out, depth, start = [], 0, 0
+    for index, char in enumerate(reason):
+        depth += char in '(（[' 
+        depth -= char in ')）]' and depth > 0
+        if depth == 0 and char in '·,/':
+            out += [reason[start:index], char]
+            start = index + 1
+    return out + [reason[start:]]
+
+
+def _only_about(piece: str, keys: set[str], extra: list[str]) -> bool:
+    """조각이 그 항목(들)만 말하는가(예: "소재지", "춘천·강릉 소재", "벤처 확인서"). 그 밖의 조건(제품·업종·사업 내용 등)이 남으면 거짓."""
+    rest = piece
+    for word in extra:
+        rest = rest.replace(word, '')
+    for key in keys:
+        rest = re.sub(_PART_WORDS[key], '', rest)
+    rest = re.sub(r'[^가-힣A-Za-z0-9]', '', _FILLER.sub('', rest))
+    return len(rest) < 2
+
+
+def _relax(cell: str, found: list[tuple[str, str, str]], settled: set[str], company: dict[str, Any] | None = None) -> str | None:
     """"확인 필요"의 이유가 코드가 충족을 확인한 항목(예: 춘천 회사에 "춘천·강릉 소재" 조건의 소재지)을 미뤘으면 그 조각을 빼고 충족으로
-    적는다. 가능으로 올리지는 않는다(코드가 모르는 조건이 더 있을 수 있다). 바꿀 것이 없으면 None."""
+    적는다. 가능으로 올리지는 않는다(코드가 모르는 조건이 더 있을 수 있다). 바꿀 것이 없으면 None.
+    빼는 것은 그 항목만 말하는 조각뿐이다. "AI 의료기기 제조 중소기업 대상"처럼 다른 조건과 함께 적힌 조각은 모델의 글 그대로 둔다."""
     head, dash, reason = cell.partition('—')
     if not dash or not re.match(r'^[\s*_]*확인\s*필요', head) or not settled:
         return None
-    parts = [part for part in re.split(r'\s*[·,/]\s*', reason.strip()) if part]
-    kept, dropped = [], set()
-    for part in parts:
-        keys = {key for key, words in _PART_WORDS.items() if re.search(words, part)}
-        if keys and keys <= settled and not re.search(r'미입력|어긋|다름|불가', part):
+    named = [str((company or {}).get('city') or '')] + [inner for _, verdict, label in found if verdict == 'ok' for inner in re.findall(r'\(([^()]*)\)', label)]
+    places = [word for text in named for word in re.split(r'[,·\s]+', text) if word]
+    tokens = _pieces(reason.strip())
+    dropped: set[str] = set()
+    for at in range(0, len(tokens), 2):
+        piece = tokens[at]
+        keys = {key for key, words in _PART_WORDS.items() if re.search(words, piece)}
+        if keys and keys <= settled and not re.search(r'미입력|어긋|다름|불가', piece) and _only_about(piece, keys, places):
             dropped |= keys
-        else:
-            kept.append(part)
+            tokens[at] = ''
     if not dropped:
         return None
+    kept = [tokens[at].strip() for at in range(0, len(tokens), 2) if tokens[at].strip()]
+    rebuilt = ''
+    for at in range(0, len(tokens), 2):                  # 남은 조각을 원래 구분자로 다시 잇는다(빠진 조각 앞뒤의 구분자는 하나만)
+        if tokens[at].strip():
+            separator = tokens[at - 1] if at and rebuilt else ''
+            rebuilt += (separator + (' ' if separator == ',' else '') if rebuilt else '') + tokens[at].strip()
     met = [label for key, verdict, label in found if key in dropped and verdict == 'ok']
     if kept:
-        return f'확인 필요 — {"·".join(kept)} · {", ".join(met)}'
+        return f'확인 필요 — {rebuilt} · {", ".join(met)}'
     return f'확인 필요 — {", ".join(met)}, 다른 자격 공고문 확인'
-
 
 def profile_state(local: Any) -> tuple[list[str] | None, dict[str, Any] | None]:
     """답을 고칠 때 쓰는 (비어 있는 항목, 기업 정보). local.profile 이 기업 정보를 돌려주는 함수면 지금 값을 읽는다(그 차례에 update_profile 로
