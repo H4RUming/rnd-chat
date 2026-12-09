@@ -21,7 +21,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from . import conditions, interests, mailer
-from .llm import lanes
+from .llm import background_gate
 from .tools import ToolResult
 
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
@@ -957,10 +957,8 @@ async def notice_money(llm: Any, hub: Any, excerpts: dict[str, dict[str, Any]], 
     found: dict[str, dict[str, str]] = {}
     if llm is None or hub is None or READ_DOCUMENT not in getattr(hub, 'tools', {}):
         return found
-    gate = asyncio.Semaphore(lanes(llm))
-
     async def one(notice: str, excerpt: dict[str, Any]) -> None:
-        async with gate:
+        async with background_gate(llm):
             read = await money_one(llm, hub, notice, excerpt, applicant)
         if read:
             found[notice] = read
@@ -1258,6 +1256,7 @@ def fix_report(answer: str, sources: list[dict[str, Any]], day: str, missing: li
                 written = cells[judge_at]
                 coded = _cells(changed.split('\n')[2])[-1]
                 cells[judge_at] = written if _keeps_reason(written, coded, missing, company) else enrich_reason(written, coded)
+            cells[judge_at] = interests.unfield(cells[judge_at])      # 내 정보 칸이 아닌 것의 "미입력"(품목허가 등) → 미확인(이유를 남겨도)
         if prepare_at is not None and prepare_at < len(cells):
             cells[prepare_at] = checked_prepare(cells[prepare_at], excerpt)
         if judge_at is not None and judge_at < len(cells) and '—' in cells[judge_at]:
@@ -1424,6 +1423,21 @@ def drop_impossible(answer: str) -> str:
         return at is None or at >= len(cells) or not _REFUSED.match(cells[at])
     text, dropped = _filter_rows(answer, keep)
     return recount(text) if dropped else answer
+
+
+def _refresh_summary(text: str) -> str:
+    """요점 줄을 마지막 모양의 보고에 맞춘다. 코드가 만든 요점("새 공고 2건 · 지금 신청할 수 있는 공고 5건")이면 새로 만들고(접수 예정으로 옮기며
+    생긴 부분도 들어가게. 코드 검토 12-09: 표는 12줄인데 요점 합은 11건), 모델이 쓴 문장이면 건수만 고친다(recount)."""
+    from . import rows
+    lines = text.split('\n')
+    head = next((at for at, line in enumerate(lines) if line.strip()), None)
+    if head is None or lines[head].lstrip().startswith(('|', '**', '#')):
+        return text
+    line = lines[head].strip()
+    if line == '오늘 실을 공고 없음' or all(re.fullmatch(r'[가-힣 ]+ \d+건', part.strip()) for part in line.split('·')):
+        lines[head] = rows.summary(text)
+        return '\n'.join(lines)
+    return recount(text)
 
 
 def recount(text: str) -> str:
@@ -1623,7 +1637,8 @@ def expand(answer: str, sources: list[dict[str, Any]]) -> str:
     return '\n'.join(out)
 
 
-_MONTH_DAY = re.compile(r'(?<!\d)(\d{1,2})[-./](\d{1,2})(?!\d)|(\d{1,2})\s*월\s*(\d{1,2})\s*일')
+# 이유 칸의 날짜("12-05", "12월 5일"). "AI 바우처 3.0"처럼 점으로 쓴 판 번호는 날짜로 읽지 않는다(코드 검토 12-09)
+_MONTH_DAY = re.compile(r'(?<![\d.])(\d{1,2})[-/](\d{1,2})(?![\d.])|(\d{1,2})\s*월\s*(\d{1,2})\s*일')
 
 
 _SHOWN_CLAIM = re.compile(r'답(?:변)?\s*(?:에|에서)\s*(?:실린|실렸|나온|나왔|있던|소개|안내|추천)|대화\s*답|(?:안내|소개|추천)(?:한|했던|드린)\s*공고')
@@ -1650,8 +1665,9 @@ def check_reasons(answer: str, sources: list[dict[str, Any]], recent: dict[str, 
             cells = _cells(lines[index])
             if at >= len(cells):
                 continue
-            named = {f'{int(a or c):02d}-{int(b or d):02d}' for a, b, c, d in _MONTH_DAY.findall(cells[at])}
-            reason = cells[at] if named <= days else ''
+            named = {f'{int(a or c):02d}-{int(b or d):02d}' for a, b, c, d in _MONTH_DAY.findall(cells[at])
+                     if 1 <= int(a or c) <= 12 and 1 <= int(b or d) <= 31}
+            reason = cells[at] if named <= days and cells[at].strip(' -—–') else ''      # "-"는 빈 칸(_row 가 비운 자리에 쓴다)
             item = _row_source(cells, items)
             seen = shown.get((item or {}).get('n'))
             if reason and not seen and _SHOWN_CLAIM.search(reason):
@@ -1712,7 +1728,7 @@ async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, 
         excerpts = await notice_excerpts(hub, report_notices(answer, sources))
         money = await notice_money(llm, hub, excerpts, (company or {}).get('applicant') or '')
     settled = one_section_each(drop_impossible(fix_report(answer, sources, day, missing, company, excerpts, money)[0]), sources)
-    report = newest_first(fix_rest(move_upcoming(settled, sources, day), sources, day), sources, excerpts)
+    report = _refresh_summary(newest_first(fix_rest(move_upcoming(settled, sources, day), sources, day), sources, excerpts))
     try:
         today = date.fromisoformat(_day_of(day))
     except ValueError:

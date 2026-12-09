@@ -142,9 +142,26 @@ def _place_check(text: str, region: str, city: str) -> tuple[str, str] | None:
     if re.search(r'전국|지역\s*(?:제한\s*)?없음|국내\s*(?:기업|중소)', text):
         return None
     foreign = named_regions + [name for name in others if not set(_PROVINCE_OF[name]) & set(named_regions)]
+    foreign = [name for name in foreign if _required_place(text, name)]
     if foreign:
         return 'no', f'소재지 어긋남({"·".join(foreign[:4])})'
     return None
+
+
+# 회사 소재지가 적히지 않은 글에서 다른 지역 이름이 "소재 요건"으로 쓰였는지. 실측(12-09): 지역 지정 없는 공고의 사업 목적
+# "전남광주통합특별시의 실증거점을 활용하여"를 소재 요건으로 읽어 "소재지 어긋남(전남)"을 붙였다
+_REQUIRED_AFTER = re.compile(r'[^.。\n]{0,14}?(?:소재|관내|지역\s*(?:내|기업|업체|중소)|도내|시내|군내|기업|업체|사업장|본사|주된\s*사무소|이전|위치|에\s*있)')
+_REQUIRED_BEFORE = re.compile(r'(?:본사|주된\s*사무소|본점|사업장|공장|소재지|주소지)\s*(?:가|이|를|을|은|는)?\s*$|(?:주소지|소재지|소재|기업|업체|지역)\s*[(（]\s*$')
+_LISTED = re.compile(r'(?:[가-힣]{2,8}\s*[·ㆍ,/、]\s*)+$')                 # "(전남·광주)"의 광주: 앞의 "전남·"을 건너 "기업("을 본다
+
+
+def _required_place(text: str, name: str) -> bool:
+    text = _prepare(text)
+    for spelled in _REGION_NAMES.get(name, (f'{name}시', f'{name}군', name)):
+        for match in re.finditer(rf'(?<![가-힣]){re.escape(spelled)}', text):
+            if _REQUIRED_AFTER.match(text[match.end():]) or _REQUIRED_BEFORE.search(_LISTED.sub('', text[:match.start()])):
+                return True
+    return False
 
 
 _SME = re.compile(r'중소\s*(?:기업|·|ㆍ|,|/|및|벤처)|대기업\s*(?:은\s*)?제외|\(대기업\s*제외')
@@ -196,7 +213,8 @@ def _age_check(text: str, company: dict[str, Any], today: date) -> tuple[str, st
 
 _CERT_WORDS = {'벤처기업': r'벤처\s*(?:기업|확인|인증)', '이노비즈': r'이노비즈|기술\s*혁신형\s*중소기업', '메인비즈': r'메인비즈|경영\s*혁신형\s*중소기업',
                '기업부설연구소': r'기업\s*부설\s*연구소', '연구전담부서': r'연구\s*개발?\s*전담\s*부서', '여성기업': r'여성\s*기업',
-               '장애인기업': r'장애인\s*기업', '사회적기업': r'사회적\s*기업', '특허 보유': r'특허'}
+               '장애인기업': r'장애인\s*기업', '사회적기업': r'사회적\s*기업', '특허 보유': r'특허(?:권)?\)?\s*(?:을|를|가|이)?\s*(?:\d+\s*건\s*(?:이상\s*)?)?(?:보유|소지|가진|가지고|있는)|(?:보유|보유한|등록된|등록)\s*특허'}
+# 특허: 보유를 말할 때만(12-09 실측: "특허 출원·S/W 등록비를 지원"을 특허가 있어야 하는 조건으로 읽어 "확인 필요 — 특허 보유 없음")
 
 
 def _conditional(text: str, at: int) -> bool:
@@ -213,8 +231,19 @@ _CERT_AFTER = re.compile(r'^[^.\n]{0,12}?(?:소재|주소|만으로|인정되지
 _CERT_AROUND = re.compile(r'우대|가점|가산|제외')
 
 
+# 기관 이름의 일부: "중소벤처기업부"·"중소벤처기업진흥공단"·"여성기업종합지원센터"·"사회적기업진흥원", 그리고 "중소·벤처기업"(둘 중 하나면 되는 대상)
+# (12-09 실측: 소관 "중소벤처기업부"를 벤처기업이어야 하는 조건으로 읽어, 벤처 인증이 없는 회사의 "가능"을 "확인 필요 — 벤처기업 없음"으로 낮췄다)
+_ORG_BEFORE = re.compile(r'중소\s*[·ㆍ,/]?\s*$')
+_ORG_AFTER = re.compile(r'^\s*(?:부(?![가-힣])|부\s*(?:장관|소관|공고|고시)|진흥|협회|재단|공단|(?:종합\s*)?지원\s*센터|센터|확인\s*기관|정책|육성\s*(?:법|자금))')
+
+
+# 인증이 없어도 된다는 말("특허를 보유하지 않은 기업도 신청 가능", "벤처 인증 여부 무관")은 조건이 아니다(코드 검토 12-09)
+_CERT_NEGATED = re.compile(r'^[^.\n]{0,20}?(?:아니어도|없어도|않아도|무관|불문|상관\s*없|하지\s*않은\s*(?:기업|업체|곳)도|미보유\s*(?:기업|업체)도)')
+
+
 def _mention_only(text: str, match: re.Match) -> bool:
-    return bool(_CERT_AFTER.search(text[match.end():match.end() + 16]) or _CERT_AROUND.search(text[max(0, match.start() - 20):match.end() + 20]))
+    return bool(_CERT_NEGATED.search(text[match.end():match.end() + 30]) or _CERT_AFTER.search(text[match.end():match.end() + 16]) or _CERT_AROUND.search(text[max(0, match.start() - 20):match.end() + 20])
+                or _ORG_BEFORE.search(text[max(0, match.start() - 4):match.start()]) or _ORG_AFTER.search(text[match.end():match.end() + 12]))
 
 
 def _cert_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:

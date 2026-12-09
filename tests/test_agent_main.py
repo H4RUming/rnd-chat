@@ -103,7 +103,7 @@ class AgentMainTests(unittest.TestCase):
         kim = self.client()
         first = self.state(kim)
         self.assertEqual((first['started'], first['fields'], first['tasks'], first['checklists']), (False, interests.names(), [], []))
-        self.answer = '이번 주 마감 2건 · 새 공고 3건[1]\n\n**새 공고**\n\n| 공고 | 마감 |\n|---|---|\n| 강원 AI 바우처 | 12-05 |'
+        self.answer = '새 공고 1건[1]\n\n**새 공고**\n\n| 공고 | 마감 |\n|---|---|\n| 강원 AI 바우처 | 12-05 |'
         self.found = {'total': 1, 'items': [{'title': '강원 AI 바우처', 'url': 'https://www.bizinfo.go.kr/a?id=1'}]}
         # 관심 분야는 태그로 온다(정해 둔 분야는 그 이름으로, 목록에 없는 것도 그대로). 기업 형태는 내 정보로 간다
         started = self.post(kim, action='start', region='강원', nationwide=True, tags=['ai', '디지털 헬스', '드론 실증', '수소', '드론 실증'],

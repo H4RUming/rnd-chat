@@ -1,12 +1,30 @@
 """OpenAI 호환 채팅 API(…/v1/chat/completions) 호출. 모델 서버에는 추론 요청만 보낸다."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Awaitable, Callable
 
 import httpx
 
 from .settings import Llm
+
+
+def background_gate(llm: Any) -> asyncio.Semaphore:
+    """데일리 보고의 공고마다 칸 쓰기처럼 뒤에서 도는 일이 함께 쓰는 문(lanes 개). 같은 모델을 쓰는 모든 데일리가 나눠 쓴다:
+    12-09 실측에서 데일리 둘이 8개씩 따로 보내자 서버(10개)가 넘쳐 호출마다 30초 → 100초로 늘었다. 이벤트 루프마다 하나."""
+    loop = asyncio.get_running_loop()
+    gates = getattr(llm, '_background_gates', None)
+    if gates is None:
+        gates = {}
+        try:
+            setattr(llm, '_background_gates', gates)
+        except AttributeError:
+            return asyncio.Semaphore(lanes(llm))
+    if loop not in gates:
+        gates.clear()                                    # 지난 루프(테스트)의 문은 버린다
+        gates[loop] = asyncio.Semaphore(lanes(llm))
+    return gates[loop]
 
 
 def lanes(llm: Any, default: int = 8) -> int:

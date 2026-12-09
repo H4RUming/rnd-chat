@@ -556,27 +556,72 @@ _IMPOSSIBLE = re.compile(r'^[\s*_]*불가(?![가-힣])')
 _PENDING = re.compile(r'확인\s*(?:이\s*)?(?:필요|요망)|확인해야|여부\s*(?:는\s*|가\s*)?(?:확인|미확인|불분명|모름)|미확인|불분명')      # 이유에 남은 확인할 것
 _CITES_AGE = re.compile(r'업력|창업|설립|\d+\s*년')
 # 불가의 이유가 "내 정보에 없다"는 것뿐인가: 비었거나(미입력·정보 없음), 내 정보에 칸이 없는 요건(허가·실적·시설 등)이 없다고 짐작했다
-_NOT_KNOWN = re.compile(r'미입력|(?:정보|기재|명시|언급|내용)\s*(?:가|이)?\s*없|확인되지\s*않|알\s*수\s*없|불명|모름|미확인')
+_NOT_KNOWN = re.compile(r'미입력|(?:정보|기재)\s*(?:가|이)?\s*없|확인되지\s*않|알\s*수\s*없|불명|모름|미확인')
+# 신청 주체가 다르다는 이유(병원·대학·연구기관만, 기업은 해당 없음): 기업 형태는 내 정보로 아는 것이라 "불가"를 그대로 둔다
+# (코드 검토 12-09: "임상시험 실시기관(병원)만 신청 가능, 기업은 해당 없음"을 "확인 필요 — 임상 보유 여부"로 낮췄다)
+_KIND_MISMATCH = re.compile(r'(?:병원|의료\s*기관|대학|연구\s*기관|공공\s*기관|비영리|협회|단체|조합|지자체|개인|예비\s*창업자|학생|교원|연구자)'
+                            r'(?:\([^)]*\))?\s*(?:만|에\s*한함|으로\s*한정|대상)|기업은\s*(?:해당\s*(?:이\s*)?없|대상\s*(?:이\s*)?아니|신청\s*(?:할\s*수\s*없|불가))')
 _OUTSIDE_PROFILE = re.compile(r'허가|인허가|승인|실적|경험|시설|장비|면허|등록증|지정서|임상|수상|자격증')
 _ABSENT = re.compile(r'미비|미보유|없음|없어|없고|없으며|없는|없다|보유하지\s*않|뿐(?:이|이라|임|으로)?')
 
 
+_GROWTH = re.compile(r'증가율|성장률|성장성|연평균|증가\s*(?:여부|추이)|추이')
+_GROWTH_MISSING = re.compile(r'((?:증가율|성장률|성장성|연평균)[^|,—]{0,20}?)\s*미입력')     # "성장성(매출·고용 증가율) 미입력"(여부 없이)
+# 판정 칸의 앞 절("국내 소재 법인은 충족하나")을 떼는 말끝. 가·이는 명사 끝(품목허가)과 겹쳐 넣지 않는다
+_CLAUSE_END = re.compile(r'(?:나|며|고|면|서|지만|는데|은|는|을|를|에서|으로|로서|도|만)$')
+
+
+def _subject(text: str) -> str:
+    """"…, 국내 소재 법인은 충족하나 의료기기 품목허가 보유" → "의료기기 품목허가 보유"(여부 바로 앞의 말, 네 낱말까지)."""
+    kept: list[str] = []
+    for word in reversed(text.split()):
+        if kept and _CLAUSE_END.search(word):
+            break
+        kept.insert(0, word)
+        if len(kept) == 4:
+            break
+    return ' '.join(kept)
+_UNFIELD = re.compile(r'([^,·(—]{0,30}?)\s*(여부|해당\s*여부)\s*(?:는|은|가|이)?\s*미입력')
+
+
+def _unfield(cell: str) -> str:
+    """"○○ 여부 미입력"인데 ○○ 가 내 정보의 칸이 아니면(의료기기 품목허가, 신산업 분야 등) "미확인"으로 바꾼다. "미입력"은 사용자가 채울 수 있는
+    칸이 비었다는 뜻이라, 칸이 없는 것에 쓰면 사실과 다르다(12-09 실측: "의료기기 품목허가 보유 여부 미입력")."""
+    def repair(found: re.Match) -> str:
+        subject = _subject(found[1])                     # 실측(12-09): 앞 절의 "국내 소재"를 보고 품목허가의 미입력을 남겼다
+        if _GROWTH.search(subject):                      # 증가율·성장성은 내 정보 칸이 아니다(매출이란 말이 들어 있어도. 내 정보는 지금 값만)
+            return f'{found[1]} {found[2]} 미확인' if found[1].strip() else f' {found[2]} 미확인'
+        if (any(re.search(words, subject) for words in _STALE_WORDS.values()) or re.search(PRODUCT.split('·')[0], subject)
+                or any(pattern.search(subject) for pattern in _NEEDS.values())):     # "중소기업 여부", "창업 7년 이내 여부", "강원 소재 여부"도 내 정보 칸이다
+            return found[0]
+        return f'{found[1]} {found[2]} 미확인' if found[1].strip() else f' {found[2]} 미확인'
+    return _GROWTH_MISSING.sub(lambda found: f'{found[1]} 미확인', _UNFIELD.sub(repair, cell))
+
+
+unfield = _unfield
+
+
 def _unknown_reason(reason: str) -> str:
     """내 정보에 칸이 없는 요건을 "없다"고 한 이유는 "○○ 보유 여부"로 바꾼다(없다고 단정하지 않는다). 비어 있다는 이유는 그대로."""
-    found = None if _NOT_KNOWN.search(reason) else ([*_OUTSIDE_PROFILE.finditer(reason)] or [None])[-1]
-    if found is None:
+    candidates = [] if _NOT_KNOWN.search(reason) else [*_OUTSIDE_PROFILE.finditer(reason)]
+    if not candidates:
         return reason
+    # 앞말이 붙은 낱말("품목허가")을 먼저 고른다. 없으면 마지막 것("의료기기 허가 서류 미비"의 허가).
+    # (12-09: "의료기기 품목허가 보유 기업만, 허가 없음"에서 뒤의 "허가"를 골라 "보유 기업만, 허가 보유 여부"가 됐다)
+    found = next((match for match in candidates if match.start() and re.match(r'[가-힣A-Za-z]', reason[match.start() - 1])), candidates[-1])
     before = reason[:found.start()]
     glued = re.search(r'[가-힣A-Za-z]*$', before)[0]               # 낱말에 붙은 앞말("품목허가"의 품목)
     kept: list[str] = []
     for word in reversed(before[:len(before) - len(glued)].split()[-2:]):      # 그 앞의 명사 두 개까지("공공기관 납품 실적")
-        if re.search(r'(?:라|고|며|서|면|뿐|은|는|이|가|을|를|에|의|로|도)$', word):
+        if re.search(r'(?:라|고|며|서|면|뿐|은|는|이|가|을|를|에|의|로|도|만|[,.;:)\]])$', word):
             break
         kept.insert(0, word)
     return ' '.join([*kept, glued + found[0]]) + ' 보유 여부'
 
 
 def _unknowable(reason: str) -> bool:
+    if _KIND_MISMATCH.search(reason):
+        return False
     if _NOT_KNOWN.search(reason):
         return True
     return bool(_OUTSIDE_PROFILE.search(reason) and _ABSENT.search(reason)) and not _CITES_PLACE.search(reason)
@@ -629,6 +674,8 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
             fixed += 1
             possible = False
         stale = _MISSING.search(cells[judge])
+        if stale and _GROWTH.search(stale[1]):           # "매출·고용 증가율 미입력": 내 정보에는 지금 값만 있다 → 대조로 바꾸지 않는다(아래 _unfield 가 미확인으로)
+            stale = None
         if stale and company:                            # "○○ 미입력"이라 했는데 내 정보에 있다(그 차례에 update_profile 로 저장한 것 등)
             named = [key for key in FACTS if re.search(_STALE_WORDS[key], stale[1])]
             known, still = [key for key in named if key not in missing], [FACTS[key] for key in named if key in missing]
@@ -639,6 +686,12 @@ def fix_judgements(answer: str, missing: list[str] | None, company: dict[str, An
                 lines[index] = indent + '| ' + ' | '.join(cells) + ' |'
                 fixed += 1
                 continue
+        unfielded = _unfield(cells[judge])
+        if unfielded != cells[judge]:
+            cells[judge] = unfielded
+            indent = line[:len(line) - len(line.lstrip())]
+            lines[index] = line = indent + '| ' + ' | '.join(cells) + ' |'
+            fixed += 1
         found = matching.check(requirement, company, today) if company and requirement else []
         settled = {key for key in FACTS if any(entry[0] == key for entry in found) and all(entry[1] == 'ok' for entry in found if entry[0] == key)}
         if not possible and not impossible:

@@ -7,7 +7,7 @@ import unittest
 from datetime import date
 from types import SimpleNamespace
 
-from chat import interests, mailer, tasks
+from chat import conditions, matching, interests, mailer, tasks
 from chat.tools import ToolResult
 
 DAY = '2026-12-01'
@@ -821,3 +821,108 @@ class RecountTotalTests(unittest.TestCase):
         report = '\n'.join(['새 공고 2건 · 접수 예정 1건, 표에 총 3건.', '', '**새 공고**', '', tasks.NOTICE_HEADER, rule, row('가[1]', '가능 — 전국'),
                             row('나[2]', '불가 — 창원 소재만'), '', '**접수 예정**', '', tasks.NOTICE_HEADER, rule, row('다[3]', '가능 — 전국')])
         self.assertTrue(tasks.drop_impossible(report).startswith('새 공고 1건 · 접수 예정 1건, 표에 총 2건.'))
+
+
+class UnfieldTests(unittest.TestCase):
+    def test_missing_input_is_only_claimed_for_profile_fields(self):
+        cell = '확인 필요 — 제조·연구개발 중소기업만 지원, 의료기기 품목허가 보유 여부 미입력'
+        table = f'| 공고명 | 내 조건 |\n|---|---|\n| 가 | {cell} |\n| 나 | 확인 필요 — 제조업만, 업종 해당 여부 미입력 |'
+        fixed = interests.fix_judgements(table, ['industry'], {'applicant': '법인 중소기업'}, date(2026, 12, 9))[0].split('\n')
+        self.assertTrue(fixed[2].endswith('의료기기 품목허가 보유 여부 미확인 |'))
+        self.assertIn('업종', fixed[3])
+        self.assertIn('미입력', fixed[3])
+
+
+class PatentRuleTests(unittest.TestCase):
+    def test_patent_is_a_requirement_only_when_holding_is_asked(self):
+        company = interests.clean_company({'applicant': '법인 중소기업', 'certs': ['벤처기업']}, strict=False)
+        certs = lambda text: [entry for entry in matching.check(text, company, date(2026, 12, 9)) if entry[0] == 'certs']
+        self.assertEqual(certs('선정 기업은 특허 출원·S/W 등록비, 인증시험비를 지원받는다'), [])
+        self.assertEqual(certs('특허를 보유한 중소기업'), [('certs', 'no', '특허 보유 없음')])
+
+
+class AlreadyStartedTests(unittest.TestCase):
+    def test_future_date_called_already_started_is_corrected(self):
+        today = date(2026, 12, 9)
+        self.assertEqual(conditions.fix_start_words('접수가 12월 17일 이미 시작된 뒤 1월 6일까지 이어집니다.', today), '접수가 12월 17일 시작해 1월 6일까지 이어집니다.')
+        self.assertEqual(conditions.fix_start_words('접수는 12월 1일 이미 시작돼 진행 중', today), '접수는 12월 1일 이미 시작돼 진행 중')
+
+
+class OrganizationNameTests(unittest.TestCase):
+    def test_ministry_name_is_not_a_venture_requirement(self):
+        company = interests.clean_company({'applicant': '법인 중소기업', 'certs': ['이노비즈']}, strict=False)
+        certs = lambda text: [entry for entry in matching.check(text, company, date(2026, 12, 9)) if entry[0] == 'certs']
+        self.assertEqual(certs('소관 중소벤처기업부, 수행 중소벤처기업진흥공단. 중소기업기본법상 중소기업'), [])
+        self.assertEqual(certs('중소·벤처기업 대상'), [])
+        self.assertEqual(certs('벤처기업만 신청 가능'), [('certs', 'no', '벤처기업 없음')])
+
+
+class ReviewVerdictTests(unittest.TestCase):
+    COMPANY = {'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05', 'employees': 12, 'revenue': 3.5,
+               'industry': '정보통신업(SW)', 'product': 'AI 기반 의료영상 분석 SW', 'certs': ['벤처기업']}
+
+    def verdict(self, cell):
+        company = interests.clean_company(self.COMPANY, strict=False)
+        table = f'| 신청 자격 | 내 조건 |\n|---|---|\n| 임상시험 실시기관 | {cell} |'
+        return interests.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
+
+    def test_applicant_kind_mismatch_stays_impossible(self):
+        self.assertEqual(self.verdict('불가 — 임상시험 실시기관(병원)만 신청 가능, 기업은 해당 없음'), '불가 — 임상시험 실시기관(병원)만 신청 가능, 기업은 해당 없음')
+        self.assertEqual(self.verdict('불가 — 의료기기 품목허가 보유 기업만, 허가 없음'), '확인 필요 — 의료기기 품목허가 보유 여부')
+
+    def test_missing_input_stays_for_profile_fields(self):
+        for cell in ('확인 필요 — 중소기업 여부 미입력', '확인 필요 — 창업 7년 이내 여부 미입력', '확인 필요 — 청년 대표 여부 미입력',
+                     '확인 필요 — 제조업 해당 여부 미입력', '확인 필요 — 강원 소재 여부 미입력'):
+            self.assertEqual(interests._unfield(cell), cell)
+
+    def test_deadline_after_started_words_is_not_a_start_date(self):
+        today = date(2026, 12, 9)
+        for text in ('접수 시작일이 지난 공고 3건은 12월 31일까지 신청할 수 있습니다.', '접수 시작일이 도래한 공고는 12월 20일 마감입니다.'):
+            self.assertEqual(conditions.fix_start_words(text, today), text)
+
+    def test_far_dates_keep_a_weekday_that_fits_another_year(self):
+        today = date(2026, 12, 9)
+        self.assertEqual(conditions.fix_weekdays('3.2(월) ~ 3.20(금)', today), '3.2(월) ~ 3.20(금)')
+        self.assertEqual(conditions.fix_weekdays('12-13(토)', today), '12-13(일)')
+
+    def test_patent_holding_words_and_negation(self):
+        company = interests.clean_company({'applicant': '법인 중소기업', 'certs': ['이노비즈']}, strict=False)
+        certs = lambda text: [entry[2] for entry in matching.check(text, company, date(2026, 12, 9)) if entry[0] == 'certs']
+        for text in ('특허가 있는 기업', '특허 1건 이상 보유', '등록된 특허가 있어야', '지식재산권(특허) 보유 기업'):
+            self.assertEqual(certs(text), ['특허 보유 없음'], text)
+        for text in ('특허를 보유하지 않은 기업도 신청 가능', '특허 보유 여부 무관', '벤처기업 인증이 없어도 신청 가능'):
+            self.assertEqual(certs(text), [], text)
+
+
+class ReviewReportTests(unittest.TestCase):
+    def test_summary_line_counts_a_moved_upcoming_section(self):
+        text = '\n'.join(['새 공고 1건 · 지금 신청할 수 있는 공고 2건', '', '**새 공고**', '', '| 공고명 | 마감 |', '|---|---|', '| 가 [1] | 12-20 |', '',
+                          '**지금 신청할 수 있는 공고**', '', '| 공고명 | 마감 |', '|---|---|', '| 나 [2] | 12-30 |', '',
+                          '**접수 예정**', '', '| 공고명 | 마감 |', '|---|---|', '| 다 [3] | 1-30 |'])
+        self.assertEqual(tasks._refresh_summary(text).split('\n')[0], '새 공고 1건 · 지금 신청할 수 있는 공고 1건 · 접수 예정 1건')
+
+    def test_reason_dates_ignore_version_numbers_and_dash_is_empty(self):
+        self.assertEqual(tasks._MONTH_DAY.findall("12-03 'AI 바우처 3.0' 질문"), [('12', '03', '', '')])
+
+
+class UnfieldClauseTests(unittest.TestCase):
+    def test_earlier_clause_does_not_decide_the_field(self):
+        cell = '확인 필요 — 제조·개발 중소기업만 대상, 국내 소재 법인은 충족하나 의료기기 품목허가 보유 여부 미입력'
+        self.assertEqual(interests._unfield(cell), cell[:-3] + '미확인')
+
+    def test_growth_rates_are_not_profile_fields(self):
+        self.assertEqual(interests._unfield('확인 필요 — 성장성(매출·고용 증가율) 미입력'), '확인 필요 — 성장성(매출·고용 증가율) 미확인')
+        company = interests.clean_company({'applicant': '법인 중소기업', 'revenue': 3.5}, strict=False)
+        table = '| 신청 자격 | 내 조건 |\n|---|---|\n| 매출 연평균 증가율 5% 이상 | 확인 필요 — 최근 3년 매출 연평균 증가율 5% 이상 여부 미입력 |'
+        cell = interests.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
+        self.assertEqual(cell, '확인 필요 — 최근 3년 매출 연평균 증가율 5% 이상 여부 미확인')
+
+
+class PurposeRegionTests(unittest.TestCase):
+    def test_region_named_in_the_purpose_is_not_a_location_requirement(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업'}, strict=False)
+        region = lambda text: [entry[2] for entry in matching.check(text, company, date(2026, 12, 9)) if entry[0] == 'region']
+        self.assertEqual(region('전남광주통합특별시의 실증거점을 활용하여 도시·생활 분야의 인공지능 기술을 개발'), [])
+        self.assertEqual(region('울산 테크노파크에서 수행하는 실증 사업'), [])
+        self.assertEqual(region('광주·전남 소재 중소기업'), ['소재지 어긋남(광주·전남)'])
+        self.assertEqual(region('전라남도 내 사업장 보유 기업'), ['소재지 어긋남(전남)'])

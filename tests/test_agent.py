@@ -255,6 +255,32 @@ class ReviewAllTests(unittest.TestCase):
         self.assertEqual((sum(size for size, _ in seen), {thinking for _, thinking in seen}), (250, {None}))     # 고르는 물음도 설정(생각 켬)을 따른다
         self.assertEqual((progress[-1], result.summary), ((250, 250), {'total': 250, 'checked': 250, 'matched': 84}))
 
+    def test_few_records_are_split_into_parallel_batches_and_many_keep_the_large_batch(self):
+        from chat import sweep
+
+        def sizes(count):
+            records = [{'title': f'과제 {n}', 'url': f'https://www.ntis.go.kr/p?id={n}', 'summary': '가' * 950} for n in range(count)]
+
+            def search(arguments):
+                offset = arguments.get('offset', 0)
+                page = records[offset:offset + arguments.get('limit', 10)]
+                following = offset + len(page)
+                return tools.ToolResult(json.dumps({'total': count, 'items': page, 'next_offset': following if following < count else None}, ensure_ascii=False))
+            seen = []
+
+            class Judge:
+                settings = SimpleNamespace(parallel=4)
+
+                async def complete(self, messages, tools=None, on_text=None, thinking=None, max_tokens=None):
+                    seen.append(len(messages[1]['content'].split('자료 ')[1].splitlines()) - 1)
+                    return {'content': '[]', 'tool_calls': [], 'finish_reason': 'stop', 'usage': {}}
+            asyncio.run(sweep.review_all(Judge(), FakeHub({'search_projects': search}), {'tool': 'search_projects', 'arguments': {}, 'criteria': 'x'}))
+            return sorted(seen, reverse=True)
+        few = sizes(300)                     # 줄마다 162자, 4.9만 자: 3만 자 묶음 둘(예전엔 12만 자 한 묶음이라 그 한 호출을 다 기다렸다)
+        self.assertEqual((len(few), sum(few)), (2, 300))
+        many = sizes(4000)                   # 65만 자 ÷ 4 = 16만 자 → 12만 자 묶음 그대로(잘게 나누면 묶음마다 생각이 붙어 더 느리다)
+        self.assertEqual((len(many), sum(many)), (6, 4000))
+
     def test_the_same_project_registered_for_several_years_is_counted_once(self):
         from chat import sweep
         rows = [{'title': '농업용 드론', 'organization': '가 대학', 'year': year, 'url': f'https://www.ntis.go.kr/p?id={year}'} for year in (2026, 2025, 2024)]
@@ -1406,3 +1432,90 @@ class EndedWebRowTests(unittest.TestCase):
         for name in ('| 마 |', '| 바 |', '| 사 |'):
             self.assertIn(name, fixed)
         self.assertEqual(agent._drop_off_status(text, SimpleNamespace(items=[]), ['soon', 'closed'], date(2026, 12, 9))[1], 0)
+
+
+class PlaceholderRowTests(unittest.TestCase):
+    def test_empty_placeholder_rows_and_notes_about_them_are_removed(self):
+        text = '\n'.join(['28건입니다.', '', '| 공고 | 기관 | 기간 |', '|---|---|---|', '| 가[1] | A | 3.1~3.5 |', '| 가 … 수정 공고 — (중복 행 아님) | — | — |',
+                          '| 나[2] | B | — |', '', '표의 17번째 행(중복 표기)은 지울 수 있는 빈 행이며, 실제 공고는 28건입니다.', '', '- 그 밖의 말'])
+        fixed = agent._drop_placeholders(text)
+        self.assertNotIn('중복 행 아님', fixed)
+        self.assertNotIn('17번째', fixed)
+        self.assertIn('| 나[2] | B | — |', fixed)                  # 칸 하나만 비면 남긴다
+        self.assertIn('- 그 밖의 말', fixed)
+        self.assertEqual(agent._drop_placeholders('| a | b |\n|---|---|\n| x | y |'), '| a | b |\n|---|---|\n| x | y |')
+
+
+class LanguageTests(unittest.TestCase):
+    def test_foreign_words_and_english_lines_are_found(self):
+        self.assertEqual(agent.foreign_words('새 공고가 없으면 그 번에는 omit습니다.'), ['omit습니다'])
+        self.assertEqual(agent.foreign_words('- ** periodically 챙겨 보기** — 맡겨 두면'), ['periodically'])
+        self.assertEqual(agent.foreign_words('세 과제 모두 끝났고(마지막 ones 2025년 2월 종료)'), ['ones'])
+        self.assertEqual(agent.foreign_words('본문에만 언급된 과제는 kapsam에 없습니다.'), ['kapsam에'])
+        self.assertEqual(agent.foreign_words('사업화연계是直接지원'), ['是直接'])
+        self.assertEqual(agent.foreign_words('새 공고를 찾아 정리해 알려adro입니다.'), ['알려adro입니다'])
+        for fine in ('AI를 쓰는 SW로 R&D를', 'report.xlsx로 저장', 'https://www.bizinfo.go.kr/abc에서', 'hwp 파일로', 'TIPS는 "Tech Incubator Program for Startup"으로'):
+            self.assertEqual(agent.foreign_words(fine), [], fine)
+        self.assertEqual(agent.foreign_words('中企 지원(공고명)', known='中企 지원'), [])
+        self.assertTrue(agent.english_line("filling complete. Let me check what's still empty."))
+        self.assertTrue(agent.english_line('**Still empty (not in your company profile):**'))
+        for fine in ('TIPS는 "Tech Incubator Program for Startup"으로', '2026년 일본 다자간 국제공동기술개발사업(Eureka Globalstars Call with Japan)',
+                     '| Filled | not in your company profile |', '- 설립일: 2021. 5.'):
+            self.assertFalse(agent.english_line(fine), fine)
+
+    def test_english_answer_is_sent_back_once(self):
+        english = "filling complete. Let me check what's still empty.\n\n**Filled:**\n- 설립일: 2021. 5."
+        llm = ScriptedLlm([{'content': english}, {'content': '양식을 채웠습니다. 설립일만 채웠습니다.'}])
+        outcome = asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '채워줘'}], Limits(), None, None))
+        self.assertEqual((outcome.answer, len(llm.requests)), ('양식을 채웠습니다. 설립일만 채웠습니다.', 2))
+        self.assertIn('[언어 점검]', llm.requests[1][0][-1]['content'])
+
+    def test_line_with_a_foreign_word_is_rewritten_alone(self):
+        llm = ScriptedLlm([{'content': '맡겨 두었습니다.\n새 공고가 없으면 그 번에는 omit습니다.'}, {'content': '새 공고가 없으면 그 번에는 건너뜁니다.'}])
+        outcome = asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '알려줘'}], Limits(), None, None))
+        self.assertEqual(outcome.answer, '맡겨 두었습니다.\n새 공고가 없으면 그 번에는 건너뜁니다.')
+        self.assertEqual(len(llm.requests[1][0]), 1)                          # 그 줄 하나만 물었다(대화 전체를 다시 읽히지 않는다)
+
+
+class AnswerShapeTests(unittest.TestCase):
+    def test_html_breaks_in_table_cells_are_removed(self):
+        text = '| 구분 | A |\n|---|---|\n| 세부 | ① 정부일반형<br>② 제조AI특화 |\n| 한도 | 일반형: 2억<br/>자율형: 3억 |\n앞<br>뒤'
+        self.assertEqual(agent._no_html_breaks(text), '| 구분 | A |\n|---|---|\n| 세부 | ① 정부일반형 ② 제조AI특화 |\n| 한도 | 일반형: 2억 · 자율형: 3억 |\n앞\n뒤')
+
+    def test_narrating_opener_is_dropped(self):
+        self.assertEqual(agent._drop_opener('두 공고의 핵심 내용을 확인했으므로 비교표를 정리하겠습니다.\n\n두 공고는 대상이 다릅니다.'), '두 공고는 대상이 다릅니다.')
+        self.assertEqual(agent._drop_opener('두 공고를 비교하면 다음과 같습니다.\n\n| a |'), '두 공고를 비교하면 다음과 같습니다.\n\n| a |')
+
+    def test_other_thing_not_made_is_not_a_file_denial(self):
+        answer = '엑셀 파일「대구 AI 공고」를 만들어 화면에 카드로 띄웠습니다. 요약용 엑셀 파일은 따로 만들지 않았습니다.'
+        self.assertIsNone(agent._file_gap(answer, [{'name': '대구 AI 공고.xlsx'}], []))
+        self.assertEqual(agent._file_gap('엑셀 파일은 만들지 못했습니다.', [{'name': 'a.xlsx'}], []), 'deny')
+
+    def test_open_only_first_sentence_over_upcoming_rows(self):
+        from datetime import date
+        text = '지금 접수 중인 공고 2건을 싣습니다. (조건: 대구 · 접수 중·예정)\n\n| 공고 | 상태 |\n|---|---|\n| 가[1] | 접수 중 |\n| 나[2] | 접수 예정 |'
+        self.assertEqual(agent._upcoming_under_open(text, None, date(2026, 12, 9)), 1)
+        self.assertEqual(agent._upcoming_under_open(text.replace('공고 2건을', '접수 중 1건과 접수 예정 1건을'), None, date(2026, 12, 9)), 0)
+
+
+class ReviewStatusTests(unittest.TestCase):
+    def test_counts_trends_and_specific_notices_are_not_filtered_by_status(self):
+        from datetime import date
+        today = date(2026, 12, 9)
+        for question in ('최근 3년간 인공지능 공고 건수 추이', '연도별 의료기기 공고 수', '올해 강원 공고 몇 건', 'AI 바우처 공고 이력 보여줘',
+                         'https://www.bizinfo.go.kr/x?pblancId=PBLN_000000000128209 지원 대상이랑 금액 정리해줘', '그중 두 번째 공고 자세히'):
+            self.assertEqual(agent._with_status('search_history', {'query': 'x'}, ['open', 'soon'], question, today), {'query': 'x'}, question)
+        self.assertEqual(agent._with_status('search_history', {'query': 'x'}, ['open', 'soon'], '대구 AI 공고 찾아줘', today), {'query': 'x', 'status': '진행중'})
+        self.assertEqual(agent._with_status('count_history', {'query': 'x'}, ['open', 'soon'], '대구 AI 공고 찾아줘', today), {'query': 'x'})
+        closed = SimpleNamespace(items=[{'n': 3, 'facts': [['접수', '2026-10-01 ~ 2026-10-30']]}])
+        text = '- 지원 대상 … [3]\n- 지원 금액 … [3]'
+        self.assertEqual(agent._off_rows(text, closed, ['open', 'soon'], today, 'https://www.bizinfo.go.kr/x 이 공고 지원 대상이랑 금액 정리해줘'), ([], {}))
+        self.assertEqual(agent._off_rows(text, closed, ['open', 'soon'], today, '대구 AI 공고 찾아줘')[0], [0, 1])
+
+    def test_opener_with_a_real_sentence_is_kept(self):
+        for line in ('네, 신청 가능합니다. 근거를 정리해 드립니다.', '해당 공고는 이미 마감되었습니다. 비슷한 공고를 찾아 드리겠습니다.'):
+            self.assertEqual(agent._drop_opener(line + '\n\n- 근거'), line + '\n\n- 근거')
+
+    def test_cited_row_with_unknown_cells_is_kept(self):
+        self.assertFalse(agent._placeholder_row('| 웹에서 찾은 가 사업 [14] | — | — |'))
+        self.assertTrue(agent._placeholder_row('| 가 … 수정 공고 — (중복 행 아님) | — | — |'))

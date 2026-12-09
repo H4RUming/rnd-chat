@@ -52,7 +52,7 @@ class CellLlm:
 SELECTION = '\n'.join(['고른 메모(버림)', '**대화에서 찾던 공고**', "- [3] 12-05 '의료 AI' 질문", '', '**이번 주 마감**', '- [1]', '- [3]', '',
                        '**새 공고**', *[f'- [{n}]' for n in range(10, 20)], '', '**지금 신청할 수 있는 공고**', '없음', '', '**접수 예정**', '- [5]', '- [99]', '',
                        '**챙길 일**', '- 체크리스트 2건 남음'])
-SOURCES = [source(n, f'공고 {n}') for n in (1, 3, 5, *range(10, 20))]
+SOURCES = [source(n, f'공고 {n}', *(('2027-01-05', '2027-01-30') if n == 5 else ())) for n in (1, 3, 5, *range(10, 20))]   # [5]는 접수 예정
 
 
 class SelectionTests(unittest.TestCase):
@@ -142,3 +142,63 @@ class BuildTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SharedGateTests(unittest.TestCase):
+    def test_two_dailies_share_one_pool(self):
+        async def go():
+            llm = CellLlm()                                  # parallel=3
+            local = lambda: SimpleNamespace(hub=Hub(), profile=lambda: None)
+            await asyncio.gather(rows.build(SELECTION, SOURCES, local(), DAY, llm, []), rows.build(SELECTION, SOURCES, local(), DAY, llm, []))
+            return llm
+        llm = asyncio.run(go())
+        self.assertEqual(len(llm.prompts), 20)
+        self.assertLessEqual(llm.peak, 3)
+
+
+class CellLanguageTests(unittest.TestCase):
+    def test_cells_with_foreign_words_are_asked_again(self):
+        class Twice:
+            def __init__(self):
+                self.calls = []
+
+            async def complete(self, messages, max_tokens=None, **_):
+                self.calls.append(messages)
+                mixed = len(self.calls) == 1
+                body = {'지역': '대구', '사업 내용': '시제품 제작 지원' + (' omit합니다' if mixed else ''), '준비할 것': '사업계획서', '내 조건': '가능 — 대구 소재'}
+                return {'content': json.dumps(body, ensure_ascii=False), 'usage': {}}
+        llm = Twice()
+        cells = asyncio.run(rows.write_cells(llm, {'title': '가'}, '', [], '2026-12-09'))
+        self.assertEqual(cells['사업 내용'], '시제품 제작 지원')
+        self.assertIn('omit합니다', llm.calls[1][-1]['content'])
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_separator_line_or_checklist_table_does_not_hide_a_selection(self):
+        selection = '\n'.join(['**이번 주 마감**', '- [3] 이유', '', '---', '', '**새 공고**', '없음', '', '**지금 신청할 수 있는 공고**', '- [5]', '',
+                               '**접수 예정**', '없음', '', '**챙길 일**', '| 할 일 | 기한 |', '|---|---|', '| 서류 | 12-20 |'])
+        self.assertTrue(rows.is_selection(selection))
+        self.assertFalse(rows.is_selection('**이번 주 마감**\n- [3]\n\n| 공고명 | 마감 |\n|---|---|\n| 가 [3] | 12-20 |'))
+
+    def test_cancel_stops_unfinished_prefetch_work(self):
+        async def go():
+            prefetch = rows.Prefetch(object(), None, lambda: None, [], DAY)
+            slow = asyncio.ensure_future(asyncio.sleep(60))
+            prefetch.cells['PBLN_1'] = slow
+            prefetch.cancel()
+            await asyncio.sleep(0)
+            return slow.cancelled()
+        self.assertTrue(asyncio.run(go()))
+
+
+class ResectionTests(unittest.TestCase):
+    def test_sections_follow_the_start_date_from_the_notice_excerpt(self):
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000'
+        sections = [{'key': '접수 중', 'title': '지금 신청할 수 있는 공고', 'picks': [(1, '')], 'text': []},
+                    {'key': '예정', 'title': '접수 예정', 'picks': [(2, ''), (3, '')], 'text': []}]
+        items = {1: {'n': 1, 'url': url + '1', 'facts': [['접수', '2027-01-05 ~ 2027-01-30']]},
+                 2: {'n': 2, 'url': url + '2', 'facts': [['접수', '2027-02-28']]},           # 출처에는 마감일만(상시 접수)
+                 3: {'n': 3, 'url': url + '3', 'facts': [['접수', '2027-01-10 ~ 2027-02-10']]}}
+        excerpts = {'PBLN_000000000000002': {'application_start': '2026-06-25', 'application_end': '2027-02-28'}}
+        rows._resection(sections, items, excerpts, '2026-12-09')
+        self.assertEqual([sections[0]['picks'], sections[1]['picks']], [[(2, '')], [(3, ''), (1, '')]])

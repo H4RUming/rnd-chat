@@ -19,7 +19,10 @@ from .tools import ToolResult
 NAME = 'review_all'
 SEARCH_TOOLS = ('search_notices', 'search_history', 'search_projects', 'search_results', 'search_reports')
 PAGE = 100                       # 검색 도구가 한 번에 주는 최대 건수
-BATCH_CHARS = 120000             # 한 번에 모델에 보여 고르게 하는 목록의 크기
+BATCH_CHARS = 120000             # 한 번에 모델에 보여 고르게 하는 목록의 최대 크기
+# 자료가 적으면 묶음 수가 동시에 도는 수(lanes)에 가깝도록 이만큼까지 잘게 나눈다. 실측(12-09): 113건 12만 자 한 묶음이 생각 1.4만 토큰·120초,
+# 3만 자 묶음은 묶음마다 67~80초(생각이 묶음 크기만큼 줄지는 않는다 → 자료가 많을 때 잘게 나누면 오히려 느려서 큰 묶음 그대로)
+MIN_BATCH_CHARS = 30000
 MAX_RETURNED = 150               # 대화로 돌려주는 맞는 자료의 수(그보다 많으면 건수만 알린다)
 _KEYS = ('title', 'notice_id', 'project_number', 'result_id', 'report_id', 'url', 'project_url', 'year', 'category', 'region', 'ministry', 'agency',
          'implementing_agency', 'organization', 'program', 'manager', 'application_start', 'application_end', 'posted_at', 'status',
@@ -220,6 +223,7 @@ async def review_all(llm: Any, hub: Any, arguments: dict[str, Any], max_items: i
     tasks: list[asyncio.Task] = []
     batch: list[tuple[int, dict[str, Any]]] = []
     size = checked = offset = 0
+    target = BATCH_CHARS
     total: int | None = None
     first: dict[str, Any] = {}
     stopped = ''
@@ -240,13 +244,17 @@ async def review_all(llm: Any, hub: Any, arguments: dict[str, Any], max_items: i
         if not checked:
             first = data if isinstance(data, dict) else {}
             total = first.get('total') if isinstance(first.get('total'), int) else None
+            sizes = [len(_line(0, compact(item))) for item in items if isinstance(item, dict)]
+            if sizes:
+                expected = min(total if total is not None else len(sizes), max_items) * sum(sizes) / len(sizes)
+                target = int(min(BATCH_CHARS, max(MIN_BATCH_CHARS, expected / lanes(llm))))
         for item in items:
             if isinstance(item, dict):
                 small = compact(item)
                 batch.append((checked, small))
                 size += len(_line(0, small))
                 checked += 1
-                if size >= BATCH_CHARS:
+                if size >= target:
                     tasks.append(asyncio.create_task(judge(batch)))
                     batch, size = [], 0
         if progress:

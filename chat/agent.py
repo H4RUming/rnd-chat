@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+import asyncio
 import json
 import re
 from typing import Any, Awaitable, Callable
@@ -194,6 +195,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     closed_told = False                                 # 마감된 공고까지 물었는데 접수 중 공고만 찾고 답하려 해서 한 번 돌려보냈는지
     status_told = False                                 # 고른 상태(접수 중·예정·마감)가 아닌 공고를 싣고 조건을 적용했다고 해서 한 번 돌려보냈는지
     open_told = False                                   # 마감됐거나 접수 시작 전인 공고를 "접수 중"이라 적어 한 번 돌려보냈는지
+    language_told = False                               # 답을 영어로 써서 한 번 돌려보냈는지
     sections_told = False                               # 데일리 보고에 꼭 둘 부분(이번 주 마감·새 공고·지금 신청할 수 있는 공고·접수 예정)이 빠져 한 번 돌려보냈는지
     web_refused = 0                                     # 그래서 실행하지 않은 웹 검색 수
     web_log: list[set[str]] = []                        # 이번 질문에서 실제로 한 웹 검색(검색어의 낱말들)
@@ -327,9 +329,39 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             return text
         return _replace_rows(text, reply['content'] or '')
 
+    async def plain_words(text: str) -> str:
+        """답에 섞인 외국 낱말(실측 12-09: "새 공고가 없으면 그 번에는 omit습니다")이 든 줄만 다시 받아 한국어로 바꾼다.
+        대화 전체를 다시 읽히지 않고 그 줄 하나만 묻는다. 고친 줄이 여전히 섞였거나 길이·표 모양이 달라지면 원래 줄을 둔다."""
+        known = _tool_text(messages)
+        lines = text.split('\n')
+        targets = [(index, words) for index, line in enumerate(lines) if (words := foreign_words(line, known)) or english_line(line, known)]
+        if not targets:
+            return text
+        await emit({'type': 'stage', 'stage': 'reviewing'})
+        gate = asyncio.Semaphore(4)                      # 줄마다 따로 묻되 한꺼번에(한 줄씩 차례로 물으면 줄 수만큼 기다린다)
+
+        async def one(index: int, words: list[str]) -> None:
+            line = lines[index]
+            request = (PLAIN_WORDS.format(words=', '.join(f'"{word}"' for word in words), line=line) if words
+                       else PLAIN_LINE.format(line=line))
+            async with gate:
+                try:
+                    reply = await llm.complete([{'role': 'user', 'content': request}], max_tokens=1500)
+                except LlmError:
+                    return
+            for key in usage:
+                usage[key] += int(reply['usage'].get(key) or 0)
+            fixed = (reply['content'] or '').strip()
+            if (fixed and '\n' not in fixed and not foreign_words(fixed, known) and not english_line(fixed, known) and fixed.count('|') == line.count('|')
+                    and (0.6 * len(line) <= len(fixed) <= 1.6 * len(line) + 20 or (not words and 0.2 * len(line) <= len(fixed) <= 1.6 * len(line) + 20))):
+                lines[index] = line[:len(line) - len(line.lstrip())] + fixed
+        await asyncio.gather(*(one(index, words) for index, words in targets[:8]))
+        return '\n'.join(lines)
+
     async def settle(text: str) -> str:
         """답을 내보내기 전에 기계적으로 가릴 수 있는 어긋남을 고친다: 깨진 연락처, 표에서 빠진 조건, 본문과 다른 첫 문장."""
-        text = _relabel(_fix_addresses(await recheck(_drop_opener(text)), messages), getattr(local, 'sources', None))
+        text = text if _wants_english(question) else await plain_words(text)
+        text = _relabel(_fix_addresses(await recheck(_drop_placeholders(_drop_opener(text))), messages), getattr(local, 'sources', None))
         # 내 정보에서 비어 있는 항목에 기대는 줄을 "가능"이라 적었으면 "확인 필요 — ○○ 미입력"으로(모르는 사실로 가능이라 하지 않는다)
         text, _ = interests.fix_judgements(text, *interests.profile_state(local))
         text, closed = _fix_status(text, getattr(local, 'sources', None))
@@ -342,6 +374,13 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                     f'방금 답의 표·목록에서 {closed}개 줄은 실제 접수 상태와 다르게 적혀 있었거나 고른 상태 조건에 맞지 않아 '
                     '바로잡거나 뺐습니다. 첫 문장의 상태별 건수를 바로잡은 본문과 맞게 고쳐, 그 한 문장만 다시 쓰세요. 다른 말은 쓰지 않습니다.'),
                     lambda line, rest: True)
+        upcoming = _upcoming_under_open(text, getattr(local, 'sources', None), date.today())
+        if upcoming:
+            # 실측(12-09): "지금 접수 중인 … 12건(대구 5건, 전국 7건)"이라 했는데 표의 한 줄은 접수 예정(전산접수 12-17부터)이었다
+            text = await first_line(text, (
+                f'방금 답의 표에는 아직 접수가 시작되지 않은 접수 예정 공고가 {upcoming}건 있는데, 첫 문장은 모두 지금 접수 중인 것처럼 적었습니다. '
+                '첫 문장의 건수를 상태별로 나눠(예: "접수 중 11건, 접수 예정 1건") 고쳐 그 한 문장만 다시 쓰세요. 다른 말은 쓰지 않습니다.'),
+                lambda line, rest: '예정' in line)
         reasons = _reason_gap(text)
         if reasons:
             # 실측: 표의 줄에는 "수집 대상 아님"이라 적고도 첫 문장은 "0건입니다"로 시작했다. 찾아서 없었던 것과 찾아볼 수 없었던 것은 다르다.
@@ -372,7 +411,8 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
 
     def finish(text: str) -> str:
         """내보내기 직전: 대화 기록용 내부 표기를 지우고, 파일에 관한 말이 이번 차례에 실제로 일어난 일과 맞는지 기계적으로 바로잡는다."""
-        return conditions.fix_start_words(conditions.fix_weekdays(_fix_file_claims(strip_markers(text), made, failures, exported), date.today()), date.today())
+        text = _no_html_breaks(strip_markers(text))
+        return conditions.fix_start_words(conditions.fix_weekdays(_fix_file_claims(text, made, failures, exported), date.today()), date.today())
 
     def outcome(answer: str, steps: int, stopped: str) -> Outcome:
         limit = '' if stopped != 'max_steps' else 'turn_prompt_tokens' if capped else 'context' if squeezed else 'max_steps'
@@ -465,6 +505,15 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             await emit({'type': 'reset'})
             messages.append({'role': 'assistant', 'content': reply['content']})
             messages.append({'role': 'user', 'content': _open_note(wrong, date.today())})
+            continue
+        english = [] if calls or language_told or _wants_english(question) else english_lines(reply['content'] or '', _tool_text(messages))
+        if english:
+            # 실측(12-09): 첨부 양식을 채운 뒤 답을 영어로 썼다("filling complete. Let me check what's still empty."). 한 번 돌려보내 한국어로 다시 쓰게
+            # 한다(그래도 남은 줄은 settle 의 plain_words 가 줄마다 옮긴다).
+            language_told = True
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': LANGUAGE_NOTE.format(example=english[0][:80])})
             continue
         lacking = [] if calls or sections_told or not tasks.is_daily_order(question) else tasks.missing_sections(reply['content'] or '')
         if lacking:
@@ -825,8 +874,8 @@ def _file_gap(answer: str, made: list[dict[str, Any]], failures: list[tuple[str,
     sentences = [sentence for _, sentence in _sentences(strip_markers(answer))]
     if not made and any(_claims_file(sentence) for sentence in sentences):
         return 'claim'
-    if made and not failures and any(_denies_file(sentence) for sentence in sentences):
-        return 'deny'
+    if made and not failures and any(_denies_file(sentence) for sentence in sentences) and not any(_claims_file(sentence) for sentence in sentences):
+        return 'deny'                                    # 만들었다는 문장도 있으면 "요약 시트는 만들지 않았습니다"처럼 다른 것을 두고 한 말이다
     if made and any(_miscounted(sentence, exported or []) for sentence in sentences):
         return 'count'
     return None
@@ -900,6 +949,25 @@ def _fix_file_claims(answer: str, made: list[dict[str, Any]], failures: list[tup
 _INTERNAL = re.compile(r'[ \t]*\[\s*(?:이 답에서 만든 파일|첨부했던 문서|첨부한 문서|띄운 질문 카드|답을 내기 전 확인|표 점검|질문 카드에 대한 답|이번 차례는|시스템 기록|대화 기록)[^\]\n]*\][ \t]*'
                        r'|[ \t]*\(\s*(?:시스템 기록|대화 기록)\s*:[^)\n]*\)[ \t]*')
 _FILE_ID = re.compile(r'\s*[(\[]?\s*file_id\s*[:=]\s*[\w.-]+\s*[)\]]?')
+
+
+_BREAK = re.compile(r'\s*<br\s*/?>\s*', re.I)
+_BULLET_START = re.compile(r'^[•·\-*①-⑳❶-❿0-9]')
+
+
+def _no_html_breaks(text: str) -> str:
+    """표 칸의 줄바꿈으로 쓴 <br> 을 지운다. 화면은 HTML 을 그리지 않아 "<br>"이 글자 그대로 보였다(실측 12-09, 비교표).
+    표의 줄에서는 항목 사이를 띄우거나 " · "로 잇고, 표 밖에서는 줄을 바꾼다."""
+    if '<' not in (text or ''):
+        return text
+
+    def row(line: str) -> str:
+        parts = _BREAK.split(line)
+        out = parts[0]
+        for part in parts[1:]:
+            out += (' ' if _BULLET_START.match(part) or out.rstrip().endswith('|') or part.startswith('|') else ' · ') + part
+        return out
+    return '\n'.join(row(line) if _ROW.match(line) else _BREAK.sub('\n', line) for line in text.split('\n'))
 
 
 def strip_markers(text: str) -> str:
@@ -1014,7 +1082,7 @@ def _with_status(name: str, arguments: dict[str, Any], status: list[str] | None,
         return arguments
     if _bare(name) == sweep.NAME and isinstance(arguments.get('arguments'), dict) and arguments.get('tool') in _STATUS_TOOLS:
         return {**arguments, 'arguments': _with_status(str(arguments['tool']), arguments['arguments'], status, question, today)}
-    if _bare(name) not in _STATUS_TOOLS:
+    if _bare(name) not in _STATUS_TOOLS or _bare(name) == 'count_history':      # 건수는 고른 상태와 상관없이 센다(conditions.note 와 같게)
         return arguments
     extra = _status_arguments(_bare(name), status, today)
     return {**arguments, **extra} if extra else arguments
@@ -1035,7 +1103,11 @@ def _status_kinds(sources: Any, today: date) -> dict[int, str]:
     return kinds
 
 
-_STATUS_ASKED = re.compile(r'접수|진행\s*중|신청\s*(?:가능|할\s*수)|마감|예정|지난|작년|이전|과거|\d{2,4}\s*년')
+_STATUS_ASKED = re.compile(r'접수|진행\s*중|신청\s*(?:가능|할\s*수)|마감|예정|지난|작년|이전|과거|\d{1,4}\s*년'
+                           # 건수·추이·이력을 묻는 질문(고른 상태는 적용하지 않는다고 알린다. 코드 검토 12-09: "최근 3년간 … 건수 추이"에 진행중을 넣었다)
+                           r'|이력|예전|그동안|올해|금년|연도별|월별|분기별|추이|건수|몇\s*건|통계|집계|분포'
+                           # 특정 공고를 가리키는 질문(주소·공고 번호를 주거나 "이 공고", "두 번째 것"): 마감된 공고라도 그 공고를 다룬다
+                           r'|https?://|PBLN_|pblancId|(?:이|그|해당|위|첨부한?|올린|보낸|말한)\s*(?:공고|사업|과제)|그\s*중|(?:첫|두|세|네|다섯)\s*번째|「|『')
 
 
 def _off_rows(text: str, sources: Any, status: list[str] | None, today: date, question: str = '') -> tuple[list[int], dict[int, str]]:
@@ -1211,6 +1283,22 @@ def _open_note(wrong: dict[int, str], today: date) -> str:
             '사용자가 고른 상태 조건이 있으면 그 조건에 맞는 공고가 어느 것인지도 다시 가립니다.')
 
 
+def _upcoming_under_open(text: str, sources: Any, today: date) -> int:
+    """첫 문장이 "접수 중"만 말하는데(예정이라는 말이 없다) 표에 접수 예정인 공고가 있으면 그 줄 수."""
+    lines = (text or '').split('\n')
+    head = re.sub(r'\(\s*조건\s*:[^)]*\)', '', next((line for line in lines if line.strip()), ''))      # 끝의 "(조건: … 접수 중·예정)"은 뺀다
+    if not _OPEN.search(head) or '예정' in head or _ROW.match(head):
+        return 0
+    kinds = _status_kinds(sources, today) if sources is not None else {}
+    count = 0
+    for line in lines:
+        if _ROW.match(line) and not _RULE.match(line):
+            cells = _cells(line)
+            if any(kinds.get(number) == 'soon' for number in _cited(line)) or any(re.fullmatch(r'접수\s*예정(?:\(.*\))?', cell) for cell in cells):
+                count += 1
+    return count
+
+
 def _fix_status(text: str, sources: Any, today: date | None = None) -> tuple[str, int]:
     """표·목록의 줄이나 제목에 "접수 중"이라 적었는데 그 말이 가리키는 공고가 모두 마감일이 지났으면 "마감"으로, 모두 접수 시작일이 오늘 뒤면
     "접수 예정"으로 바로잡는다. 실측: 마감일이 2026-11-30 인 공고를 12월 1일에 "접수 중"으로 적고 첫 문장도 "접수 중 1건"이라 했다.
@@ -1309,7 +1397,105 @@ def _stated_counts(sentence: str) -> set[int]:
     return {int(number.replace(',', '')) for number in re.findall(r'(\d[\d,]*)\s*건', sentence or '')}
 
 
-_OPENER = re.compile(r'^[^\d|#\n]{0,60}(?:찾아|정리해|알려|안내해|살펴)\s*(?:보\s*)?(?:드리겠습니다|드릴게요|드립니다|보겠습니다|볼게요)[.!]?$')
+_EMPTY_CELL = re.compile(r'^[\s—–\-·.]*$')
+_ROW_NOTE = re.compile(r'^[^|\n]*(?:표의?\s*)?\d+\s*번째\s*(?:행|줄)[^|\n]*(?:빈\s*(?:행|줄)|지울|지워|무시|중복\s*표기)[^|\n]*$', re.M)
+
+
+PLAIN_LINE = '다음 줄은 한국어 답의 한 줄인데 영어로 쓰였습니다. 뜻 그대로 한국어로 옮긴 줄 하나만 쓰세요. 마크다운 모양(**, -)과 고유한 영문 이름은 그대로 둡니다.\n\n{line}'
+PLAIN_WORDS = ('다음 줄은 한국어 글인데 외국어 낱말 {words}이(가) 섞여 있습니다. 뜻과 나머지 글자는 그대로 두고 그 낱말만 알맞은 한국어로 바꿔, '
+               '고친 줄 하나만 쓰세요. 따옴표나 설명은 붙이지 않습니다.\n\n{line}')
+# 한국어 글에 섞인 영어: 한국어 끝말이 붙은 소문자 낱말(omit습니다, check해), 한국어 사이에 홀로 낀 소문자 낱말("마지막 ones 2025년",
+# "** periodically 챙겨 보기"), 그리고 한자·가나·키릴 문자. 대문자 약어(AI를, SW로), 영어 구절(공고 영문명), 주소·파일 이름은 뺀다.
+_LOWER = re.compile(r'^([a-z]{3,})([가-힣][가-힣]*)?$')
+_INSIDE = re.compile(r'[가-힣][a-z]{2,}')
+_EDGE = '*_()[]{}"\'.,:;!?·~「」『』<>'
+_COMMON_LOWER = {'pdf', 'hwp', 'hwpx', 'docx', 'xlsx', 'xls', 'csv', 'zip', 'jpg', 'png', 'url', 'www', 'http', 'https', 'com', 'api', 'app', 'web',
+                 'email', 'etc', 'via', 'kwh', 'ton', 'ppm', 'ppb', 'mail', 'sns', 'faq', 'rpm', 'dpi', 'fps', 'bps', 'kbps', 'mbps', 'gbps',
+                 'khz', 'mhz', 'ghz', 'mah', 'lux', 'kgf', 'kcal'}
+_SCRIPT = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0400-\u04ff]+')
+_LATIN_RUN = re.compile(r"[A-Za-z][A-Za-z0-9&'’.,:/()\- ]*[A-Za-z0-9)]")
+
+
+def _tool_text(messages: list[dict[str, Any]]) -> str:
+    return ' '.join(str(message.get('content') or '') for message in messages if message.get('role') == 'tool')
+
+
+def foreign_words(line: str, known: str = '') -> list[str]:
+    """한국어 줄에 섞인 외국 낱말들. 도구 결과(known)에 그대로 있는 것(공고 이름의 한자·영문 등)은 뺀다."""
+    if not re.search('[가-힣]', line):
+        return []
+    found, tokens = [], line.split()
+    for index, token in enumerate(tokens):
+        if '://' in token or 'www.' in token or '@' in token:
+            continue
+        bare = token.strip(_EDGE)
+        if _INSIDE.search(bare) and bare not in known:          # 한국어 낱말 한가운데에 낀 영어(실측: "알려adro입니다")
+            found.append(bare)
+            continue
+        match = _LOWER.match(bare)
+        if not match or match[1] in _COMMON_LOWER:
+            continue
+        before = tokens[index - 1].strip(_EDGE) if index else ''
+        after = tokens[index + 1].strip(_EDGE) if index + 1 < len(tokens) else ''
+        if not match[2] and (re.search('[A-Za-z]', before) or re.search('[A-Za-z]', after)):
+            continue                                     # 영어 구절의 일부(공고·과제의 영문 이름 등)
+        if bare in known or (not match[2] and (f'{before} {bare}' in known or f'{bare} {after}' in known)):
+            continue
+        found.append(bare)
+    found += [run for run in _SCRIPT.findall(line) if run not in known]
+    return list(dict.fromkeys(found))
+
+
+def english_line(line: str, known: str = '') -> bool:
+    """한국어로 써야 할 줄이 영어로 쓰였는지(실측 12-09: 양식을 채운 뒤 "filling complete. Let me check what's still empty. **Filled:**"로 답했다).
+    표의 줄, 주소, 도구 결과에 그대로 있는 영어(공고 영문명)는 빼고, 영어 낱말이 셋 이상이고 한글보다 영문 글자가 훨씬 많은 줄."""
+    text = line.strip()
+    if not text or text.startswith('|') or '://' in text:
+        return False
+    text = re.sub(r'"[^"]*"|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』', ' ', text)        # 따옴표로 든 영문 이름은 세지 않는다
+    latin, hangul = len(re.findall('[A-Za-z]', text)), len(re.findall('[가-힣]', text))
+    if len(re.findall(r'[A-Za-z]{2,}', text)) < 3 or latin <= 3 * hangul:
+        return False
+    runs = [run.strip() for run in _LATIN_RUN.findall(text) if len(run.strip()) > 3]
+    return not runs or not all(run in known for run in runs)
+
+
+LANGUAGE_NOTE = ('[언어 점검] 방금 답의 일부가 한국어가 아니라 영어로 쓰였습니다(예: "{example}"). 사용자는 한국어로 읽습니다. '
+                 '내용은 그대로 두고 답 전체를 한국어로 다시 쓰세요. 일하며 따져 본 과정("Let me check" 같은 말)은 쓰지 않습니다. 공고·과제의 영문 이름은 그대로 둡니다.')
+
+
+def _wants_english(question: str) -> bool:
+    """영어로 물었거나 영어로 답해 달라고 했으면 영어 답을 고치지 않는다."""
+    return bool(re.search(r'영어로|영문으로|in\s+english', question or '', re.I)) or english_line(question or '')
+
+
+def english_lines(text: str, known: str = '') -> list[str]:
+    return [line.strip() for line in (text or '').split('\n') if english_line(line, known)]
+
+
+def _placeholder_row(line: str) -> bool:
+    """첫 칸 말고는 모두 빈 표 줄 가운데 출처 번호가 없거나 자리만 남긴 줄("… (중복 행 아님)"). 출처가 있는 줄은 날짜를 몰라도 실제 공고다
+    (코드 검토 12-09: 웹에서 찾아 날짜를 모르는 공고 줄까지 지웠다)."""
+    if not (_ROW.match(line) and not _RULE.match(line)):
+        return False
+    cells = _cells(line)
+    if len(cells) <= 2 or not all(_EMPTY_CELL.match(cell) for cell in cells[1:]):
+        return False
+    return not re.search(r'\[\d{1,3}\]', cells[0]) or bool(re.search(r'중복|빈\s*(?:행|줄)|(?:행|줄)\s*아님|삭제|지울', cells[0]))
+
+
+def _drop_placeholders(text: str) -> str:
+    """표에 남은 빈 줄(첫 칸 말고는 모두 "—"·빈칸)과 그 줄을 두고 한 말("표의 17번째 행은 지울 수 있는 빈 행")을 지운다.
+    실측(12-09): 28건 표를 쓰다 중복을 알아채고 그 자리에 "… — (중복 행 아님) | — | — |"를 남긴 뒤 아래에 그 설명을 적었다."""
+    lines = (text or '').split('\n')
+    kept = [line for line in lines if not _placeholder_row(line)]
+    if len(kept) == len(lines):
+        return text
+    return re.sub(r'\n{3,}', '\n\n', _ROW_NOTE.sub('', '\n'.join(kept)))
+
+
+_OPENER = re.compile(r'^[^\d|#\n.!?]{0,80}(?:(?:찾아|정리해|알려|안내해|살펴)\s*(?:보\s*)?(?:드리겠습니다|드릴게요|드립니다|보겠습니다|볼게요)'
+                     r'|(?:정리|작성|비교|요약)\s*(?:해\s*드리|하)겠습니다)[.!]?$')
 
 
 def _drop_opener(answer: str) -> str:

@@ -910,6 +910,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 database.save_task(user, {**fresh, **({} if force else more),
                                           record: {'day': day, 'status': status, 'at': time.time(), 'note': note[:300], 'attempts': attempts}})
         created: list[dict[str, Any]] = []
+        prefetch: rows.Prefetch | None = None
         try:
             item = conversations.assistant(user)
             log_steps = StepLog()
@@ -930,8 +931,11 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                                           checklists=[entry for entry in checklists.summaries(user) if entry['done'] < entry['total']],
                                           recent=(recent := recent_of(user, day, sources)))
                 local.system_note = conditions.note(chosen, daily=True) + profile_note(user, local) + checklists.note(user)      # 내 정보, 체크리스트의 남은 항목·일정까지
-                # 에이전트가 발췌를 받는 순간 그 공고들의 칸(사업 내용·준비할 것·내 조건·지원 금액)을 공고마다 동시에 쓰기 시작한다
-                local.prefetch = rows.Prefetch(state['llm'], hub, lambda: company_of(user), tags_of(user), day)
+                # 에이전트가 발췌를 받는 순간 그 공고들의 칸(사업 내용·준비할 것·내 조건·지원 금액)을 공고마다 동시에 쓰기 시작한다.
+                # 모델 클라이언트는 첫 질문 때 만들어지므로, 서버를 띄운 뒤 채팅 없이 데일리가 먼저 돌면 없다(코드 검토 12-09) — 여기서 만든다
+                if state['llm'] is None:
+                    state['llm'] = Client(settings.llm)
+                local.prefetch = prefetch = rows.Prefetch(state['llm'], hub, lambda: company_of(user), tags_of(user), day)
                 local.chores = any(entry['id'] != task_id and not entry.get('paused') for entry in database.tasks(user)) or bool(
                     [entry for entry in checklists.summaries(user) if entry['done'] < entry['total']])
             else:
@@ -992,6 +996,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 store.delete(user, meta['id'])
             finish('error', '모델 서버가 답하지 않았습니다' if isinstance(exc, (LlmError, asyncio.TimeoutError)) else f'{type(exc).__name__}: {str(exc)[:200]}')
         finally:
+            if prefetch is not None:                         # 실패했거나 끝났으면 남은 미리 쓰기를 멈춘다
+                prefetch.cancel()
             running.discard((user, task_id))
         return stored()
 

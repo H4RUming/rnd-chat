@@ -261,6 +261,10 @@ def fix_weekdays(text: str, today: date) -> str:
         if not dates:
             return found[0]
         when = min(dates, key=lambda value: abs((value - today).days))
+        if not found['y'] and abs((when - today).days) > 60 and any(_WEEKDAYS[value.weekday()] == found['w'] for value in dates):
+            # 해가 없고 오늘과 먼 날짜(지난 3월 공고의 "3.2(월)")는 적힌 요일이 맞는 해가 있으면 그 해로 본다(코드 검토 12-09).
+            # 가까운 날짜("12-13(토)", 실제로는 일요일)는 그대로 고친다
+            return found[0]
         right = _WEEKDAYS[when.weekday()]
         start, end = found.span('w')
         return found[0][:start - found.start()] + right + found[0][end - found.start():]
@@ -268,6 +272,7 @@ def fix_weekdays(text: str, today: date) -> str:
 
 
 _DATE = re.compile(r'(?:(?P<y>20\d\d)\s*[-./년]\s*)?(?P<m>\d{1,2})\s*(?:[-./]|월\s*)\s*(?P<d>\d{1,2})(?!\d)')
+_STARTS = re.compile(r'\s*일?\s*(?:\([월화수목금토일]\)\s*)?(?:[~∼〜\-–]|부터|시작|개시)')
 _ARRIVED = re.compile(r'(시작(?:일)?\s*(?:이|은|가)?\s*)(?:도래한|도래된|이미\s*지난|지난)')
 _SENTENCE = re.compile(r'[^.\n]+(?:\.(?!\d)|\n|$)')
 
@@ -291,11 +296,25 @@ def fix_start_words(text: str, today: date) -> str:
         claim = _ARRIVED.search(part)
         if not claim:
             return part
-        first = next((when for when in (_near(found, today) for found in _DATE.finditer(part, claim.end())) if when), None)
-        if first is None or first <= today:
+        found = next(_DATE.finditer(part, claim.end()), None)
+        first = _near(found, today) if found else None
+        # 그 날짜가 시작일일 때만(뒤에 "~"·"부터"·"시작"). "12월 31일까지 신청", "12월 20일 마감"처럼 마감일이면 두다(코드 검토 12-09)
+        if first is None or first <= today or not _STARTS.match(part, found.end()):
             return part
         return part[:claim.start()] + '시작을 앞둔' + part[claim.end():]
-    return _SENTENCE.sub(repair, text or '')
+
+    def already(found: re.Match) -> str:                 # "12월 17일 이미 시작된 뒤"인데 12월 17일이 오늘 뒤(실측 12-09)
+        when = _near(found, today)
+        if when is None or when <= today:
+            return found[0]
+        return found['when'] + found['gap'] + _ALREADY_FIX[re.sub(r'\s+', '', found['verb'])]
+    return _ALREADY.sub(already, _SENTENCE.sub(repair, text or ''))
+
+
+_ALREADY_FIX = {'시작된뒤': '시작해', '시작된후': '시작해', '시작되어': '시작해', '시작돼': '시작해', '시작된': '시작하는', '시작한': '시작하는',
+                '시작했고': '시작하고', '시작했으며': '시작하며', '열린': '열리는', '열렸고': '열리고'}
+_ALREADY = re.compile(r'(?P<when>' + _DATE.pattern + r'\s*일?)(?P<gap>\s*(?:에|부터)?\s*)이미\s*'
+                      r'(?P<verb>시작된\s*뒤|시작된\s*후|시작되어|시작돼|시작했고|시작했으며|시작된|시작한|열렸고|열린)')
 
 
 __all__ = ['REGIONS', 'APPLICANTS', 'STATUSES', 'DEFAULT_STATUS', 'PERIODS', 'CHOICES', 'clean', 'fix_start_words', 'fix_weekdays', 'period_range', 'where', 'label', 'period_label',
