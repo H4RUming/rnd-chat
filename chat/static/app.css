@@ -332,6 +332,7 @@ body.empty #counter { grid-row: 4; }
 .selpop { width: min(420px, calc(100vw - 24px)); min-width: 0; padding: 12px; }
 .grid-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(60px, 1fr)); gap: 6px; }
 .grid-chips.period { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.selpop .grid-chips.status { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .grid-chips button, .menu .grid-chips button { display: block; width: auto; height: 34px; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 17px; background: var(--surface);
                                               font-size: 13.5px; text-align: center; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
                                               transition: background-color .12s, color .12s, border-color .12s; }

@@ -189,9 +189,9 @@ class AccountTests(unittest.TestCase):
         self.config = self.folder / 'config.toml'
         self.config.write_text(CONFIG.format(hash=HASH), encoding='utf-8')
         self.config.chmod(0o600)
-        self.sent = []
+        self.sent, self.attached = [], []
         self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain))
+        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.usage = {}
 
         async def runner(messages, listener, local=None):

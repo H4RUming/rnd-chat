@@ -53,15 +53,21 @@ function sizeNumber(text, key) {                            // "1,200명" · "3�
   return key === 'employees' && !Number.isInteger(number) ? null : number;
 }
 
+const placeNames = (company) => (company.places || []).map((place) => [place.region, place.city].filter(Boolean).join(' '));
+const placeShort = (company) => {                           // 춘천 | 북구 외 2(첫 곳 + 나머지 수)
+  const places = company.places || [], first = places[0];
+  return first ? (first.city || first.region) + (places.length > 1 ? ` 외 ${places.length - 1}` : '') : '';
+};
+
 function companyRows(data) {                                // [[이름, 값]] — 아는 것만
   const company = data.company, choices = data.choices, rows = [];
   const add = (label, value) => { if (value) rows.push([label, value]); };
-  add('소재지', [company.region, company.city].filter(Boolean).join(' '));
+  add('소재지', placeNames(company).join(' · '));
   add('형태', company.applicant);
   add('업력', ageText(company.founded).replace('업력 ', ''));
   add('인원', sizeText(choices, 'employees', company.employees));
   add('매출', sizeText(choices, 'revenue', company.revenue));
-  add('업종', company.industry);
+  add('업종', company.industry.join(' · '));
   add('제품', company.product);
   add('인증', company.certs.map((cert) => CERT_SHORT[cert] || cert).join(' · '));
   add('대표자', company.leader.join(' · '));
@@ -70,11 +76,11 @@ function companyRows(data) {                                // [[이름, 값]] �
 
 function companyLine(data) {                                // 춘천 · 법인 중소기업 · 업력 4년 9개월 · 10–49명 · 벤처·연구소
   const company = data.company, choices = data.choices;
-  return [company.city || company.region, company.applicant, ageText(company.founded), sizeText(choices, 'employees', company.employees),
+  return [placeShort(company), company.applicant, ageText(company.founded), sizeText(choices, 'employees', company.employees),
           company.certs.filter((cert) => cert !== choices.no_cert).map((cert) => CERT_SHORT[cert] || cert).join('·')].filter(Boolean).join(' · ');
 }
 
-function companyShort(data) { return [data.company.city || data.company.region, data.company.applicant].filter(Boolean).join(' · '); }
+function companyShort(data) { return [placeShort(data.company), data.company.applicant].filter(Boolean).join(' · '); }
 
 // ── 설문 임시 저장: 고르는 대로 브라우저에 남겨, 새로고침하거나 창을 잘못 닫아도 다시 열면 이어서 고른다(하루 동안). 저장하면 지운다 ──
 const DRAFT_HOURS = 24;
@@ -92,9 +98,10 @@ function writeQDraft(draft) { if (!state.name) return; try { if (draft) localSto
 // mode: inline(에이전트 대화 안) | sheet. submit(kind, payload) → [답, 실패 문구]. kind: go(이대로 찾기) | later | save
 function questionnaire(data, mode, submit) {
   const choices = data.choices, receive = data.receive || {available: false};
-  const company = {...data.company, certs: [...data.company.certs], leader: [...data.company.leader]};
+  const company = {...data.company, certs: [...data.company.certs], leader: [...data.company.leader], industry: [...(data.company.industry || [])],
+                   places: (data.company.places || []).map((place) => ({...place}))};
   const earlier = regionsOf(data.conditions || state.conditions);
-  if (!company.region && earlier.length === 1) company.region = earlier[0];       // 예전 첫 만남에서 고른 지역 하나
+  if (!company.places.length && earlier.length === 1) company.places = [{region: earlier[0], city: ''}];       // 예전 첫 만남에서 고른 지역 하나
   let tags = [...data.tags];
   const pick = {time: receive.off ? '' : receive.time || '', mail: Boolean(receive.mail && receive.mail_ok), touched: false};
   const born = /^(\d{4})-(\d{2})(-\d{2})?$/.exec(company.founded || '');
@@ -104,7 +111,7 @@ function questionnaire(data, mode, submit) {
   const saved = snapshot();
   const draft = readQDraft();
   if (draft) {
-    for (const key of Object.keys(company)) if (key in (draft.company || {})) company[key] = Array.isArray(company[key]) ? [...(draft.company[key] || [])] : draft.company[key] ?? '';      // 매출 0(매출 없음)도 남긴다
+    for (const key of Object.keys(company)) if (key in (draft.company || {})) company[key] = Array.isArray(company[key]) ? (Array.isArray(draft.company[key]) ? [...draft.company[key]] : company[key]) : draft.company[key] ?? '';      // 매출 0(매출 없음)도 남긴다
     if (Array.isArray(draft.tags)) tags = [...draft.tags];
     if (receive.available && (draft.time !== pick.time || draft.mail !== pick.mail)) Object.assign(pick, {time: draft.time || '', mail: Boolean(draft.mail && receive.mail_ok), touched: true});
     when.year = draft.year || ''; when.month = draft.month || '';
@@ -128,8 +135,8 @@ function questionnaire(data, mode, submit) {
     return born && head === `${born[1]}-${born[2]}` && when.day ? head + when.day : head;
   };
   const answered = {
-    region: () => Boolean(company.region), applicant: () => Boolean(company.applicant), founded: () => Boolean(foundedValue()),
-    employees: () => company.employees !== '', revenue: () => company.revenue !== '', industry: () => Boolean(company.industry),
+    region: () => company.places.length > 0, applicant: () => Boolean(company.applicant), founded: () => Boolean(foundedValue()),
+    employees: () => company.employees !== '', revenue: () => company.revenue !== '', industry: () => company.industry.length > 0,
     product: () => Boolean(company.product.trim()), certs: () => company.certs.length > 0, leader: () => company.leader.length > 0,
     tags: () => tags.length > 0, time: () => receive.available && pick.touched, mail: () => receive.available && pick.touched,
   };
@@ -180,13 +187,43 @@ function questionnaire(data, mode, submit) {
   const row = (key, label, ...content) => el('div', {class: 'qrow', 'data-row': key}, el('div', {class: 'qlabel', text: label}), el('div', {class: 'qvalue'}, ...content, errorLine(key)));
 
   // 회사
-  const cityBox = el('div', {class: 'qsub'});
-  const cityChips = chips('city', () => (choices.cities[company.region] || []).map((name) => ({value: name, name})),
-                          (option) => stem(company.city) === option.value, (option) => { company.city = stem(company.city) === option.value ? '' : option.value; });
-  cityBox.append(cityChips);
-  paints.push(() => { cityBox.hidden = !(choices.cities[company.region] || []).length; });
-  const regionChips = chips('region', () => choices.regions.map((name) => ({value: name, name})), (option) => company.region === option.value,
-                            (option) => { const same = company.region === option.value; company.region = same ? '' : option.value; company.city = ''; delete errors.city; });
+  // 소재지: 여러 곳(본사·지사·공장 등). 시도를 여러 개 고르고, 고른 시도마다 시군구도 여러 개 고를 수 있다(안 고르면 시도만)
+  const pickedRegions = () => [...new Set(company.places.map((place) => place.region))];
+  const setCities = (region, cities) => {                    // 그 시도의 곳들을 첫 자리에서 바꾼다(첫 곳이 본래 자리를 지키게)
+    const at = company.places.findIndex((place) => place.region === region);
+    const rest = company.places.filter((place) => place.region !== region);
+    const mine = cities.length ? cities.map((city) => ({region, city})) : [{region, city: ''}];
+    rest.splice(at < 0 ? rest.length : at, 0, ...mine);
+    company.places = rest;
+  };
+  const cityBox = el('div', {class: 'qsubs'});
+  paints.push(() => {
+    const pickedCities = (region) => company.places.filter((place) => place.region === region && place.city).map((place) => stem(place.city));
+    const cityNames = (region) => {                          // 목록의 시군 + 목록에 없는데 적혀 있는 것(예: 광역시의 구를 대화에서 저장한 것)
+      const listed = choices.cities[region] || [];
+      return [...listed, ...pickedCities(region).filter((name) => !listed.includes(name))];
+    };
+    const shown = pickedRegions().filter((region) => cityNames(region).length);
+    cityBox.hidden = !shown.length;
+    cityBox.replaceChildren(...shown.map((region) => {
+      const picked = pickedCities(region);
+      const box = el('div', {class: 'qchips', role: 'group', 'aria-label': `${region} 시군구`}, ...cityNames(region).map((name) => {
+        const button = el('button', {type: 'button', class: 'qchip', 'aria-pressed': String(picked.includes(name)), 'data-k': `city:${region}:${name}`}, el('span', {text: name}));
+        button.addEventListener('click', () => {
+          setCities(region, picked.includes(name) ? picked.filter((city) => city !== name) : [...picked, name]);
+          delete errors.region;
+          repaint();
+        });
+        return button;
+      }));
+      return el('div', {class: 'qsub'}, ...(shown.length > 1 ? [el('div', {class: 'qsubhead', text: region})] : []), box);
+    }));
+  });
+  const regionChips = chips('region', () => choices.regions.map((name) => ({value: name, name})), (option) => company.places.some((place) => place.region === option.value),
+                            (option) => {
+                              const on = company.places.some((place) => place.region === option.value);
+                              company.places = on ? company.places.filter((place) => place.region !== option.value) : [...company.places, {region: option.value, city: ''}];
+                            });
   const yearInput = el('input', {type: 'text', inputmode: 'numeric', maxlength: '4', class: 'qinput year', 'aria-label': '설립 연도', autocomplete: 'off', 'data-k': 'year'});
   const monthInput = el('input', {type: 'text', inputmode: 'numeric', maxlength: '2', class: 'qinput month', 'aria-label': '설립 월', autocomplete: 'off', 'data-k': 'month'});
   yearInput.value = when.year;
@@ -233,7 +270,7 @@ function questionnaire(data, mode, submit) {
     return el('div', {class: 'qinline'}, input, el('span', {text: unit}));
   };
   // 하는 일
-  const industries = () => [...choices.industries, ...(company.industry && !choices.industries.includes(company.industry) ? [company.industry] : [])];
+  const industries = () => [...choices.industries, ...company.industry.filter((name) => !choices.industries.includes(name))];
   const productInput = el('input', {type: 'text', class: 'qinput wide', maxlength: String(choices.product_chars || 80), 'aria-label': '주력 제품·기술', autocomplete: 'off', 'data-k': 'product'});
   productInput.value = company.product || '';
   productInput.addEventListener('input', () => { company.product = productInput.value; delete errors.product; paintProgress(); });
@@ -299,8 +336,8 @@ function questionnaire(data, mode, submit) {
     founded: row('founded', '설립', el('div', {class: 'qinline'}, yearInput, el('span', {text: '년'}), monthInput, el('span', {text: '월'}), ageLine)),
     employees: row('employees', '상시근로자', sizeRow('employees', '명', 'numeric')),
     revenue: row('revenue', '최근 매출', sizeRow('revenue', '억 원', 'decimal')),
-    industry: row('industry', '업종', chips('industry', () => industries().map((name) => ({value: name, name})), (option) => company.industry === option.value,
-                                            (option) => { company.industry = company.industry === option.value ? '' : option.value; })),
+    industry: row('industry', '업종', chips('industry', () => industries().map((name) => ({value: name, name})), (option) => company.industry.includes(option.value),
+                                            (option) => { company.industry = company.industry.includes(option.value) ? company.industry.filter((name) => name !== option.value) : [...company.industry, option.value]; })),
     product: row('product', '주력 제품·기술', productInput),
     certs: row('certs', '인증·보유', multi('certs', choices.certs, choices.no_cert)),
     leader: row('leader', '대표자', multi('leader', choices.leaders.map((entry) => ({value: entry.value, name: entry.name})), choices.no_leader)),
@@ -390,7 +427,7 @@ function questionnaireCard() {
     }
     const now = state.conditions || {}, regions = regionsOf(now);
     const [reply, failed] = await postJson('/api/assistant', {action: 'start', ...payload, nationwide: now.nationwide !== false,
-                                                              regions: regions.length ? regions : payload.company.region ? [payload.company.region] : []});
+                                                              regions: regions.length ? regions : [...new Set(payload.company.places.map((place) => place.region))]});
     if (!reply || failed) return [reply, failed || '저장하지 못했습니다.'];
     if (Array.isArray(reply.tasks)) state.desk = reply;
     const fresh = await loadProfile(true);

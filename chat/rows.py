@@ -1,0 +1,265 @@
+"""데일리 보고의 공고 표를 공고마다 따로(동시에) 쓰고 코드가 조립한다.
+
+에이전트는 어느 공고를 어느 부분에 실을지만 고른다(고른 글: 부분 제목 + "- [n]" 줄). 공고 한 줄의 칸은 공고문 발췌를 근거로 공고마다
+따로 쓴다: 지역·사업 내용·준비할 것·내 조건을 한 번(write_cells), 지원 금액은 공고문 전체로 한 번(tasks.money_one).
+에이전트가 발췌(get_history_requirements)를 받는 순간 그 공고들의 칸 쓰기를 미리 시작해(Prefetch), 에이전트가 고르는 동안 함께 돈다.
+12-09 실측: 표 전체를 한 번에 쓰는 데 61초, 금액 칸을 2개씩 쓰는 데 174초가 걸렸다(데일리 한 번 309초).
+조립한 표는 예전과 같은 검사(tasks.fix_report 등)를 그대로 거친다."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any, Callable
+
+from . import interests, tasks
+from .llm import LlmError, lanes
+
+ROWS_PER_SECTION = 7             # 부분마다 메일 표에 싣는 공고 수(나머지는 "그 밖에 N건"으로 전체 목록에)
+BUILD_TIMEOUT = 600.0            # 칸 쓰기를 기다리는 시간 전체(넘으면 다 쓴 것까지만 쓰고 나머지 칸은 "공고문 확인")
+CELL_TOKENS = 1500               # 칸 하나의 답 길이(생각은 따로 센다)
+UNKNOWN = '공고문 확인'
+UNKNOWN_VERDICT = '확인 필요 — 신청 자격 공고문 확인'
+_PICK = re.compile(r'^\s*[-*•]\s*\[(\d{1,3})\]\s*[—–:\-]?\s*(.*)$')
+_FIELDS = ('지역', '사업 내용', '준비할 것', '내 조건')
+
+CELL_PROMPT = '''오늘은 {day}입니다. 데일리 보고 표의 한 줄(공고 하나)을 씁니다. 아래 공고 발췌만 근거로 씁니다.
+챙겨 보는 분야·주제: {topics}
+{profile}
+
+공고 발췌(JSON):
+{excerpt}
+
+칸마다 쓰는 법:
+{rules}
+
+다른 말 없이 JSON 하나만 답합니다: {{"지역": "…", "사업 내용": "…", "준비할 것": "…", "내 조건": "…"}}'''
+NO_PROFILE = '내 정보: 비어 있음. 내 조건은 "가능"이라 쓰지 않고 "확인 필요 — " 뒤에 공고문의 핵심 신청 자격을 적습니다.'
+
+
+def _heading(line: str) -> str | None:
+    """부분 제목 줄이면 제목 글, 아니면 None."""
+    stripped = line.strip()
+    if not (stripped.startswith('#') or (len(stripped) > 4 and stripped.startswith('**') and stripped.endswith('**'))):
+        return None
+    found = tasks._SECTION.match(stripped)
+    return found.group(1).strip('* ') if found else None
+
+
+def is_selection(answer: str) -> bool:
+    """에이전트가 고른 글인가: 공고 표가 없고, 부분 제목 아래 "- [n]" 줄이 있다."""
+    lines = (answer or '').split('\n')
+    if tasks.tally(answer) and any(_PICK.match(line) for line in lines):
+        return not any(tasks._TABLE_RULE.match(line) for line in lines)
+    return False
+
+
+def parse(answer: str) -> list[dict[str, Any]]:
+    """고른 글 → 부분들 [{title, key, picks: [(번호, 찾던 이유)], text: [그 밖의 줄]}]. 첫 제목 앞의 글은 버린다."""
+    sections: list[dict[str, Any]] = []
+    for line in (answer or '').split('\n'):
+        title = _heading(line)
+        if title is not None:
+            sections.append({'title': title, 'key': tasks.section_key(title), 'picks': [], 'text': []})
+            continue
+        if not sections:
+            continue
+        pick = _PICK.match(line)
+        if pick and sections[-1]['key']:
+            sections[-1]['picks'].append((int(pick[1]), pick[2].strip()))
+        elif line.strip():
+            sections[-1]['text'].append(line.rstrip())
+    return sections
+
+
+def _notice_key(item: dict[str, Any] | None) -> str:
+    found = tasks._PBLN.search(str((item or {}).get('url') or ''))
+    return found[0] if found else ''
+
+
+def _excerpt_text(excerpt: dict[str, Any]) -> str:
+    shown = {key: value for key, value in excerpt.items() if key not in ('url', 'document_id') and value not in (None, '', [])}
+    return json.dumps(shown, ensure_ascii=False, indent=1)
+
+
+def _from_source(item: dict[str, Any]) -> dict[str, Any]:
+    """발췌가 없는 공고(웹에서 찾은 것 등)는 출처의 제목·사실·소개글로 대신한다."""
+    return {'title': item.get('title'), 'facts': dict((label, text) for label, text in item.get('facts') or [] if isinstance(label, str)),
+            'snippet': item.get('snippet'), 'site': item.get('site')}
+
+
+def _parse_cells(text: str) -> dict[str, str] | None:
+    found = re.search(r'\{.*\}', text or '', re.S)
+    if not found:
+        return None
+    try:
+        data = json.loads(found[0])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    cells = {field: ' '.join(str(data.get(field) or '').replace('|', '/').split()) for field in _FIELDS}
+    return cells if any(cells.values()) else None
+
+
+async def write_cells(llm: Any, excerpt: dict[str, Any], profile: str, topics: list[str], day: str) -> dict[str, str] | None:
+    """공고 하나의 지역·사업 내용·준비할 것·내 조건. JSON 이 아니면 한 번 다시 묻는다. 끝내 못 쓰면 None."""
+    messages = [{'role': 'user', 'content': CELL_PROMPT.format(day=day, topics=', '.join(topics) or '(정하지 않음)', profile=profile or NO_PROFILE,
+                                                              excerpt=_excerpt_text(excerpt), rules=tasks.CELL_RULES)}]
+    for _ in range(2):
+        try:
+            reply = await llm.complete(messages, max_tokens=CELL_TOKENS)
+        except LlmError:
+            return None
+        cells = _parse_cells(reply.get('content') or '')
+        if cells:
+            return cells
+        messages += [{'role': 'assistant', 'content': reply.get('content') or ''},
+                     {'role': 'user', 'content': '다른 말 없이 JSON 하나만 다시 답하세요: {"지역": "…", "사업 내용": "…", "준비할 것": "…", "내 조건": "…"}'}]
+    return None
+
+
+class Prefetch:
+    """공고마다 칸 쓰기(write_cells)와 금액 쓰기(money_one)를 미리, 한꺼번에 lanes(llm)개씩 돌린다.
+    에이전트가 발췌를 받으면(LocalTools.observe → seen) 그 공고들을 바로 시작하고, 보고를 조립할 때(need) 남은 것을 시작해 기다린다."""
+
+    def __init__(self, llm: Any, hub: Any, company: Callable[[], dict[str, Any] | None], topics: list[str], day: str):
+        self.llm, self.hub, self.company, self.topics, self.day = llm, hub, company, list(topics or []), day
+        self.gate = asyncio.Semaphore(lanes(llm))
+        self.excerpts: dict[str, dict[str, Any]] = {}
+        self.cells: dict[str, asyncio.Task] = {}
+        self.money: dict[str, asyncio.Task] = {}
+        self.fetching: list[asyncio.Task] = []
+
+    def profile(self) -> tuple[str, str]:
+        """(모델에 줄 내 정보 글, 기업 형태)."""
+        company = self.company() if callable(self.company) else None
+        return (interests.note(company, self.topics) if company else ''), str((company or {}).get('applicant') or '')
+
+    def seen(self, text: str) -> None:
+        """get_history_requirements 결과 글에서 공고 번호를 읽어 그 공고들의 칸 쓰기를 시작한다(발췌는 줄이지 않은 것을 따로 받는다)."""
+        keys = list(dict.fromkeys(tasks._PBLN.findall(text or '')))
+        if keys and self.llm is not None:
+            self.fetching.append(asyncio.ensure_future(self._fetch(keys)))
+
+    async def _fetch(self, keys: list[str]) -> None:
+        wanted = [key for key in keys if key not in self.excerpts]
+        if wanted:
+            self.excerpts.update(await tasks.notice_excerpts(self.hub, wanted))
+        found = [key for key in keys if key in self.excerpts]
+        # 금액 쓰기(공고문 전체를 읽어 오래 걸린다. 실측 85초)를 먼저 줄 세운다: 칸 쓰기 뒤에 서면 그만큼 끝이 늦어진다(12-09 실측)
+        for key in found:
+            if key not in self.money and tasks.money_ready(self.excerpts[key]):
+                self.money[key] = asyncio.ensure_future(self._money(key, self.excerpts[key]))
+        for key in found:
+            if key not in self.cells:
+                self.cells[key] = asyncio.ensure_future(self._cells(self.excerpts[key]))
+
+    async def _cells(self, excerpt: dict[str, Any]) -> dict[str, str] | None:
+        async with self.gate:
+            return await write_cells(self.llm, excerpt, self.profile()[0], self.topics, self.day)
+
+    async def _money(self, key: str, excerpt: dict[str, Any]) -> dict[str, str] | None:
+        async with self.gate:
+            return await tasks.money_one(self.llm, self.hub, key, excerpt, self.profile()[1])
+
+    async def need(self, keys: list[str], extra: dict[str, dict[str, Any]], timeout: float = BUILD_TIMEOUT) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+        """keys(기업마당 공고)와 extra(번호 → 발췌 대신 쓸 출처 글)의 칸을 기다린다. 고르지 않은 공고의 미리 쓰기는 멈춘다.
+        (공고 → 칸, 공고 → 금액)."""
+        if self.fetching:
+            await asyncio.gather(*self.fetching, return_exceptions=True)
+        if self.llm is not None:
+            await self._fetch(keys)
+        for key, task in [*self.cells.items(), *self.money.items()]:
+            if key not in keys:
+                task.cancel()
+        for name, excerpt in extra.items():
+            if name not in self.cells and self.llm is not None:
+                self.cells[name] = asyncio.ensure_future(self._cells(excerpt))
+        waiting = [task for name, task in [*self.cells.items(), *self.money.items()] if name in keys or name in extra]
+        if waiting:
+            await asyncio.wait(waiting, timeout=timeout)
+
+        def done(table: dict[str, asyncio.Task]) -> dict[str, dict[str, str]]:
+            return {name: task.result() for name, task in table.items()
+                    if task.done() and not task.cancelled() and task.exception() is None and task.result()}
+        for task in waiting:
+            if not task.done():
+                task.cancel()
+        return done(self.cells), done(self.money)
+
+
+def _row(item: dict[str, Any], number: int, excerpt: dict[str, Any] | None, cells: dict[str, str] | None, reason: str | None) -> str:
+    cells = cells or {}
+    facts = {label: text for label, text in item.get('facts') or [] if isinstance(label, str)}
+    place = cells.get('지역') or str((excerpt or {}).get('region') or facts.get('지역') or '')
+    place = '전국' if not place or '지정 없음' in place else place
+    due = str((excerpt or {}).get('application_end') or tasks.source_window(item)[1] or '상시')
+    title = ' '.join(str(item.get('title') or '').replace('|', '/').split())
+    row = [f'{title} [{number}]', place, due, cells.get('사업 내용') or UNKNOWN, UNKNOWN, cells.get('준비할 것') or UNKNOWN,
+           cells.get('내 조건') or UNKNOWN_VERDICT]
+    if reason is not None:
+        row.append(' '.join(reason.replace('|', '/').split()) or '-')
+    return '| ' + ' | '.join(row) + ' |'
+
+
+def summary(text: str) -> str:
+    """요점 줄: 부분마다 실은 공고 수(표의 줄 + 그 밖에 N건)."""
+    counts = tasks.tally(text)
+    parts = [f'{title} {counts[key]}건' for key, title in tasks.SECTIONS if counts.get(key)]
+    return ' · '.join(parts) if parts else '오늘 실을 공고 없음'
+
+
+async def build(answer: str, sources: list[dict[str, Any]], local: Any, day: str, llm: Any,
+                topics: list[str] | None = None) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
+    """고른 글 → 데일리 보고(요점 줄 + 부분마다 공고 표). (보고, 공고 → 발췌, 공고 → 금액)을 돌려준다(tasks.fix_report 가 이어서 검사한다).
+    local.chores 가 False 면(맡아 둔 다른 일도, 준비 중인 것도 없다) 공고가 아닌 부분(챙길 일)은 싣지 않는다
+    (12-09 실측: 챙길 것이 없는데 뺀 공고에 대한 설명을 챙길 일에 적었다)."""
+    items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
+    prefetch = getattr(local, 'prefetch', None)
+    if not isinstance(prefetch, Prefetch):
+        company = getattr(local, 'profile', None)
+        prefetch = Prefetch(llm, getattr(local, 'hub', None), company if callable(company) else (lambda: None), topics or [], day)
+    sections = parse(answer)
+    used: set[str] = set()
+    for section in sections:                             # 한 공고는 한 부분에만(먼저 나온 곳), 없는 번호는 버린다
+        kept = []
+        for number, reason in section['picks']:
+            item = items.get(number)
+            name = _notice_key(item) or f'n{number}'
+            if item is None or name in used:
+                continue
+            used.add(name)
+            kept.append((number, reason))
+        section['picks'] = kept
+    shown = [number for section in sections for number, _ in section['picks'][:ROWS_PER_SECTION]]
+    keys = [key for key in (_notice_key(items[number]) for number in shown) if key]
+    extra = {f'n{number}': _from_source(items[number]) for number in shown if not _notice_key(items[number])}
+    cells, money = await prefetch.need(keys, extra)
+    out: list[str] = []
+    for section in sections:
+        out += ['', f'**{section["title"]}**', '']
+        if not section['key']:                           # 챙길 일 등: 모델이 쓴 글 그대로
+            if getattr(local, 'chores', None) is False:
+                out[-3:] = []
+                continue
+            out += section['text'] or ['없음']
+            continue
+        if not section['picks']:
+            out.append('없음')
+            continue
+        talk = section['key'] == '대화'
+        header = tasks.NOTICE_HEADER + (' 찾던 이유 |' if talk else '')
+        out += [header, '|' + '---|' * (len(tasks.NOTICE_COLUMNS) + (1 if talk else 0))]
+        for number, reason in section['picks'][:ROWS_PER_SECTION]:
+            item = items[number]
+            key = _notice_key(item)
+            out.append(_row(item, number, prefetch.excerpts.get(key), cells.get(key or f'n{number}'), reason if talk else None))
+        rest = [number for number, _ in section['picks'][ROWS_PER_SECTION:]]
+        if rest:
+            out.append(f'그 밖에 {len(rest)}건: ' + ' '.join(f'[{number}]' for number in rest))
+    body = '\n'.join(out).strip()
+    return f'{summary(body)}\n\n{body}', dict(prefetch.excerpts), money
+
+
+__all__ = ['ROWS_PER_SECTION', 'Prefetch', 'build', 'is_selection', 'parse', 'summary', 'write_cells']

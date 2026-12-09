@@ -28,6 +28,8 @@
 .qchip.soft[aria-pressed="true"] { background: var(--sunken); border-color: var(--ink-3); color: var(--ink); }
 .qchip:disabled { opacity: .4; }
 .qsub { margin-top: 10px; padding: 12px; border-radius: 12px; background: var(--sunken); }
+.qsubhead { margin: 0 0 8px; font-size: 13px; color: var(--ink-3); }
+.qsub + .qsub { margin-top: 8px; }
 .qsub .qchip, .qgroup .qchip { height: 32px; padding: 0 12px; font-size: 14px; }
 .qinline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .qinput { height: 40px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); outline: none; font-size: 15px; color: var(--ink); }

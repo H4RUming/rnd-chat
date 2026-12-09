@@ -29,7 +29,7 @@ from typing import Any
 MAX_UPLOAD = 15 * 1024 * 1024
 MAX_PAGES_SHOWN = 8            # 모델에 그림으로 보이는 쪽 수
 MAX_PREVIEW_PAGES = 60         # 화면의 미리보기에서 넘겨 볼 수 있는 쪽 수
-MAX_PDF_TEXT = 40000           # 모델에 넘기는 추출 글의 상한(글자)
+MAX_PDF_TEXT = 200000          # 모델에 넘기는 추출 글의 상한(글자)
 PER_USER_FILES, PER_USER_BYTES = 200, 300 * 1024 * 1024
 MIME = {'pdf': 'application/pdf', 'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

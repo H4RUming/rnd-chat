@@ -7,10 +7,13 @@
   // 이미 로그인돼 있으면 이 화면을 보일 까닭이 없다: 가려던 곳으로 보낸다. 메일의 링크처럼 다른 사이트에서 넘어온 첫 요청에는
   // 브라우저가 세션 쿠키를 싣지 않아 로그인돼 있어도 여기로 오는데, 이 화면에서 보내는 요청에는 쿠키가 실린다.
   const ONWARD = {accounts: '/?view=accounts', profile: '/?profile=1'};      // 메일의 "검토하러 가기" · "회사 정보 고르기"
-  const wanted = new URLSearchParams(location.search).get('next'), onward = Object.hasOwn(ONWARD, wanted) ? wanted : '';
+  const wanted = new URLSearchParams(location.search).get('next') || '';
+  const daily = /^daily-(20\d{2}-\d{2}-\d{2})$/.exec(wanted);      // 메일의 "전체 목록 보기"
+  const onward = Object.hasOwn(ONWARD, wanted) || daily ? wanted : '';
+  const target = daily ? `/daily/${daily[1]}` : onward ? ONWARD[onward] : '/';
   $('next').value = onward;
   fetch('/api/me', {credentials: 'same-origin'}).then((response) => {
-    if (response.ok) location.replace(onward ? ONWARD[onward] : '/');
+    if (response.ok) location.replace(target);
   }).catch(() => { /* 연결이 안 되면 그대로 로그인 화면이다 */ });
   const fields = [[name, $('namehelp')], [password, $('passwordhelp')]];
 
@@ -149,7 +152,7 @@
     $('passkeylabel').textContent = '확인하는 중';
     $('progress').hidden = false;
     await call({step: 'login', token: prepared.token, credential: plain(credential)});
-    location.replace(onward ? '/?view=accounts' : '/');
+    location.replace(target);
   };
 
   // 조건부 표시: 아이디 칸의 자동 채우기 목록에 패스키가 함께 뜬다. 고르면 그대로 들어온다.

@@ -221,10 +221,13 @@ class ReportPromptTests(unittest.TestCase):
     def test_daily_prompt_asks_for_the_seven_notice_columns(self):
         order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
         self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 |')
-        self.assertIn(tasks.NOTICE_HEADER, order)
-        for expected in ('YYYY-MM-DD', 'get_history_requirements', '발췌에 없는 목적·대상·조건은 쓰지 않습니다', '더하거나 월 금액에', '가능 / 확인 필요 / 불가',
-                         '"가능"이라 쓰지 않고', '맨 첫 줄에는 오늘 보고의 요점', '**이번 주 마감**', '**새 공고**', '**지금 신청할 수 있는 공고**'):
+        # 12-09: 에이전트는 고르기만 한다("- [12]"). 표·칸은 코드가 공고마다 따로 쓴다
+        for expected in ('get_history_requirements', '"- [12]"', '표는 쓰지 않습니다', '**이번 주 마감**', '**새 공고**', '**지금 신청할 수 있는 공고**'):
             self.assertIn(expected, order)
+        self.assertNotIn(tasks.NOTICE_HEADER, order)
+        for expected in ('발췌에 없는 목적·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가', '"가능"이라 쓰지 않고'):
+            self.assertIn(expected, tasks.CELL_RULES)
+        self.assertIn('더하거나 월 금액에', tasks.MONEY_PROMPT)
         self.assertNotIn('소관', order)
         self.assertEqual(mailer.notice_columns(tasks.NOTICE_HEADER.strip('|').split('|'))['extra'], [])      # 메일이 칸마다 자리를 안다
 
@@ -432,9 +435,6 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(names, ['나[2]', '라[4]', '가[1]', '다[3]', '마[5]'])        # 같은 날은 쓴 차례, 모르는 줄은 뒤로, 표끼리 섞지 않는다
         self.assertIn('\n\n그 밖에 2건\n\n**새 공고**', ordered)
         self.assertEqual(sorted(ordered.split('\n')), sorted(answer.split('\n')))      # 줄의 글은 그대로
-        order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
-        self.assertIn('최근에 등록된 공고부터', order)
-        self.assertNotIn('마감이 가까운 순으로', order)
 
 
 class MoneyTests(unittest.TestCase):
@@ -571,6 +571,8 @@ class SettleReportTests(unittest.TestCase):
         self.assertIn('| 확인 필요 — 업종 미입력 |', settled)
         quiet = SimpleNamespace(hub=None, profile=lambda: self.COMPANY)                           # 자료 서버가 없어도 보고는 나간다(요약만 근거로)
         self.assertEqual(asyncio.run(tasks.settle_report(answer, [source(1, URL, '제조 공고')], quiet, DAY)), answer)
+        told = answer + '\n**챙길 일**\n\n- 마감이 **12-13(토)**입니다.'                           # 요일은 달력대로(2026-12-13 은 일요일)
+        self.assertTrue(asyncio.run(tasks.settle_report(told, [source(1, URL, '제조 공고')], quiet, DAY)).endswith('- 마감이 **12-13(일)**입니다.'))
 
 
 if __name__ == '__main__':
@@ -599,3 +601,223 @@ class OneSectionTests(unittest.TestCase):
     def test_nothing_changes_without_repeats(self):
         answer = '이번 주 마감 1건\n\n**이번 주 마감**\n\n' + self.HEAD + '| 가[1] | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n'
         self.assertEqual(tasks.one_section_each(answer, [{'n': 1, 'url': 'PBLN_000000000000001'}]), answer)
+
+
+def url_of(number):
+    return f'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_{number:015d}'
+
+
+class HonestDatesAndReasonsTests(unittest.TestCase):
+    def test_weekdays_next_to_dates_follow_the_calendar(self):
+        from datetime import date
+        from chat import conditions
+        today = date(2026, 12, 9)
+        cases = {'마감이 **12-13(토)**으로': '마감이 **12-13(일)**으로', '12월 13일(토요일)': '12월 13일(일요일)',
+                 '2027-01-06(목) 마감': '2027-01-06(수) 마감', '1월 2일 (일)': '1월 2일 (토)', '12/31(목)': '12/31(목)',
+                 '12-13 토': '12-13 토', '2-30(월)': '2-30(월)'}      # 괄호도 '요일'도 없으면, 없는 날짜면 그대로
+        for text, expected in cases.items():
+            self.assertEqual(conditions.fix_weekdays(text, today), expected)
+
+    def test_reason_that_claims_an_earlier_answer_must_match_the_record(self):
+        recent = {'questions': [{'day': '12-05', 'question': '의료영상 AI 분석 SW로 받을 수 있는 실증 지원사업 있어?'}],
+                  'notices': [{'n': 2, 'title': 'A', 'end': '2026-12-31', 'day': '12-05', 'talk': '의료영상 AI'}]}
+        sources = [{'n': n, 'title': t, 'url': f'u{n}'} for n, t in ((2, 'A'), (40, 'B'), (42, 'D'), (41, 'C'))]
+        answer = ('**대화에서 찾던 공고**\n\n| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 | 찾던 이유 |\n|---|---|---|---|---|---|---|---|\n'
+                  '| A [2] | 전국 | 2026-12-31 | x | x | x | x | 12-05 대화 답에 실린 공고 |\n'
+                  '| B [40] | 전국 | 2026-12-31 | x | x | x | x | 12-05 대화 답에 실린 공고 |\n'
+                  '| D [42] | 전국 | 2026-12-31 | x | x | x | x | 12-05 대화에서 안내한 공고 |\n'
+                  '| C [41] | 대구 | 2026-12-31 | x | x | x | x | 12-05 질문과 관련 |')
+        rows = [line.split('|')[-2].strip() for line in tasks.check_reasons(answer, sources, recent).split('\n')[4:]]
+        self.assertEqual(rows, ['12-05 대화 답에 실린 공고',                            # 실제로 실렸다
+                                '12-05 "의료영상 AI 분석 SW로 받을 수 있는 실증 지원사업…" 질문',   # 실리지 않았다: 그날의 질문으로
+                                '12-05 "의료영상 AI 분석 SW로 받을 수 있는 실증 지원사업…" 질문',
+                                '12-05 질문과 관련'])                                   # 답에 실렸다고 하지 않은 이유는 그대로
+
+
+class SummaryLineTests(unittest.TestCase):
+    def test_summary_line_with_another_opening_is_kept_and_its_label_dropped(self):
+        self.assertEqual(tasks.trim_preamble('메모\n오늘 보고 요점: 이번 주 마감 2건 · 새 공고 1건\n\n**이번 주 마감**\n\n없음'),
+                         '이번 주 마감 2건 · 새 공고 1건\n\n**이번 주 마감**\n\n없음')
+        self.assertEqual(tasks.trim_preamble('오늘 접수 시작 1건 · 이번 주 마감 1건\n\n**이번 주 마감**\n\n없음'),
+                         '오늘 접수 시작 1건 · 이번 주 마감 1건\n\n**이번 주 마감**\n\n없음')
+        self.assertEqual(tasks.trim_preamble('분류: [1] [2]\n**이번 주 마감**\n\n없음'), '**이번 주 마감**\n\n없음')     # 건수 없는 메모는 뗀다
+
+
+class RestAndFullListTests(unittest.TestCase):
+    """부분마다 7건까지만 메일에 싣고, 나머지는 "그 밖에 N건: [번호]"로 받아 전체 목록(웹 페이지·엑셀)에 싣는다."""
+    ROW = '| {title} [{n}] | 전국 | 2026-12-20 | 사업 내용 | 공고문 확인 | 사업계획서 | 확인 필요 — 공고문 확인 |'
+    TABLE = '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 |\n|---|---|---|---|---|---|---|'
+
+    def sources(self):
+        return [{'n': n, 'url': url_of(n), 'title': f'공고{n}', 'facts': [['지역', '강원'], ['접수', window]], 'snippet': ''}
+                for n, window in ((1, '2026-11-20 ~ 2026-12-20'), (2, '2026-11-25 ~ 2026-12-24'), (3, '2026-11-01 ~ 2026-11-30'),
+                                  (4, '2026-12-10 ~ 2026-12-31'), (5, '2026-11-28 ~ 2026-12-28'))]
+
+    def report(self, rest):
+        return '\n'.join(['지금 신청 가능 3건', '', '**지금 신청할 수 있는 공고**', self.TABLE, self.ROW.format(title='공고1', n=1), rest])
+
+    def test_rest_line_keeps_only_cited_open_notices_not_already_shown_and_counts_them(self):
+        fixed = tasks.fix_rest(self.report('그 밖에 9건: [1] [2] [3] [5] [77] [2]'), self.sources(), DAY)
+        self.assertIn('그 밖에 2건: [2] [5]', fixed)                 # 1은 표에 있음, 3은 마감, 77은 출처 아님, 2는 거듭
+        self.assertTrue(fixed.startswith('지금 신청 가능 3건'))          # 표 1 + 나머지 2
+        self.assertEqual(tasks.tally(fixed)['접수 중'], 3)
+
+    def test_a_rest_count_without_numbers_is_dropped(self):
+        fixed = tasks.fix_rest(self.report('그 밖에 12건'), self.sources(), DAY)
+        self.assertNotIn('그 밖에', fixed)
+        self.assertTrue(fixed.startswith('지금 신청 가능 1건'))
+
+    def test_expand_turns_the_rest_into_rows_of_the_table_above_from_source_facts(self):
+        full = tasks.expand(self.report('그 밖에 2건: [2] [5]'), self.sources())
+        self.assertNotIn('그 밖에', full)
+        rows = [line for line in full.split('\n') if line.startswith('| 공고')][1:]
+        self.assertEqual(rows[1:], ['| 공고2 [2] | 강원 | 2026-12-24 |  |  |  |  |', '| 공고5 [5] | 강원 | 2026-12-28 |  |  |  |  |'])
+        self.assertEqual(tasks.tally(full)['접수 중'], 3)
+
+    def test_mail_text_shows_only_the_count(self):
+        self.assertIn('\n그 밖에 2건', tasks.mail_text(self.report('그 밖에 2건: [2] [5]')))
+        self.assertNotIn('[5]', tasks.mail_text(self.report('그 밖에 2건: [2] [5]')))
+
+    def test_full_rows_carry_section_dates_and_address(self):
+        rows = tasks.full_rows(self.report('그 밖에 1건: [5]'), self.sources())
+        self.assertEqual([row[:5] for row in rows], [['지금 신청할 수 있는 공고', '공고1', '전국', '2026-11-20', '2026-12-20'],
+                                                     ['지금 신청할 수 있는 공고', '공고5', '강원', '2026-11-28', '2026-12-28']])
+        self.assertEqual(rows[1][-1], url_of(5))
+        self.assertEqual(len(rows[0]), len(tasks.REST_COLUMNS))
+
+    def test_notices_not_open_yet_move_from_open_now_to_upcoming(self):
+        answer = '\n'.join(['지금 신청 가능 2건', '', '**지금 신청할 수 있는 공고**', self.TABLE, self.ROW.format(title='공고1', n=1),
+                            self.ROW.format(title='공고4', n=4), '', '**챙길 일**', '없음'])
+        moved = tasks.move_upcoming(answer, self.sources(), DAY)
+        self.assertTrue(moved.startswith('지금 신청 가능 1건'))
+        before, _, after = moved.partition('**접수 예정**')
+        self.assertIn('공고1 [1]', before)
+        self.assertNotIn('공고4', before)
+        self.assertIn('공고4 [4]', after.partition('**챙길 일**')[0])
+        self.assertEqual(tasks.tally(moved), {'접수 중': 1, '예정': 1})
+        only = answer.replace(self.ROW.format(title='공고1', n=1) + '\n', '')
+        self.assertIn('**지금 신청할 수 있는 공고**\n없음', tasks.move_upcoming(only, self.sources(), DAY))
+
+    def test_sections_are_recognised(self):
+        self.assertEqual([tasks.section_key(title) for title, in [('대화에서 찾던 공고',), ('접수 예정',), ('이번 주 마감',), ('새 공고',),
+                                                                    ('지금 신청할 수 있는 공고',), ('챙길 일',)]],
+                         ['대화', '예정', '마감', '새 공고', '접수 중', ''])
+
+    def test_mail_shows_start_date_for_upcoming_and_a_full_list_button(self):
+        answer = '\n'.join(['접수 예정 1건', '', '**접수 예정**', self.TABLE, self.ROW.format(title='공고4', n=4), '그 밖에 2건'])
+        page, plain = mailer.render(answer, self.sources(), '제목', 'https://app', day=DAY, kind=mailer.DAILY, full='https://app/daily/2026-12-01')
+        self.assertIn('12월 10일 접수 시작', page)
+        self.assertIn('접수 예정 <b', page)
+        self.assertIn('href="https://app/daily/2026-12-01"', page)
+        self.assertIn('전체 목록 보기: https://app/daily/2026-12-01', plain)
+
+    def test_daily_prompt_lists_recent_questions_and_notices_and_the_new_sections(self):
+        text = tasks.daily_instruction({'title': '데일리 보고', 'topics': ['AI']}, DAY, recent={
+            'questions': [{'day': '11-28', 'question': '의료영상 AI 실증 사업 있어?'}],
+            'notices': [{'n': 7, 'title': '의료 AI 실증', 'end': '2026-12-20', 'day': '11-28', 'talk': '의료영상 AI'}]})
+        self.assertIn('- (11-28) 의료영상 AI 실증 사업 있어?', text)
+        self.assertIn('- [7] 의료 AI 실증 · 마감 2026-12-20 · 11-28 대화 "의료영상 AI"', text)
+        for name in ('**대화에서 찾던 공고**', '**접수 예정**', '찾던 이유', '앞의 7건은 메일 표에'):
+            self.assertIn(name, text)
+
+    def test_message_attaches_the_full_list(self):
+        letter = mailer.message(mailer.Mail(username='bot@example.org', password='x'), 'kim@example.org', '제목', '<p>글</p>', '글',
+                                [('전체 목록.xlsx', b'PK')])
+        names = [part.get_filename() for part in letter.iter_attachments()]
+        self.assertEqual(names, ['전체 목록.xlsx'])
+
+    def test_reasons_naming_days_not_in_the_talk_record_are_cleared_and_known_notices_get_one(self):
+        table = ('**대화에서 찾던 공고**\n| 공고명 | 지역 | 신청 마감 | 내 조건 | 찾던 이유 |\n|---|---|---|---|---|\n'
+                 '| 공고1 [1] | 전국 | 2026-12-20 | 가능 — 충족 | 11-20 \'드론\' 질문 |\n| 공고2 [2] | 전국 | 2026-12-24 | 가능 — 충족 | 11-28 \'의료 AI\' 질문 |\n'
+                 '| 공고5 [5] | 전국 | 2026-12-28 | 가능 — 충족 |  |')
+        recent = {'questions': [{'day': '11-28', 'question': '의료 AI?'}], 'notices': [{'n': 1, 'title': '공고1', 'day': '11-27'}]}
+        rows = [line for line in tasks.check_reasons(table, self.sources(), recent).split('\n') if line.startswith('| 공고')][1:]
+        self.assertEqual([tasks._cells(row)[-1] for row in rows], ['11-27 대화 답에 실린 공고', "11-28 '의료 AI' 질문", ''])
+
+    def test_money_items_with_chinese_characters_not_in_the_notice_are_dropped(self):
+        backing = '제품고도화 10,000천원 이내/건(기업부담금 10%) 사업화연계 직접지원/건(기업부담금 없음)'
+        cell = '제품고도화 10,000천원 이내/건(기업부담금 10%) · 사업화연계是直接지원/건(기업부담금 없음)'
+        self.assertEqual(tasks.checked_money(cell, backing, whole=True), '제품고도화 10,000천원 이내/건(기업부담금 10%)')
+
+
+class RemainingErrorsTests(unittest.TestCase):
+    """12-09 xhigh 실측에서 남은 오류: 빠진 부분, 남은 불가 줄, 내 정보에 없는 요건으로 불가, 시작 전인데 "도래한"."""
+    RULE = '|' + '---|' * len(tasks.NOTICE_COLUMNS)
+
+    def row(self, name, verdict):
+        return f'| {name} | 전국 | 2026-12-31 | 내용. | 공고문 확인 | 공고문 확인 | {verdict} |'
+
+    def test_missing_required_sections_are_found(self):
+        report = '\n'.join(['이번 주 마감 1건', '', '**이번 주 마감**', '', tasks.NOTICE_HEADER, self.RULE, self.row('가[1]', '가능 — 전국'),
+                            '', '**새 공고**', '', '없음', '', '**접수 예정**', '', '없음'])
+        self.assertEqual(tasks.missing_sections(report), ['지금 신청할 수 있는 공고'])
+        self.assertEqual(tasks.missing_sections(report.replace('**접수 예정**', '**지금 신청 가능한 공고**\n\n없음\n\n**접수 예정**')), [])
+        self.assertEqual(tasks.missing_sections('공고 없음'), [])
+        self.assertIn('"지금 신청할 수 있는 공고"', tasks.sections_note(['지금 신청할 수 있는 공고']))
+        self.assertTrue(tasks.is_daily_order(tasks.daily_instruction({'title': 'x', 'what': 'x'}, '2026-12-09')))
+        self.assertFalse(tasks.is_daily_order('의료 AI 공고 찾아줘'))
+
+    def test_impossible_rows_are_dropped_and_counts_rewritten(self):
+        report = '\n'.join(['새 공고 2건 · 접수 예정 1건', '', '**새 공고**', '', tasks.NOTICE_HEADER, self.RULE,
+                            self.row('가[1]', '가능 — 전국'), self.row('나[2]', '**불가** — 창원 소재만'),
+                            '', '**접수 예정**', '', tasks.NOTICE_HEADER, self.RULE, self.row('다[3]', '불가 — 로봇기업 대상')])
+        fixed = tasks.drop_impossible(report)
+        self.assertNotIn('나[2]', fixed)
+        self.assertNotIn('다[3]', fixed)
+        self.assertIn('가[1]', fixed)
+        self.assertTrue(fixed.startswith('새 공고 1건 · 접수 예정 0건'))
+        self.assertIn('**접수 예정**\n\n없음', fixed)
+        self.assertEqual(tasks.drop_impossible(report.replace('불가', '확인 필요')), report.replace('불가', '확인 필요'))
+
+    def test_impossible_on_facts_the_profile_cannot_hold_becomes_check_needed(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05',
+                                           'industry': '정보통신업(SW)', 'product': 'AI 기반 의료영상 분석 SW', 'certs': ['벤처기업']}, strict=False)
+        table = '\n'.join(['| 신청 자격 | 내 조건 |', '|---|---|',
+                           '| 의료기기 품목허가 보유 기업 | 불가 — 보유 인증이 벤처기업뿐이라 의료기기 허가 서류 미비 |',
+                           '| 공공기관 납품 실적 보유 | 불가 — 공공기관 납품 실적이 없어 신청 불가 |',
+                           '| 창원 소재 기업 | 불가 — 창원 관내 본사 없음, 소재지 대구 |',
+                           '| 로봇기업 | 불가 — 로봇기업 대상, 주력 제품이 로봇 분야가 아님 |',
+                           '| 제조업 | 불가 — 상시근로자 미입력 |'])
+        fixed = interests.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')
+        self.assertTrue(fixed[2].endswith('| 확인 필요 — 의료기기 허가 보유 여부 |'))
+        self.assertTrue(fixed[3].endswith('| 확인 필요 — 공공기관 납품 실적 보유 여부 |'))
+        self.assertIn('| 불가 — 창원', fixed[4])
+        self.assertIn('| 불가 — 로봇기업', fixed[5])
+        self.assertTrue(fixed[6].endswith('| 확인 필요 — 상시근로자 미입력 |'))
+
+    def test_not_started_notice_is_not_called_arrived(self):
+        from chat import conditions
+        today = date(2026, 12, 9)
+        text = '접수 시작일이 도래한 공고는 가 사업(접수 12월 17일~1월 6일)뿐이고[2], 나머지는 없습니다.'
+        self.assertEqual(conditions.fix_start_words(text, today), '접수 시작을 앞둔 공고는 가 사업(접수 12월 17일~1월 6일)뿐이고[2], 나머지는 없습니다.')
+        started = '접수 시작일이 도래한 공고는 가 사업(12월 1일~12월 20일)입니다.\n| 표 | 2.5 |'
+        self.assertEqual(conditions.fix_start_words(started, today), started)
+
+
+class StaleCertTests(unittest.TestCase):
+    def test_missing_lab_claim_with_certs_filled_is_rewritten_keeping_the_condition(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05',
+                                           'industry': '정보통신업(SW)', 'product': 'AI 기반 의료영상 분석 SW', 'certs': ['벤처기업']}, strict=False)
+        written = '확인 필요 — 주관기업은 기업부설연구소 보유 법인사업자, 보유 여부 미입력'
+        table = f'| 신청 자격 | 내 조건 |\n|---|---|\n| 기업부설연구소 보유 법인 | {written} |'
+        coded = interests.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[-2].strip()
+        self.assertEqual(coded, '확인 필요 — 인증·보유(벤처기업) 대조')
+        self.assertEqual(tasks.enrich_reason(written, coded), '확인 필요 — 주관기업은 기업부설연구소 보유 법인사업자, 인증·보유(벤처기업) 대조')
+
+
+class AgeAndPlaceTests(unittest.TestCase):
+    def test_impossible_for_region_is_kept_even_when_age_is_met(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05'}, strict=False)
+        table = '| 공고명 | 내 조건 |\n|---|---|\n| 가 | 불가 — 창원 소재·창업 7년 이내 기업만, 대구 소재 |\n| 나 | 불가 — 창업 3년 이내 기업만 |'
+        fixed = interests.fix_judgements(table, ['leader'], company, date(2026, 12, 9))[0].split('\n')
+        self.assertIn('| 불가 — 창원 소재', fixed[2])
+        self.assertTrue(fixed[3].endswith('| 불가 — 창업 3년 이내 기업만 |'))          # 업력 5년 7개월: 불가가 맞다
+
+
+class RecountTotalTests(unittest.TestCase):
+    def test_table_total_in_summary_is_recounted(self):
+        rule = '|' + '---|' * len(tasks.NOTICE_COLUMNS)
+        row = lambda name, verdict: f'| {name} | 전국 | 2026-12-31 | 내용. | 공고문 확인 | 공고문 확인 | {verdict} |'
+        report = '\n'.join(['새 공고 2건 · 접수 예정 1건, 표에 총 3건.', '', '**새 공고**', '', tasks.NOTICE_HEADER, rule, row('가[1]', '가능 — 전국'),
+                            row('나[2]', '불가 — 창원 소재만'), '', '**접수 예정**', '', tasks.NOTICE_HEADER, rule, row('다[3]', '가능 — 전국')])
+        self.assertTrue(tasks.drop_impossible(report).startswith('새 공고 1건 · 접수 예정 1건, 표에 총 2건.'))

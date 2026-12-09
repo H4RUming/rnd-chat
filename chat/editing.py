@@ -27,7 +27,7 @@ from docx.text.paragraph import Paragraph
 
 EDITABLE = ('hwp', 'hwpx', 'docx')
 MAX_EDITS, MAX_TEXT, MAX_LINES = 400, 4000, 60
-OUTLINE_CHARS = 14000            # 모델에 한 번에 보여 주는 개요의 상한(글자)
+OUTLINE_CHARS = 60000            # 모델에 한 번에 보여 주는 개요의 상한(글자)
 CELL_CHARS = 60                  # 개요에서 칸·문단 하나를 보여 주는 길이
 _ILLEGAL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 OPS = ('set_cell', 'replace_text', 'set_paragraph', 'add_paragraphs', 'add_row', 'fill_field')

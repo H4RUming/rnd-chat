@@ -13,13 +13,13 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
-from .llm import LlmError
+from .llm import LlmError, lanes
 from .tools import ToolResult
 
 NAME = 'review_all'
 SEARCH_TOOLS = ('search_notices', 'search_history', 'search_projects', 'search_results', 'search_reports')
 PAGE = 100                       # 검색 도구가 한 번에 주는 최대 건수
-BATCH_CHARS = 30000              # 한 번에 모델에 보여 고르게 하는 목록의 크기
+BATCH_CHARS = 120000             # 한 번에 모델에 보여 고르게 하는 목록의 크기
 MAX_RETURNED = 150               # 대화로 돌려주는 맞는 자료의 수(그보다 많으면 건수만 알린다)
 _KEYS = ('title', 'notice_id', 'project_number', 'result_id', 'report_id', 'url', 'project_url', 'year', 'category', 'region', 'ministry', 'agency',
          'implementing_agency', 'organization', 'program', 'manager', 'application_start', 'application_end', 'posted_at', 'status',
@@ -197,7 +197,7 @@ async def review_all(llm: Any, hub: Any, arguments: dict[str, Any], max_items: i
     if tool not in SEARCH_TOOLS or not isinstance(search, dict) or not criteria:
         return ToolResult(f'tool 은 {", ".join(SEARCH_TOOLS)} 중 하나, arguments 는 그 도구의 인자(객체), criteria 는 남길 자료의 조건이어야 합니다.', is_error=True)
     search = {key: value for key, value in search.items() if key not in ('limit', 'offset')}
-    started, gate = time.monotonic(), asyncio.Semaphore(2)
+    started, gate = time.monotonic(), asyncio.Semaphore(lanes(llm))
     kept: list[tuple[int, dict[str, Any]]] = []          # (검색 순서, 자료)
     unscreened = 0
 
@@ -208,7 +208,7 @@ async def review_all(llm: Any, hub: Any, arguments: dict[str, Any], max_items: i
             try:
                 reply = await llm.complete([{'role': 'system', 'content': _JUDGE},
                                             {'role': 'user', 'content': f'조건: {criteria}\n\n자료 {len(batch)}건:\n{listing}'}],
-                                           thinking=False, max_tokens=2000)
+                                           max_tokens=4000)
                 picked = _picked(reply['content'], len(batch))
             except LlmError:
                 picked = None

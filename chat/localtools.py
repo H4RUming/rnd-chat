@@ -269,7 +269,11 @@ class LocalTools:
         return SPECS + export + [spec for entry in self.extras for spec in entry.specs()]
 
     def observe(self, name: str, arguments: dict[str, Any], text: str, is_error: bool) -> tuple[str, dict[str, Any]]:
-        """자료 서버의 결과에서 출처를 등록한다. (번호를 넣은 결과 글, 화면용 요약)"""
+        """자료 서버의 결과에서 출처를 등록한다. (번호를 넣은 결과 글, 화면용 요약)
+        데일리 보고를 쓰는 중이면(prefetch) 발췌를 받은 공고들의 칸 쓰기를 바로 시작한다(rows.Prefetch)."""
+        prefetch = getattr(self, 'prefetch', None)
+        if prefetch is not None and name == REQUIREMENTS and not is_error:
+            prefetch.seen(text)
         return self.sources.observe(name, arguments, text, is_error)
 
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult | None:

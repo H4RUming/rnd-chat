@@ -68,7 +68,7 @@ async def interests(llm: Any, questions: list[dict[str, str]], previous: list[di
         before += '사용자가 뺀 주제:\n' + json.dumps(list(muted), ensure_ascii=False) + '\n\n'
     try:
         reply = await llm.complete([{'role': 'system', 'content': _PROFILE.format(limit=limit)},
-                                    {'role': 'user', 'content': f'{before}질문 목록(최근 것부터):\n{listing}'}], thinking=False, max_tokens=1500)
+                                    {'role': 'user', 'content': f'{before}질문 목록(최근 것부터):\n{listing}'}], max_tokens=1500)
     except LlmError:
         return _clean(previous, limit)
     found = re.search(r'\[.*\]', reply['content'] or '', re.S)

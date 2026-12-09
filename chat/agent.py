@@ -12,7 +12,7 @@ import re
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
-from . import interests, matching, sources as sourcing, sweep
+from . import conditions, interests, matching, sources as sourcing, sweep, tasks
 from .llm import Client, LlmError
 from .settings import Agent as Limits
 from .tools import Hub, ToolResult, parse_arguments
@@ -192,6 +192,9 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     reminded = False                                    # 일부만 보고 답하려 해서 끝까지 확인하라고 한 번 돌려보냈는지
     asked = False                                       # "확인 필요" 판정을 질문 카드 없이 내려 해서 한 번 돌려보냈는지
     closed_told = False                                 # 마감된 공고까지 물었는데 접수 중 공고만 찾고 답하려 해서 한 번 돌려보냈는지
+    status_told = False                                 # 고른 상태(접수 중·예정·마감)가 아닌 공고를 싣고 조건을 적용했다고 해서 한 번 돌려보냈는지
+    open_told = False                                   # 마감됐거나 접수 시작 전인 공고를 "접수 중"이라 적어 한 번 돌려보냈는지
+    sections_told = False                               # 데일리 보고에 꼭 둘 부분(이번 주 마감·새 공고·지금 신청할 수 있는 공고·접수 예정)이 빠져 한 번 돌려보냈는지
     web_refused = 0                                     # 그래서 실행하지 않은 웹 검색 수
     web_log: list[set[str]] = []                        # 이번 질문에서 실제로 한 웹 검색(검색어의 낱말들)
     called: set[str] = set()                            # 이번 질문에서 부른 도구(review_all 이면 그것이 다시 부른 도구까지)
@@ -203,8 +206,8 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     excerpted = False                                   # 이번 질문에서 공고문 발췌(get_history_requirements)를 받았는지
     barren: dict[tuple[str, str], tuple[int, set[str]]] = {}      # 검색 조건 → (새 자료 없이 끝난 횟수, 그때 쓴 낱말들): 낱말만 바꿔 되풀이하는 검색
     names = {spec['function']['name'] for spec in tools or []}
-    # 속생각은 무엇을 어떻게 찾을지 정하는 앞 단계에서만 쓴다. 검색 결과 수만 자를 받은 뒤에도 켜 두면 답 하나에
-    # 몇 분이 걸린다(실측: 속생각 3만 7천 토큰, 5분). 결과를 읽고 정리하는 단계는 생각 없이도 차이가 없었다.
+    # 속생각을 몇 단계까지 쓸지는 thinking_steps(0 = 모든 단계). 옛 모델에서는 모든 단계에 켜면 답 하나에 5분이 걸려 앞 단계만 썼다.
+    # 2026-12-09 모델 교체(빠른 Qwen4) 뒤로는 모든 단계에서 xhigh 로 생각한다(속생각 길이는 [llm] thinking_budget 으로 묶는다).
     thinks = getattr(getattr(llm, 'settings', None), 'thinking', '') == 'on'
     window = int(getattr(getattr(llm, 'settings', None), 'context_window', 0) or CONTEXT_WINDOW)
     meter = {'peak': 0, 'last': 0, 'chars': 0, 'compressed': 0}      # last: 마지막 요청이 읽은 토큰 수, chars: 그때 대화의 글자 수
@@ -299,7 +302,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
         await emit({'type': 'stage', 'stage': 'reviewing'})      # 글이 다 나온 뒤에도 몇 초 더 걸린다: 화면에 "답 확인하는 중"
         try:
             fixed = await ask(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': request}],
-                              thinking=False, max_tokens=500)
+                              max_tokens=500)
         except LlmError:
             return text
         line = ' '.join((fixed['content'] or '').split())
@@ -319,23 +322,25 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
         await emit({'type': 'stage', 'stage': 'reviewing'})      # 표를 공고문과 다시 대조한다(실측 25초 안팎)
         try:
             reply = await ask(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': RECHECK}],
-                              thinking=False, max_tokens=8000)
+                              max_tokens=8000)
         except LlmError:
             return text
         return _replace_rows(text, reply['content'] or '')
 
     async def settle(text: str) -> str:
         """답을 내보내기 전에 기계적으로 가릴 수 있는 어긋남을 고친다: 깨진 연락처, 표에서 빠진 조건, 본문과 다른 첫 문장."""
-        text = _relabel(_fix_addresses(await recheck(text), messages), getattr(local, 'sources', None))
+        text = _relabel(_fix_addresses(await recheck(_drop_opener(text)), messages), getattr(local, 'sources', None))
         # 내 정보에서 비어 있는 항목에 기대는 줄을 "가능"이라 적었으면 "확인 필요 — ○○ 미입력"으로(모르는 사실로 가능이라 하지 않는다)
         text, _ = interests.fix_judgements(text, *interests.profile_state(local))
         text, closed = _fix_status(text, getattr(local, 'sources', None))
+        text, dropped = _drop_off_status(text, getattr(local, 'sources', None), getattr(local, 'status', None), date.today(), question)
+        closed += dropped
         if closed:
             head = next((line for line in text.split('\n') if line.strip()), '')
-            if _OPEN.search(head):
+            if dropped or _OPEN.search(head):
                 text = await first_line(text, (
-                    f'방금 답의 표·목록에서 {closed}개 줄은 접수 마감일이 오늘보다 앞선 공고인데 "접수 중"이라 적혀 있어 "마감"으로 바로잡았습니다. '
-                    '첫 문장의 접수 중·마감 건수를 바로잡은 본문과 맞게 고쳐, 그 한 문장만 다시 쓰세요. 다른 말은 쓰지 않습니다.'),
+                    f'방금 답의 표·목록에서 {closed}개 줄은 실제 접수 상태와 다르게 적혀 있었거나 고른 상태 조건에 맞지 않아 '
+                    '바로잡거나 뺐습니다. 첫 문장의 상태별 건수를 바로잡은 본문과 맞게 고쳐, 그 한 문장만 다시 쓰세요. 다른 말은 쓰지 않습니다.'),
                     lambda line, rest: True)
         reasons = _reason_gap(text)
         if reasons:
@@ -367,7 +372,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
 
     def finish(text: str) -> str:
         """내보내기 직전: 대화 기록용 내부 표기를 지우고, 파일에 관한 말이 이번 차례에 실제로 일어난 일과 맞는지 기계적으로 바로잡는다."""
-        return _fix_file_claims(strip_markers(text), made, failures, exported)
+        return conditions.fix_start_words(conditions.fix_weekdays(_fix_file_claims(strip_markers(text), made, failures, exported), date.today()), date.today())
 
     def outcome(answer: str, steps: int, stopped: str) -> Outcome:
         limit = '' if stopped != 'max_steps' else 'turn_prompt_tokens' if capped else 'context' if squeezed else 'max_steps'
@@ -387,10 +392,15 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
         how = mode(step)
         reply = await ask(messages, tools, **stream, **how)
         empty = not reply['tool_calls'] and not reply['content'].strip()
-        if how.get('thinking') is not False and (empty or (reply['finish_reason'] == 'length' and 'max_tokens' in how)):
-            # 생각하는 모델이 속으로만 따져 보다 끝났거나(빈 답), 생각에 길이를 다 썼다: 생각을 끄고 한 번 더 묻는다
+        if how.get('thinking') is not False and 'max_tokens' in how and reply['finish_reason'] == 'length':
+            # (thinking_steps 를 따로 정한 옛 설정만) 생각에 길이를 다 썼다: 생각을 끄고 한 번 더 묻는다
             await emit({'type': 'reset'})
             reply = await ask(messages, tools, **stream, thinking=False)
+        elif empty:
+            # 속으로만 따져 보다 빈 답으로 끝났다. 생각을 끄면 앞서 찾은 것을 놓치므로(12-09 사용자: 생각 없이는 기억력이 없는 수준)
+            # 생각을 켠 채로 한 번 더 묻는다
+            await emit({'type': 'reset'})
+            reply = await ask(messages, tools, **stream, **how)
         calls = reply['tool_calls']
         raw = _raw_call(reply['content']) if not calls else ''
         if reply['finish_reason'] == 'length' and (calls or raw):
@@ -436,6 +446,34 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                 '[답을 내기 전 확인] 질문은 마감된 공고까지 묻고 있습니다(기간·연도·"마감된" 등). 그런데 지금까지 접수 중인 공고만 찾았습니다. '
                 '마감된 공고는 공고 이력(search_history, 연도·기간은 posted_from·posted_to 등)에 있습니다. 이력에서도 같은 조건으로 찾은 뒤, '
                 '접수 중인 것과 마감된 것을 함께 정리해 다시 답하세요.')})
+            continue
+        chosen = getattr(local, 'status', None)
+        off = {} if calls or status_told or not chosen else _off_status(reply['content'] or '', getattr(local, 'sources', None), chosen, date.today(), question)
+        if off:
+            # 실측(15라운드): 상태를 "접수 예정"만 골랐는데 이미 접수 중인 공고 8건을 싣고 "(조건: … 접수 예정)"이라 적었다. 조건을 지켰다고
+            # 말하면서 어긴 답이라 받지 않고 한 번 돌려보낸다(그래도 남으면 settle 이 그 줄을 뺀다).
+            status_told = True
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': _status_note(off, chosen, date.today())})
+            continue
+        wrong = {} if calls or open_told else _wrong_open(reply['content'] or '', getattr(local, 'sources', None), date.today())
+        if wrong:
+            # 실측(12-09, 접수 예정만 고름): 접수 시작이 12-15·12-17 인 공고 둘을 "지금 접수 중이며 … (참고)" 제목 아래 싣고 "접수 예정 1건"이라 했다.
+            # 상태를 거꾸로 적은 답이라 받지 않고 한 번 돌려보낸다(그래도 남으면 settle 의 _fix_status 가 그 말을 바로잡는다).
+            open_told = True
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': _open_note(wrong, date.today())})
+            continue
+        lacking = [] if calls or sections_told or not tasks.is_daily_order(question) else tasks.missing_sections(reply['content'] or '')
+        if lacking:
+            # 실측(12-09, xhigh): 데일리 보고에서 "지금 신청할 수 있는 공고" 부분을 통째로 빼먹었다(실을 것이 없으면 "없음"이라고 쓰라는데도).
+            # 없는 부분을 코드가 "없음"으로 채우면 거짓일 수 있어, 한 번 돌려보내 그 부분을 넣게 한다.
+            sections_told = True
+            await emit({'type': 'reset'})
+            messages.append({'role': 'assistant', 'content': reply['content']})
+            messages.append({'role': 'user', 'content': tasks.sections_note(lacking)})
             continue
         common = (None if calls or asked or 'ask_user' not in names or '[질문 카드에 대한 답]' in question
                   else interests.common_gap(reply['content'], interests.profile_state(local)[0]))
@@ -500,6 +538,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
                 arguments = _notice_ids(arguments)
                 if _bare(call['name']) == REQUIREMENTS:
                     arguments = _requirement_arguments(arguments, min(limits.tool_result_chars, limits.turn_result_chars - spent))
+                arguments = _with_status(call['name'], arguments, getattr(local, 'status', None), question, date.today())
                 await emit({'type': 'tool_call', 'name': call['name'], 'arguments': arguments})
                 same = _same_call(call['name'], arguments)
                 if done.get(same):
@@ -923,7 +962,13 @@ _DAY = re.compile(r'(20\d{2})\s*[-./년]?\s*(\d{1,2})\s*[-./월]?\s*(\d{1,2})')
 
 def _closed_items(sources: Any, today: date) -> set[int]:
     """출처 가운데 접수 마감일이 오늘보다 앞선(또는 마감일 없이 상태가 마감인) 공고의 번호."""
-    closed = set()
+    return _status_items(sources, today)[0]
+
+
+def _status_items(sources: Any, today: date) -> tuple[set[int], set[int]]:
+    """(마감된 공고의 번호, 접수 예정인 공고의 번호). 접수 예정은 접수 시작일과 마감일이 함께 적혀 있고("시작 ~ 마감") 시작일이 오늘 뒤인 것
+    (날짜가 하나뿐이면 시작일인지 마감일인지 몰라 따지지 않는다)."""
+    closed, soon = set(), set()
     for item in getattr(sources, 'items', None) or []:
         if not isinstance(item, dict) or 'n' not in item:
             continue
@@ -932,29 +977,258 @@ def _closed_items(sources: Any, today: date) -> set[int]:
         if days:
             if max(days) < today:
                 closed.add(item['n'])
+            elif len(days) >= 2 and days[0] > today:
+                soon.add(item['n'])
         elif '마감' in str(facts.get('상태') or ''):
             closed.add(item['n'])
-    return closed
+    return closed, soon
+
+
+_STATUS_TOOLS = ('search_notices', 'search_history', 'count_history')
+
+
+def _status_arguments(tool: str, status: list[str], today: date) -> dict[str, str]:
+    """고른 접수 상태를 검색 인자로: 접수 예정만 → start_from=내일, 접수 시작한 것만(예정 빼기) → start_to=오늘, 공고 이력에서 마감 빼기 →
+    status=진행중, 마감만 → status=마감. 예정·마감처럼 한 범위로 쓸 수 없는 것은 비운다(답을 낸 뒤 _off_rows 가 따진다)."""
+    kinds = set(status)
+    history = tool != 'search_notices'
+    if not kinds or kinds == {'open', 'soon', 'closed'} or kinds == {'soon', 'closed'}:
+        return {}
+    if kinds == {'closed'}:
+        return {'status': '마감'} if history else {}
+    extra: dict[str, str] = {}
+    if kinds == {'soon'}:
+        extra['start_from'] = date.fromordinal(today.toordinal() + 1).isoformat()
+    elif 'soon' not in kinds:
+        extra['start_to'] = today.isoformat()
+    if history and 'closed' not in kinds:
+        extra['status'] = '진행중'
+    return extra
+
+
+def _with_status(name: str, arguments: dict[str, Any], status: list[str] | None, question: str, today: date) -> dict[str, Any]:
+    """사용자가 고른 접수 상태를 공고 검색 인자에 넣는다(전체 확인 review_all 이 다시 부르는 검색 인자도). 질문이 상태·때를 따로 말했으면 두고,
+    아니면 모델이 다른 값을 적었어도 고른 상태가 우선이다. 실측(15라운드): "접수 예정"만 골랐는데 이미 접수 중인 공고를 싣고, 돌려보내도 표시만 빼고 그대로 냈다.
+    모델이 결과를 보고 가리게 두지 않고 검색에서 거른다."""
+    if not status or _STATUS_ASKED.search(question or ''):
+        return arguments
+    if _bare(name) == sweep.NAME and isinstance(arguments.get('arguments'), dict) and arguments.get('tool') in _STATUS_TOOLS:
+        return {**arguments, 'arguments': _with_status(str(arguments['tool']), arguments['arguments'], status, question, today)}
+    if _bare(name) not in _STATUS_TOOLS:
+        return arguments
+    extra = _status_arguments(_bare(name), status, today)
+    return {**arguments, **extra} if extra else arguments
+
+
+_STATUS_SAID = {'open': '이미 접수 중인', 'soon': '접수 시작 전(접수 예정)인', 'closed': '마감된'}
+
+
+def _status_kinds(sources: Any, today: date) -> dict[int, str]:
+    """출처 번호 → 접수 상태(open · soon · closed). 접수 시작일과 마감일이 함께 적혀 있어야 접수 중으로 친다(하나뿐이면 모른다)."""
+    closed, soon = _status_items(sources, today)
+    kinds = {number: 'closed' for number in closed} | {number: 'soon' for number in soon}
+    for item in getattr(sources, 'items', None) or []:
+        if isinstance(item, dict) and 'n' in item and item['n'] not in kinds:
+            facts = {label: text for label, text in item.get('facts') or [] if isinstance(label, str)}
+            if len(_DAY.findall(str(facts.get('접수') or ''))) >= 2:
+                kinds[item['n']] = 'open'
+    return kinds
+
+
+_STATUS_ASKED = re.compile(r'접수|진행\s*중|신청\s*(?:가능|할\s*수)|마감|예정|지난|작년|이전|과거|\d{2,4}\s*년')
+
+
+def _off_rows(text: str, sources: Any, status: list[str] | None, today: date, question: str = '') -> tuple[list[int], dict[int, str]]:
+    """답의 표·목록 줄 가운데 고른 상태가 아닌 공고만 가리키는 줄(줄 번호)과 그 공고들의 상태.
+    질문이 상태·때를 따로 말했으면(접수 중·마감·작년 등, 그때는 질문이 우선) 따지지 않는다.
+    실측(15라운드): 돌려보내는 기준을 "(조건:"을 적은 답으로만 두자, 그 표시를 빼고 접수 중 공고를 그대로 실었다."""
+    if not status or len(status) == len(conditions.STATUSES) or _STATUS_ASKED.search(question or ''):
+        return [], {}
+    kinds = _status_kinds(sources, today)
+    rows, off = [], {}
+    lines = text.split('\n')
+    ended = {at for start, end in _ended_blocks(lines, status) for at in range(start, end)}
+    period_at = None                                    # 지금 표에서 접수 기간·마감 칸의 자리
+    for at, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith('|') and at + 1 < len(lines) and _RULE_LINE.match(lines[at + 1]):
+            period_at = next((index for index, cell in enumerate(line.strip().strip('|').split('|')) if _PERIOD_HEAD.search(cell)), None)
+        elif not stripped.startswith('|'):
+            period_at = None
+        if not (stripped.startswith('|') or re.match(r'(?:[-*•]|\d+[.)])\s', stripped)):
+            continue
+        cited = {int(number) for group in re.findall(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]', line) for number in re.split(r'\s*,\s*', group)}
+        if cited and all(kinds.get(number) and kinds[number] not in status for number in cited):
+            rows.append(at)
+            off.update({number: kinds[number] for number in cited})
+        elif ('closed' not in status and stripped.startswith('|') and not any(kinds.get(number) for number in cited)
+              and not _RULE_LINE.match(line) and not (at + 1 < len(lines) and _RULE_LINE.match(lines[at + 1]))
+              and (at in ended or _ENDED_ROW.search(line) or _ENDED_CELL.search(line) or _period_over(line, period_at, today))):
+            # 출처의 날짜로 따질 수 없는 표 줄(웹 검색 소개글 등)이라도 줄 스스로 "종료"라 하거나 "접수가 끝난 건" 제목 아래에 있으면
+            # 마감된 공고다. 마감을 고르지 않았으면 뺀다(실측 12-09: 접수 예정만 골랐는데 웹에서 찾은 종료 공고 4건을 참고로 실었다)
+            rows.append(at)
+    return rows, off
+
+
+_ENDED_ROW = re.compile(r'\(\s*(?:접수\s*|모집\s*)?(?:종료|마감)(?:됨)?\s*\)|(?:접수|모집)\s*(?:종료|마감)(?:됨|되었)|마감됨|이미\s*마감|접수가\s*끝난')
+_ENDED_CELL = re.compile(r'\|\s*(?:접수\s*|모집\s*)?(?:마감|종료)(?:됨)?\s*(?:\[\d{1,3}\]\s*)*(?=\|)|지난\s*접수|\d+\s*일\s*전\s*마감')
+_PERIOD_HEAD = re.compile(r'접수|신청\s*(?:기간|마감)|모집\s*기간|마감')
+_PERIOD_DAY = re.compile(r'(?:(20\d\d)\s*[.\-/년]\s*)?(\d{1,2})\s*[.\-/월]\s*(\d{1,2})(?!\d)')
+
+
+def _period_over(line: str, at: int | None, today: date) -> bool:
+    """표 줄의 접수 기간·마감 칸에 적힌 마지막 날짜가 오늘 앞인가(웹에서 찾아 출처에 날짜가 없는 공고: "2026.7.6~8.12", "마감 2026.10.30").
+    해가 없는 날짜는 앞 날짜의 해로 보고, 앞 날짜보다 이르면 다음 해로 본다. 해를 하나도 모르면 따지지 않는다."""
+    cells = line.strip().strip('|').split('|')
+    if at is None or at >= len(cells):
+        return False
+    year, last = None, None
+    for found in _PERIOD_DAY.finditer(cells[at]):
+        month, day = int(found[2]), int(found[3])
+        if found[1]:
+            year = int(found[1])
+        if year is None or not (1 <= month <= 12 and 1 <= day <= 31):
+            continue
+        try:
+            when = date(year, month, day)
+        except ValueError:
+            continue
+        if last and when < last and not found[1]:
+            when = date(year + 1, month, day) if (month, day) != (2, 29) else when
+            year += 1
+        last = when
+    return bool(last) and last < today
+
+
+_ENDED_HEADING = re.compile(r'접수(?:가|는)?\s*(?:이미\s*)?(?:끝난|종료된|마감된)|(?:마감|종료)된\s*(?:공고|건)|지난\s*공고|이미\s*마감')
+
+
+def _ended_blocks(lines: list[str], status: list[str] | None) -> list[tuple[int, int]]:
+    """마감을 고르지 않았을 때, "접수가 끝난 건" 같은 제목 줄부터 다음 제목 줄 앞까지의 자리들 [(제목 자리, 끝 다음 자리)]."""
+    if not status or 'closed' in status:
+        return []
+    heads = [at for at, line in enumerate(lines) if _heading(line)]
+    return [(at, next((later for later in heads if later > at), len(lines))) for at in heads if _ENDED_HEADING.search(lines[at])]
+
+
+def _heading(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith('#') or (len(stripped) > 4 and stripped.startswith('**') and stripped.endswith('**'))
+
+
+def _off_status(text: str, sources: Any, status: list[str] | None, today: date, question: str = '') -> dict[int, str]:
+    return _off_rows(text, sources, status, today, question)[1]
+
+
+def _status_note(off: dict[int, str], status: list[str], today: date) -> str:
+    names = '·'.join(conditions.STATUS_NAMES[kind] for kind in status)
+    groups = {}
+    for number, kind in sorted(off.items()):
+        groups.setdefault(kind, []).append(f'[{number}]')
+    told = ', '.join(f'{" ".join(numbers)}은 {_STATUS_SAID[kind]} 공고' for kind, numbers in groups.items())
+    return (f'[답을 내기 전 확인] 사용자가 고른 상태 조건은 "{names}"입니다. 그런데 답에 실은 {told}입니다(오늘 {today.isoformat()}, 접수 시작일·마감일 기준). '
+            '이 공고들은 빼고 조건에 맞는 공고만으로 다시 답하세요. 맞는 공고가 없으면 없다고 답하고, 다른 상태로도 찾아볼 수 있다고 한 줄만 덧붙입니다.')
+
+
+def _drop_off_status(text: str, sources: Any, status: list[str] | None, today: date, question: str = '') -> tuple[str, int]:
+    """돌려보낸 뒤에도 고른 상태가 아닌 공고만 가리키는 줄이 남았으면 뺀다. 표의 줄이 모두 빠지면 표 대신 "조건에 맞는 공고 없음"."""
+    rows, _ = _off_rows(text, sources, status, today, question)
+    if not rows:
+        return text, 0
+    lines, drop = text.split('\n'), set(rows)
+    for start, end in _ended_blocks(lines, status):
+        # "접수가 끝난 건" 제목 아래 표의 줄이 모두 빠지면 제목과 표 머리까지 뗀다(그 아래 덧붙인 말은 둔다)
+        block = [at for at in range(start + 1, end) if lines[at].lstrip().startswith('|')]
+        body = [at for at in block if not _RULE_LINE.match(lines[at]) and not (at + 1 < len(lines) and _RULE_LINE.match(lines[at + 1]))]
+        if body and all(at in drop for at in body):
+            drop.update([start, *block])
+    out: list[str] = []
+    for at, line in enumerate(lines):
+        if at in drop:
+            continue
+        out.append(line)
+        nxt = at + 1
+        if _RULE_LINE.match(line) and out[-2:-1] and out[-2].lstrip().startswith('|'):
+            body = []
+            while nxt < len(lines) and lines[nxt].lstrip().startswith('|'):
+                body.append(nxt)
+                nxt += 1
+            if body and all(index in drop for index in body):
+                out[-2:] = [f'고른 상태({"·".join(conditions.STATUS_NAMES[kind] for kind in status)})에 맞는 공고 없음']
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)), len(rows)
+
+
+_RULE_LINE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$')
+
+
+_CITED = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
+_SAID_OPEN = re.compile(r'(?:지금\s*)?접수\s*중')
+
+
+def _cited(line: str) -> set[int]:
+    return {int(number) for group in _CITED.findall(line) for number in re.split(r'\s*,\s*', group)}
+
+
+def _open_claims(lines: list[str]) -> list[tuple[int, set[int]]]:
+    """"접수 중"이라 적은 자리와 그 말이 가리키는 공고 번호. 표·목록 줄은 그 줄의 번호, 제목 줄("**지금 접수 중인 공고**")은
+    다음 제목 앞까지 표·목록 줄의 번호(실측 12-09: 접수 시작이 12-15·12-17 인 공고를 "지금 접수 중이며 … (참고)" 제목 아래 실었다)."""
+    heads = [at for at, line in enumerate(lines) if _heading(line)]
+    claims = []
+    for at, line in enumerate(lines):
+        if not _OPEN.search(line):
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith('|') or re.match(r'(?:[-*•]|\d+[.)])\s', stripped):
+            claims.append((at, _cited(line)))
+        elif at in heads:
+            end = next((later for later in heads if later > at), len(lines))
+            rows = [lines[row] for row in range(at + 1, end) if lines[row].lstrip().startswith('|') or re.match(r'\s*(?:[-*•]|\d+[.)])\s', lines[row])]
+            claims.append((at, set().union(*map(_cited, rows)) if rows else set()))
+    return claims
+
+
+def _wrong_open(text: str, sources: Any, today: date) -> dict[int, str]:
+    """"접수 중"이라 적었는데 가리키는 공고가 모두 마감됐거나 모두 접수 시작 전인 것: 번호 → 'closed' / 'soon'."""
+    if not _OPEN.search(text or ''):
+        return {}
+    closed, soon = _status_items(sources, today)
+    wrong: dict[int, str] = {}
+    for _, cited in _open_claims((text or '').split('\n')):
+        if cited and cited <= closed:
+            wrong.update(dict.fromkeys(cited, 'closed'))
+        elif cited and cited <= soon:
+            wrong.update(dict.fromkeys(cited, 'soon'))
+    return wrong
+
+
+def _open_note(wrong: dict[int, str], today: date) -> str:
+    groups: dict[str, list[str]] = {}
+    for number, kind in sorted(wrong.items()):
+        groups.setdefault(kind, []).append(f'[{number}]')
+    told = ', '.join(f'{" ".join(numbers)}은 {_STATUS_SAID[kind]} 공고' for kind, numbers in groups.items())
+    return (f'[답을 내기 전 확인] 답에서 "접수 중"이라 적은 {told}입니다(오늘 {today.isoformat()}, 출처의 접수 기간 기준). '
+            '공고마다 상태를 출처의 접수 기간대로 바로 적고, 첫 문장의 상태별 건수와 표·제목도 그에 맞춰 다시 답하세요. '
+            '사용자가 고른 상태 조건이 있으면 그 조건에 맞는 공고가 어느 것인지도 다시 가립니다.')
 
 
 def _fix_status(text: str, sources: Any, today: date | None = None) -> tuple[str, int]:
-    """표·목록의 줄에 "접수 중"이라 적었는데 그 줄이 가리키는 공고가 모두 마감일이 지났으면 "마감"으로 바로잡는다.
-    실측: 마감일이 2026-11-30 인 공고를 12월 1일에 "접수 중"으로 적고 첫 문장도 "접수 중 1건"이라 했다. 지금 신청할 수 있는 것처럼
-    적는 것은 사실과 다른 말이라 받지 않는다. 고친 줄 수를 함께 돌려준다(첫 문장의 건수를 다시 맞추는 데 쓴다)."""
+    """표·목록의 줄이나 제목에 "접수 중"이라 적었는데 그 말이 가리키는 공고가 모두 마감일이 지났으면 "마감"으로, 모두 접수 시작일이 오늘 뒤면
+    "접수 예정"으로 바로잡는다. 실측: 마감일이 2026-11-30 인 공고를 12월 1일에 "접수 중"으로 적고 첫 문장도 "접수 중 1건"이라 했다.
+    지금 신청할 수 있는 것처럼 적는 것은 사실과 다른 말이라 받지 않는다. 고친 줄 수를 함께 돌려준다(첫 문장의 건수를 다시 맞추는 데 쓴다)."""
     if not _OPEN.search(text or ''):
         return text, 0
-    closed = _closed_items(sources, today or date.today())
-    if not closed:
+    closed, soon = _status_items(sources, today or date.today())
+    if not closed and not soon:
         return text, 0
-    lines, fixed = [], 0
-    for line in text.split('\n'):
-        stripped = line.lstrip()
-        if _OPEN.search(line) and (stripped.startswith('|') or re.match(r'(?:[-*•]|\d+[.)])\s', stripped)):
-            cited = {int(number) for group in re.findall(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]', line) for number in re.split(r'\s*,\s*', group)}
-            if cited and cited <= closed:
-                line = _OPEN.sub('마감', line)
-                fixed += 1
-        lines.append(line)
+    lines, fixed = text.split('\n'), 0
+    for at, cited in _open_claims(lines):
+        if cited and cited <= closed:
+            lines[at] = _SAID_OPEN.sub('마감', lines[at])
+        elif cited and cited <= soon:
+            lines[at] = _SAID_OPEN.sub('접수 예정', lines[at])
+        else:
+            continue
+        fixed += 1
     return '\n'.join(lines), fixed
 
 
@@ -1033,6 +1307,22 @@ _LISTING = re.compile(r'싣|실었|실은|정리|찾았|찾은|찾아|추렸|골
 
 def _stated_counts(sentence: str) -> set[int]:
     return {int(number.replace(',', '')) for number in re.findall(r'(\d[\d,]*)\s*건', sentence or '')}
+
+
+_OPENER = re.compile(r'^[^\d|#\n]{0,60}(?:찾아|정리해|알려|안내해|살펴)\s*(?:보\s*)?(?:드리겠습니다|드릴게요|드립니다|보겠습니다|볼게요)[.!]?$')
+
+
+def _drop_opener(answer: str) -> str:
+    """"의료 AI 관련 지원사업을 찾아 정리해 드리겠습니다." 같은 여는 말 한 줄을 뗀다. 할 일을 예고할 뿐 내용이 없고, 건수를 적어야 하는
+    첫 문장 자리를 차지해 첫 문장 검사(_count_gap 등)를 비켜 간다(실측, 12-09 새 모델: 둘째 줄에 "12건", 표는 19줄)."""
+    lines = (answer or '').split('\n')
+    at = next((index for index, line in enumerate(lines) if line.strip()), None)
+    if at is None or not _OPENER.match(lines[at].strip().strip('*').strip()) or not any(line.strip() for line in lines[at + 1:]):
+        return answer
+    rest = lines[at + 1:]
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    return '\n'.join(lines[:at] + rest)
 
 
 def _count_gap(answer: str) -> tuple[int, list[int]] | None:

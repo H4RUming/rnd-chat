@@ -9,6 +9,11 @@ import httpx
 from .settings import Llm
 
 
+def lanes(llm: Any, default: int = 8) -> int:
+    """한 작업이 이 모델에 한꺼번에 보낼 호출 수(설정 [llm] parallel). 설정을 모르는 가짜 모델이면 default."""
+    return max(1, int(getattr(getattr(llm, 'settings', None), 'parallel', default) or default))
+
+
 class LlmError(Exception):
     pass
 
@@ -30,14 +35,19 @@ class Client:
 
         on_text 를 주면 스트리밍으로 받아, 글이 조각조각 올 때마다 on_text(조각)을 부른다. 돌려주는 값은 같다.
         thinking: 답하기 전에 속으로 따져 보게 할지(생각하는 모델에서만 뜻이 있다). None 이면 설정을, 설정도 없으면 모델 기본을 따른다.
-        max_tokens: 이번 답의 길이 상한(속생각 포함). 주지 않으면 설정값.
+        max_tokens: 이번 답(속생각 뺀 글)의 길이 상한. 주지 않으면 설정값. 생각을 켜면 속생각 상한(thinking_budget)만큼 더 받는다.
         """
+        answer = min(max_tokens or self.settings.max_tokens, self.settings.max_tokens)
         body: dict[str, Any] = {'model': self.settings.model, 'messages': messages, 'temperature': self.settings.temperature,
-                                'max_tokens': min(max_tokens or self.settings.max_tokens, self.settings.max_tokens)}
+                                'max_tokens': answer}
         if thinking is None and self.settings.thinking:
             thinking = self.settings.thinking == 'on'
-        if thinking is not None:                         # vLLM 이 대화 틀(chat template)에 넘겨 주는 값. 모르는 모델은 무시한다
-            body['chat_template_kwargs'] = {'enable_thinking': thinking}
+        if thinking:
+            # 생각의 깊이(reasoning_effort)와 속생각 길이 상한(vLLM thinking_token_budget). 속생각도 max_tokens 에 들어가므로 그만큼 더한다
+            body.update(reasoning_effort=self.settings.effort, thinking_token_budget=self.settings.thinking_budget,
+                        max_tokens=answer + self.settings.thinking_budget)
+        elif thinking is False:                          # vLLM 이 대화 틀(chat template)에 넘겨 주는 값. 모르는 모델은 무시한다
+            body['chat_template_kwargs'] = {'enable_thinking': False}
         if tools:
             body['tools'] = tools
         if on_text is not None:

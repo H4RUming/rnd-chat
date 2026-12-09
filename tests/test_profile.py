@@ -10,7 +10,9 @@ from test_agent import FakeHub, ScriptedLlm, call
 from test_agent_main import API, ORIGIN, PASSWORD, AgentMainTests
 
 TODAY = date(2026, 12, 1)
-OPEN = {'kind': 'open', 'from': '', 'to': ''}
+OPEN = {'kind': 'all', 'from': '', 'to': ''}
+STATUS = ['open', 'soon']
+EVERY = ['open', 'soon', 'closed']
 
 
 class TagTests(unittest.TestCase):
@@ -35,8 +37,9 @@ class CompanyTests(unittest.TestCase):
         company = interests.clean_company({'region': '강원', 'city': ' 춘천시 ', 'applicant': '법인 중소기업', 'founded': '2022년 3월', 'employees': '12',
                                            'revenue': '3.456', 'industry': '  소프트웨어   개발 ', 'certs': ['특허 보유', '벤처기업'], 'leader': ['여성'],
                                            'extra': 'x'}, today=TODAY)
-        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': 12, 'revenue': 3.456,
-                                   'industry': '소프트웨어 개발', 'product': '', 'certs': ['벤처기업', '특허 보유'], 'leader': ['여성']})
+        self.assertEqual(company, {'region': '강원', 'city': '춘천시', 'places': [{'region': '강원', 'city': '춘천시'}], 'applicant': '법인 중소기업',
+                                   'founded': '2022-03', 'employees': 12, 'revenue': 3.456, 'industry': ['소프트웨어 개발'], 'product': '',
+                                   'certs': ['벤처기업', '특허 보유'], 'leader': ['여성']})
         self.assertEqual(interests.clean_company({}, today=TODAY), interests.EMPTY)
         self.assertEqual(interests.clean_company({'certs': ['벤처기업', '없음']})['certs'], ['없음'])      # 없음은 다른 것과 함께 고를 수 없다
         self.assertEqual(interests.clean_company({'city': '춘천'})['city'], '')                           # 시도 없이 시군만은 두지 않는다
@@ -196,11 +199,34 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(self.said('수도권 제외 지방 소재 중소기업'), '소재지 충족(강원, 비수도권) · 기업 형태 충족(중소기업)')
         self.assertEqual(self.said('국내 중소·중견 제조기업'), '기업 형태 충족(중소기업) · 업종 미입력')
 
+    def test_several_places_meet_a_place_rule_when_any_one_does(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}, {'region': '경북', 'city': '구미시'}, {'region': '경북'}],
+                                           'applicant': '법인 중소기업'}, today=TODAY)
+        self.assertEqual(company['places'], [{'region': '대구', 'city': '북구'}, {'region': '경북', 'city': '구미시'}])      # 시군을 고른 시도의 시도만 적힌 곳은 겹친다
+        self.assertEqual((company['region'], company['city']), ('대구', '북구'))                                         # 첫 곳
+        self.assertEqual(self.said('구미 소재 기업', company), '소재지 충족(구미)')
+        self.assertEqual(self.said('경북 소재 중소기업', company), '소재지 충족(경북) · 기업 형태 충족(중소기업)')
+        self.assertEqual(self.said('대구 소재 기업', company), '소재지 충족(대구)')
+        self.assertEqual(self.said('부산 소재 기업', company), '소재지 어긋남(부산)')
+        self.assertEqual(self.said('경북 소재 본사 보유 기업', company), '소재지(대구 북구·경북 구미시) 대조 — 본사 기준')     # 어느 곳이 본사인지 모른다
+        self.assertEqual(self.said('대구 소재 본사 보유 기업', company), '소재지 충족(대구)')                                  # 첫 곳이면 그대로
+        self.assertIn('소재지: 대구 북구 · 경북 구미시 (2곳', interests.facts(company)[0])
+        self.assertIn('한 곳이라도', interests.note(company))
+        # 예전 모양(한 곳)과 도구의 예전 인자(region)도 받는다: 도구는 저장된 곳에 더한다
+        self.assertEqual(interests.clean_company({'region': '강원', 'city': '춘천'})['places'], [{'region': '강원', 'city': '춘천'}])
+        stored = {'company': company}
+        interests.update({'region': '강원', 'city': '원주'}, lambda: stored['company'], lambda saved: stored.update(company=saved))
+        self.assertEqual(len(stored['company']['places']), 3)
+        interests.update({'places': [{'region': '강원'}]}, lambda: stored['company'], lambda saved: stored.update(company=saved))
+        self.assertEqual(stored['company']['places'], [{'region': '강원', 'city': ''}])                                  # places 는 목록 전체
+        with self.assertRaises(interests.ProfileError):
+            interests.clean_company({'places': [{'region': '화성'}]})
+
     def test_other_places_and_cities_are_told_apart(self):
         self.assertEqual(self.said('대구 소재 로봇·AI·SW 기업'), '소재지 어긋남(대구)')
         self.assertEqual(self.said('사업단 입주공간 주소지 기업(전남광주)'), '소재지 어긋남(전남·광주)')
         self.assertIn('소재지 어긋남(창원)', self.said('창원시 관내 주사업장 보유 법인, 창업 후 1년 이상 경과'))
-        wonju = {**self.COMPANY, 'city': '원주'}
+        wonju = {**self.COMPANY, 'city': '원주', 'places': [{'region': '강원', 'city': '원주'}]}
         self.assertEqual(self.said('접수일 기준 춘천·강릉 내 본사 소재', wonju), '소재지 어긋남(춘천·강릉 한정, 원주 없음)')
         # 시·군 이름과 겹치는 흔한 낱말은 지명으로 보지 않는다
         self.assertEqual(self.said('AI 대전환 수요기업, 예산 내 지원, 음성 인식 양산 기업'), '내 정보로 따질 조건을 글에서 찾지 못함')
@@ -259,7 +285,13 @@ class MatchingTests(unittest.TestCase):
 
 class ConditionTests(unittest.TestCase):
     def test_clean_migrates_and_keeps_fields_inside_tags(self):
-        self.assertEqual(conditions.clean({}), {'region': [], 'nationwide': True, 'fields': [], 'period': OPEN})
+        self.assertEqual(conditions.clean({}), {'region': [], 'nationwide': True, 'fields': [], 'status': STATUS, 'period': OPEN})
+        # 예전 기간의 접수 중(open)은 상태 접수 중·예정 + 기간 전체로, 다른 기간·마감 포함은 상태 셋 모두로 옮긴다
+        self.assertEqual(conditions.clean({'period': {'kind': 'open'}}), conditions.clean({}))
+        self.assertEqual(conditions.clean({'period': {'kind': '3m'}})['status'], EVERY)
+        self.assertEqual(conditions.clean({'closed': True})['status'], EVERY)
+        self.assertEqual(conditions.clean({'status': ['closed', 'x', 'open']})['status'], ['open', 'closed'])
+        self.assertEqual(conditions.clean({'status': [], 'period': {'kind': '3m'}})['status'], STATUS)      # 하나도 없으면 처음 값
         self.assertEqual(conditions.clean({'closed': True})['period'], {'kind': '1y', 'from': '', 'to': ''})
         self.assertEqual(conditions.clean({'closed': True, 'period': {'kind': '3m', 'from': 'x'}})['period'], {'kind': '3m', 'from': '', 'to': ''})
         self.assertEqual(conditions.clean({'period': {'kind': 'custom', 'from': '2026-05-01', 'to': '2026-02-30'}})['period'],
@@ -277,18 +309,26 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(conditions.period_range({'kind': 'year'}, TODAY), ('2026-01-01', '2026-12-01'))
         self.assertEqual(conditions.period_range({'kind': 'open'}, TODAY), ('', ''))
         chosen = conditions.clean({'region': ['강원'], 'fields': ['인공지능'], 'period': {'kind': '3m'}})
-        self.assertEqual(conditions.label(chosen), '강원 · 전국 포함 · 인공지능 · 최근 3개월')
+        self.assertEqual(conditions.label(chosen), '강원 · 전국 포함 · 인공지능 · 접수 중·예정·마감 · 최근 3개월')
+        self.assertEqual(conditions.label(conditions.clean({'status': ['soon']})), '전국 · 접수 예정')
+        self.assertEqual(conditions.label(conditions.clean({})), '전국 · 접수 중·예정')
         self.assertEqual(conditions.label(conditions.clean({'fields': ['a', 'b', 'c'], 'period': {'kind': 'custom', 'to': '2026-06-30'}})),
-                         '전국 · a 외 2 · 2026-06-30까지')
+                         '전국 · a 외 2 · 접수 중·예정·마감 · 2026-06-30까지')
 
     def test_note_tells_the_tool_and_arguments_for_the_period_and_fields(self):
         self.assertEqual(conditions.note({}), '')
         note = conditions.note({'region': ['강원'], 'fields': ['인공지능'], 'period': {'kind': '3m'}}, ['인공지능'], TODAY)
         for expected in ('region 에 "강원,전국"', '인공지능: "AI|인공지능|머신러닝|딥러닝"', 'search_notices 는 query, search_history 는 query_text',
-                         'search_history 에 posted_from="2026-09-01", posted_to="2026-12-01"', 'search_notices 는 쓰지 않습니다', '"상태"(접수 중 / 마감)',
-                         '(조건: 강원 · 전국 포함 · 인공지능 · 최근 3개월)'):
+                         'search_history 에 posted_from="2026-09-01", posted_to="2026-12-01"', 'search_notices 는 쓰지 않습니다', '"상태"(접수 중 / 접수 예정 / 마감',
+                         '(조건: 강원 · 전국 포함 · 인공지능 · 접수 중·예정·마감 · 최근 3개월)'):
             self.assertIn(expected, note)
-        self.assertIn('지금 접수 중인 공고만 찾습니다(search_notices)', conditions.note({'fields': ['드론']}, None, TODAY))
+        self.assertIn('- 상태: 접수 중·접수 예정. 지금 게시 중인 공고 search_notices 로 찾습니다. 마감된 공고는 싣지 않습니다. 표에 "상태"(접수 중 / 접수 예정',
+                      conditions.note({'fields': ['드론']}, None, TODAY))
+        self.assertIn('접수 예정 공고는 싣지 않습니다', conditions.note({'status': ['open']}, None, TODAY))
+        self.assertIn('접수 예정 공고만 싣습니다', conditions.note({'status': ['soon']}, None, TODAY))
+        closed = conditions.note({'status': ['closed'], 'period': {'kind': '1y'}}, None, TODAY)
+        self.assertIn('마감된 공고만 찾으므로 공고 이력 search_history 에 posted_from="2025-12-01", posted_to="2026-12-01", deadline_to="2026-11-30" 로', closed)
+        self.assertNotIn('표에 "상태"', closed)
         self.assertIn('posted_from="2026-03-01" 로', conditions.note({'period': {'kind': 'custom', 'from': '2026-03-01'}}, None, TODAY))
         self.assertEqual(conditions.note({'fields': ['드론'], 'period': {'kind': '1y'}}, None, TODAY, daily=True), '')      # 데일리 보고에는 지역만
         daily = conditions.note({'region': ['강원'], 'period': {'kind': '1y'}}, None, TODAY, daily=True)
@@ -455,7 +495,7 @@ class SizeTests(unittest.TestCase):
 
     def test_exact_numbers_are_told_and_shown(self):
         company = interests.company_of({'company': {'region': '강원', 'employees': 12, 'revenue': 3.5, 'industry': '소프트웨어 개발'}})
-        self.assertEqual((company['employees'], company['revenue'], company['industry']), (12, 3.5, '소프트웨어 개발'))      # 예전 자유 글 업종은 그대로
+        self.assertEqual((company['employees'], company['revenue'], company['industry']), (12, 3.5, ['소프트웨어 개발']))      # 예전 자유 글 업종은 그대로
         self.assertEqual(interests.facts(company)[1:3], ['상시근로자: 12명', '최근 매출: 3.5억 원'])
         self.assertEqual((interests._value(company, 'employees'), interests._value(company, 'revenue')), ('12명', '3.5억 원'))
         self.assertEqual(interests.size_name('employees', 1200), '1,200명')
@@ -506,8 +546,10 @@ class SizeTests(unittest.TestCase):
 
     def test_industry_chips_product_and_tag_groups(self):
         self.assertEqual(len(interests.INDUSTRIES), 12)
-        self.assertEqual(interests.clean_company({'industry': '정보통신업 (SW)'})['industry'], '정보통신업(SW)')      # 정해 둔 이름으로
-        self.assertEqual(interests.clean_company({'industry': '식품 제조'})['industry'], '식품 제조')
+        self.assertEqual(interests.clean_company({'industry': '정보통신업 (SW)'})['industry'], ['정보통신업(SW)'])      # 정해 둔 이름으로
+        self.assertEqual(interests.clean_company({'industry': '식품 제조'})['industry'], ['식품 제조'])
+        # 업종은 여러 개: 정해 둔 차례로, 겹치지 않게
+        self.assertEqual(interests.clean_company({'industry': ['교육', '제조업', '교육']})['industry'], ['제조업', '교육'])
         self.assertEqual(len(interests.clean_company({'product': '가' * 120})['product']), interests.PRODUCT_CHARS)
         grouped = [tag for _, tags in interests.TAG_GROUPS for tag in tags]
         self.assertEqual(len(interests.TAG_GROUPS), 7)
@@ -558,11 +600,13 @@ class SizeTests(unittest.TestCase):
                                   lambda company: stored.update(company=company))
         self.assertFalse(result.is_error, result.text)
         self.assertEqual({key: stored['company'][key] for key in ('employees', 'revenue', 'industry', 'product')},
-                         {'employees': 12, 'revenue': 3.5, 'industry': '제조업', 'product': '식품용 포장재'})
+                         {'employees': 12, 'revenue': 3.5, 'industry': ['제조업'], 'product': '식품용 포장재'})
         self.assertEqual(json.loads(result.text)['saved'], ['상시근로자 수', '최근 매출', '업종', '주력 제품·기술'])
         self.assertTrue(interests.update({'employees': -3}, lambda: stored['company'], lambda company: None).is_error)
         properties = interests.SPEC['function']['parameters']['properties']
-        self.assertEqual(properties['industry']['enum'], list(interests.INDUSTRIES))
+        self.assertEqual(properties['industry']['items']['enum'], list(interests.INDUSTRIES))
+        self.assertEqual(properties['places']['items']['properties']['region']['enum'], list(interests.REGIONS))
+        self.assertTrue(interests.update({'industry': ['우주 관광']}, lambda: stored['company'], lambda company: None).is_error)      # 도구는 정해 둔 업종만
         self.assertIn('product', properties)
         self.assertIn('10–49명', interests.SPEC['function']['description'])          # 구간으로만 들었으면 구간 이름을 준다
         self.assertIn('지어내지 않는다', interests.SPEC['function']['description'])
@@ -605,7 +649,7 @@ class QuestionnaireWebTests(unittest.TestCase):
         kim = self.client()
         self.assertTrue(self.state(kim)['questionnaire'])
         profile = kim.get('/api/profile').json()
-        self.assertEqual((profile['company']['employees'], profile['company']['industry'], profile['tags']), (12, '소프트웨어 개발', ['인공지능']))
+        self.assertEqual((profile['company']['employees'], profile['company']['industry'], profile['tags']), (12, ['소프트웨어 개발'], ['인공지능']))
         self.assertEqual((profile['receive']['time'], profile['receive']['mail']), ('09:00', True))
         lee = self.client('lee', 'plain-password')
         self.database().save_profile('lee', {'company': {'region': '강원', 'applicant': '법인 중소기업', 'employees': 7}}, 1.0)
@@ -617,7 +661,7 @@ class QuestionnaireWebTests(unittest.TestCase):
         self.assertEqual((bad.status_code, bad.json()['field']), (400, 'founded'))
         self.assertEqual(self.state(kim)['tasks'], [])                                    # 틀린 값이면 아무것도 저장하지 않는다
         company = {'region': '강원', 'city': '춘천', 'applicant': '법인 중소기업', 'founded': '2022-03', 'employees': '10-49', 'revenue': '1-10',
-                   'industry': '정보통신업(SW)', 'product': 'AI 기반 수면무호흡 진단 SW', 'certs': ['벤처기업'], 'leader': ['청년']}
+                   'industry': ['정보통신업(SW)'], 'product': 'AI 기반 수면무호흡 진단 SW', 'certs': ['벤처기업'], 'leader': ['청년']}
         started = self.post(kim, action='start', company=company, tags=['인공지능', '슬립테크'], regions=['강원'], nationwide=True,
                             receive={'time': '13:00', 'mail': False}).json()
         self.assertFalse(started['questionnaire'])
@@ -673,7 +717,7 @@ class QuestionnaireWebTests(unittest.TestCase):
         kim.post('/api/profile', json={'tags': ['인공지능', '드론']}, headers=API)
         chosen = kim.post('/api/conditions', json={'region': ['강원', '충북'], 'nationwide': False, 'fields': ['드론', '없는 분야'], 'period': {'kind': 'year'}},
                           headers=API).json()['conditions']
-        self.assertEqual(chosen, {'region': ['강원', '충북'], 'nationwide': False, 'fields': ['드론'], 'period': {'kind': 'year', 'from': '', 'to': ''}})
+        self.assertEqual(chosen, {'region': ['강원', '충북'], 'nationwide': False, 'fields': ['드론'], 'status': EVERY, 'period': {'kind': 'year', 'from': '', 'to': ''}})
         self.assertEqual(kim.get('/api/profile').json()['conditions'], chosen)
         self.assertEqual(kim.get('/api/me').json()['conditions'], chosen)
         self.assertEqual(kim.post('/api/conditions', json={'region': []}, headers=API).json()['conditions']['nationwide'], True)     # 지역이 없으면 전국

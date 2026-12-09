@@ -1,6 +1,7 @@
 """에이전트가 메인: 첫 만남(start)과 데일리 보고, 한 번만 하는 일, 지금 하기(run_task_now), 메일 도구(send_mail),
 스스로 더하는 주제(added_topic), 지우기(메시지 하나·대화 비우기·처음부터 다시·보통 대화 모두)."""
 import asyncio
+import io
 import json
 import shutil
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
+import openpyxl
 from starlette.testclient import TestClient
 
 from chat import agent, auth, cards, conditions, interests, mailer, storage, tasks, web
@@ -23,7 +25,7 @@ FUTURE = '2027-01-05'            # 실제 오늘보다 뒤의 날(한 번만 하
 
 class AgentMainTests(unittest.TestCase):
     def setUp(self):
-        self.calls, self.make, self.answer, self.found, self.sent, self.topics, self.asked = [], [], None, None, [], [], []
+        self.calls, self.make, self.answer, self.found, self.sent, self.topics, self.asked, self.attached = [], [], None, None, [], [], [], []
         self.data = tempfile.mkdtemp(prefix='rndchat-test-')
         self.addCleanup(shutil.rmtree, self.data, True)
 
@@ -44,7 +46,7 @@ class AgentMainTests(unittest.TestCase):
             self.asked.append((questions, list(muted)))
             return self.topics
         for module, name, fake in ((web.brief, 'interests', interests),
-                                   (web.mailer, 'send', lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain)))):
+                                   (web.mailer, "send", lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or [])))):
             self.addCleanup(setattr, module, name, getattr(module, name))
             setattr(module, name, fake)
         self.users = auth.Users([{'name': 'kim', 'password_hash': HASH}, {'name': 'lee', 'password': 'plain-password'}])
@@ -114,7 +116,7 @@ class AgentMainTests(unittest.TestCase):
         self.assertTrue(daily['running'] and abs(daily['started'] - time.time()) < 60, daily)       # 하는 중인 일은 시작한 때를 함께 준다
         self.assertEqual(started['notes'], [])                                           # 고른 것은 내 정보·검색 조건으로 가므로 메모로 따로 적지 않는다
         me = kim.get('/api/me').json()
-        self.assertEqual((me['conditions'], me['tags']), ({'region': ['강원'], 'nationwide': True, 'fields': [], 'period': {'kind': 'open', 'from': '', 'to': ''}},
+        self.assertEqual((me['conditions'], me['tags']), ({'region': ['강원'], 'nationwide': True, 'fields': [], 'status': ['open', 'soon'], 'period': {'kind': 'all', 'from': '', 'to': ''}},
                                                           ['인공지능', '디지털헬스', '드론 실증', '수소']))
         self.assertEqual(kim.get('/api/profile').json()['company']['applicant'], '개인사업자')
         self.settle(kim)
@@ -141,9 +143,63 @@ class AgentMainTests(unittest.TestCase):
         many = self.post(kim, action='start', regions=['충북', '강원', '없는 곳'], nationwide=False, tags=['드론']).json()
         self.settle(kim)
         self.assertEqual((many['notes'], many['tasks'][0]['what'].endswith('관심: 드론 · 강원·충북.')), ([], True))
-        self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': ['강원', '충북'], 'nationwide': False, 'fields': [], 'period': {'kind': 'open', 'from': '', 'to': ''}})
+        self.assertEqual(kim.get('/api/me').json()['conditions'], {'region': ['강원', '충북'], 'nationwide': False, 'fields': [], 'status': ['open', 'soon'], 'period': {'kind': 'all', 'from': '', 'to': ''}})
         self.assertIn('검색 조건: 강원·충북\n', self.calls[-1][0][-1]['content'])
         self.assertIn('"강원,충북"을 넣습니다', self.calls[-1][1].system_note)
+
+    def test_daily_selection_is_assembled_into_tables_before_mailing(self):
+        # 12-09: 에이전트는 고르기만 하고("- [n]"), 코드가 공고마다 칸을 써서 표로 조립한다(rows). 자료 서버가 없으면 칸은 "공고문 확인"
+        kim = self.client()
+        notice = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000{}'
+        self.found = {'total': 2, 'items': [{'title': f'공고{n}', 'url': notice.format(n), 'region': '강원',
+                                             'application_start': '2026-01-01', 'application_end': '2099-12-31'} for n in (1, 2)]}
+        self.answer = '**이번 주 마감**\n없음\n\n**새 공고**\n없음\n\n**지금 신청할 수 있는 공고**\n- [1]\n- [2]\n\n**접수 예정**\n없음\n\n**챙길 일**\n- 메모'
+        self.post(kim, action='start', region='강원', tags=['ai'])
+        self.settle(kim)
+        to, subject, page, plain = self.sent[-1]
+        self.assertIn('공고1', page)
+        self.assertIn('공고2', page)
+        self.assertNotIn('- [1]', plain)
+        self.assertNotIn('메모', page)                                          # 맡아 둔 다른 일이 없으면 챙길 일은 싣지 않는다
+
+    def test_daily_report_gets_recent_talk_and_a_full_list_page_and_attachment(self):
+        kim = self.client()
+        notice = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000{}'
+        self.found = {'total': 3, 'items': [{'title': f'공고{n}', 'url': notice.format(n), 'region': '강원',
+                                             'application_start': '2026-01-01', 'application_end': '2099-12-31'} for n in (1, 2, 3)]}
+        self.answer = '공고1이 있습니다[1]'
+        self.ask(kim, '의료영상 AI 실증 사업 있어?')                         # 보통 대화: 물은 것과 답에 실린 공고가 데일리 보고로 간다
+        self.answer = ('지금 신청 가능 3건\n\n**지금 신청할 수 있는 공고**\n\n| 공고명 | 지역 | 신청 마감 |\n|---|---|---|\n'
+                       '| 공고1 [1] | 강원 | 2099-12-31 |\n그 밖에 2건: [2] [3]')
+        self.post(kim, action='start', region='강원', tags=['ai'])
+        self.settle(kim)
+        order = self.calls[-1][0][-1]['content']
+        self.assertIn('의료영상 AI 실증 사업 있어?', order)
+        self.assertIn('- [1] 공고1 · 마감 2099-12-31', order)
+        day = datetime.now().strftime('%Y-%m-%d')
+        to, subject, page, plain = self.sent[-1]
+        self.assertIn(f'https://rnd.test/daily/{day}', page)
+        self.assertNotIn('공고2', page)                                        # 메일에는 건수만
+        self.assertIn('그 밖에 2건', page)
+        [(name, data)] = self.attached[-1]
+        self.assertEqual(name, f'데일리 보고 전체 목록 {day}.xlsx')
+        rows = list(openpyxl.load_workbook(io.BytesIO(data)).active.iter_rows(values_only=True))
+        self.assertEqual([row[1] for row in rows[1:]], ['공고1', '공고2', '공고3'])
+        full = kim.get(f'/daily/{day}')
+        self.assertEqual(full.status_code, 200)
+        self.assertTrue(all(f'공고{n}' in full.text for n in (1, 2, 3)) and '엑셀로 받기' in full.text)
+        self.assertEqual(kim.get(f'/daily/{day}?format=xlsx').content[:2], b'PK')
+        self.assertEqual(kim.get('/daily/2000-01-01').status_code, 404)
+        guest = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
+        self.assertEqual(guest.get(f'/daily/{day}').headers['location'], f'/login?next=daily-{day}')
+        signed = guest.post('/login', data={'username': 'kim', 'password': PASSWORD, 'next': f'daily-{day}'}, headers=ORIGIN)
+        self.assertEqual(signed.headers['location'], f'/daily/{day}')
+        other = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
+        self.assertEqual(other.post('/login', data={'username': 'kim', 'password': PASSWORD, 'next': 'https://evil'}, headers=ORIGIN).headers['location'], '/')
+        thread = self.thread(kim)                                              # 대화에서 내보내는 엑셀도 전체 목록
+        exported = kim.get(f"/api/conversations/{self.state(kim)['conversation_id']}/export?format=xlsx&index={len(thread) - 1}")
+        cells = [row[0] for row in openpyxl.load_workbook(io.BytesIO(exported.content)).active.iter_rows(values_only=True)]
+        self.assertEqual(len(cells), 4)
 
     def test_the_daily_report_is_sent_every_day_even_when_nothing_is_new(self):
         kim = self.client()

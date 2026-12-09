@@ -162,9 +162,11 @@ def _amounts(text: str) -> str:
     return _AMOUNT.sub(lambda found: f'<strong>{found.group(0)}</strong>', safe)
 
 
-def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dict[int, str], today: date) -> tuple[str, str, int | None]:
+def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dict[int, str], today: date,
+          starts: dict[int, date] | None = None) -> tuple[str, str, int | None]:
     """공고 표의 한 줄 → (카드 HTML, 글, 링크로 쓴 출처 번호). 카드는 칸마다 그 공고로 가는 링크로 감싸 어디를 눌러도 공고가 열린다
-    (메일 프로그램마다 블록 링크를 다루는 법이 달라, 블록 하나하나를 링크로 감싼다). 출처에 http(s) 주소가 없으면 링크 없이."""
+    (메일 프로그램마다 블록 링크를 다루는 법이 달라, 블록 하나하나를 링크로 감싼다). 출처에 http(s) 주소가 없으면 링크 없이.
+    starts: 출처 번호 → 신청 시작일. 시작일이 오늘 뒤면 마감 앞에 "M월 D일 접수 시작"을 적는다."""
     def cell(key: str) -> str:
         at = columns.get(key)
         return str(row[at]) if at is not None and at < len(row) else ''
@@ -177,7 +179,9 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     else:
         written = _plain(cell('due'), cite=False)
         when = written if not written or re.search(r'마감|상시|소진|수시', written) else f'마감 {written}'
-    meta = ' · '.join(part for part in (_plain(cell('region'), cite=False), when) if part)
+    begin = (starts or {}).get(used) if used is not None else None
+    opens = (f'{begin.month}월 {begin.day}일 접수 시작' if begin.year == today.year else f'{begin.year}년 {begin.month}월 {begin.day}일 접수 시작') if begin and begin > today else ''
+    meta = ' · '.join(part for part in (_plain(cell('region'), cite=False), opens, when) if part)
     badge = dday(end, today) if end else None
     label, reason = verdict(cell('verdict'))
     # 링크라는 표시: 메일 앱 대부분은 마우스를 올린 효과(hover)를 지원하지 않으므로 늘 보이게 한다 — 공고명은 링크 색, 카드 끝에 "공고문 보기 ›"
@@ -241,12 +245,12 @@ def _heading(text: str) -> str | None:
 
 
 def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str = '', day: str = '', kind: str = '',
-           scope: str = '', setup: str = '') -> tuple[str, str]:
+           scope: str = '', setup: str = '', full: str = '', full_label: str = '전체 목록 보기') -> tuple[str, str]:
     """(HTML 본문, 글 본문). 답의 [번호] 는 처음 나온 순서로 다시 매긴다.
     - 공고 표(머리글에 공고명과 마감)는 공고마다 카드로 싣는다: 공고명, "지역 · M월 D일 마감" 과 남은 날 배지(day 기준으로 코드가 셈한다),
       사업 내용, 내 조건 배지와 이유, 준비할 것(낱낱을 칩으로). 카드 전체가 그 줄의 출처 주소로 가는 링크다. 다른 표·문단은 그대로 싣는다.
     - kind: DAILY 면 머리에 "R&D 검색 · 데일리 보고", 날짜, 요점(부분별 공고 수, 없으면 첫 줄)과 scope(검색 조건 한 줄)를 둔다.
-    - setup: "회사 정보 고르기" 단추의 주소(비우면 단추가 없다). link: 끝의 "이어서 보기" 단추 주소.
+    - setup: "회사 정보 고르기" 단추의 주소(비우면 단추가 없다). link: 끝의 "이어서 보기" 단추 주소. full: 끝의 "전체 목록 보기" 단추 주소.
     출처 목록은 카드의 링크로 쓰이지 않은 번호만 끝에 붙인다."""
     try:
         today = date.fromisoformat(day[:10]) if day else date.today()
@@ -254,6 +258,8 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         today = date.today()
     content, cited = renumber(markdown, sources)
     links = {number: source['url'] for number, source in cited if str(source.get('url', '')).startswith(('http://', 'https://'))}
+    from .tasks import source_window                     # tasks 가 이 모듈을 읽으므로 여기서 읽는다
+    starts = {number: date.fromisoformat(begin) for number, source in cited if (begin := source_window(source)[0])}
     blocks = docs.markdown_blocks(content)
     lead = ''
     first = _heading(blocks[0]['text']) if blocks and blocks[0]['type'] == 'paragraph' else None
@@ -275,7 +281,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             columns = notice_columns(header)
             if columns is not None and body:
                 for row in body:
-                    page, text, used = _card(row, header, columns, links, today)
+                    page, text, used = _card(row, header, columns, links, today, starts)
                     parts.append(page)
                     plain.append(text)
                     if used is not None:
@@ -310,7 +316,8 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         kicker, heading = 'R&D 검색 · 데일리 보고', f'{today.month}월 {today.day}일 ({WEEKDAYS[today.weekday()]})'
         from .tasks import tally                            # tasks 가 이 모듈을 읽으므로 여기서 읽는다
         counts = tally(markdown)
-        named = [(name, counts[key]) for key, name in (('마감', '이번 주 마감'), ('새 공고', '새 공고'), ('접수 중', '지금 신청 가능')) if key in counts]
+        named = [(name, counts[key]) for key, name in (('대화', '대화 관련'), ('마감', '이번 주 마감'), ('새 공고', '새 공고'), ('접수 중', '지금 신청 가능'),
+                                                       ('예정', '접수 예정')) if key in counts]
         point_page = ' · '.join(f'{name} <b style="color:{_INK}">{count}</b>' for name, count in named) if named else _inline(lead, links, cite=False)
         point_plain = ' · '.join(f'{name} {count}' for name, count in named) if named else _plain(lead, cite=False)
     else:
@@ -323,6 +330,9 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             + (f'<div style="margin-top:16px"><a href="{html.escape(setup)}" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:22px;'
                f'border:1px solid {_ACCENT};background:#ffffff;color:{_ACCENT};text-decoration:none;font-size:15px;font-weight:700">회사 정보 고르기</a></div>' if setup else ''))
     foot = ''
+    if full:
+        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(full)}" target="_blank" style="display:inline-block;padding:12px 24px;'
+                 f'border-radius:24px;border:1px solid {_ACCENT};background:#ffffff;color:{_ACCENT};text-decoration:none;font-size:16px;font-weight:700">{html.escape(full_label)}</a></div>')
     if link:
         label = '에이전트에서 이어서 보기' if kind in (DAILY, TASK) else '이어서 묻기'
         foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(link)}" target="_blank" style="display:inline-block;padding:13px 26px;'
@@ -338,7 +348,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             f'{head}{"".join(parts)}{foot}</div></td></tr></table></body></html>')
     top = [kicker, heading, point_plain, scope, f'회사 정보 고르기: {setup}' if setup else '']
     text = '\n\n'.join(['\n'.join(line for line in top if line), *(part.strip() for part in plain if part.strip())])
-    return page, text.rstrip() + (f'\n\n{link}' if link else '')
+    return page, text.rstrip() + (f'\n\n{full_label}: {full}' if full else '') + (f'\n\n{link}' if link else '')
 
 
 def notice(title: str, rows: list[tuple[str, str]], link: str = '', link_label: str = '',
@@ -365,7 +375,11 @@ def notice(title: str, rows: list[tuple[str, str]], link: str = '', link_label: 
     return page, plain
 
 
-def message(mail: Mail, to: str, subject: str, page: str, plain: str) -> EmailMessage:
+XLSX = ('application', 'vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+def message(mail: Mail, to: str, subject: str, page: str, plain: str, attachments: list[tuple[str, bytes]] | None = None) -> EmailMessage:
+    """attachments: (파일 이름, 엑셀 파일) 들."""
     letter = EmailMessage()
     letter['From'] = formataddr((mail.sender_name, mail.username)) if mail.sender_name else mail.username
     letter['To'] = to
@@ -374,10 +388,12 @@ def message(mail: Mail, to: str, subject: str, page: str, plain: str) -> EmailMe
     letter['Message-ID'] = make_msgid(domain=mail.username.rpartition('@')[2] or None)
     letter.set_content(plain)
     letter.add_alternative(page, subtype='html')
+    for name, data in attachments or []:
+        letter.add_attachment(data, maintype=XLSX[0], subtype=XLSX[1], filename=name)
     return letter
 
 
-def send(mail: Mail, to: str, subject: str, page: str, plain: str, timeout: float = 30.0) -> None:
+def send(mail: Mail, to: str, subject: str, page: str, plain: str, timeout: float = 30.0, attachments: list[tuple[str, bytes]] | None = None) -> None:
     """한 통 보낸다. 실패하면 smtplib 의 예외가 그대로 나온다(부르는 쪽이 기록한다)."""
     if not (mail.username and mail.password):
         raise ValueError('보내는 계정이 설정되지 않았습니다([mail] username·password)')
@@ -386,7 +402,7 @@ def send(mail: Mail, to: str, subject: str, page: str, plain: str, timeout: floa
     with smtplib.SMTP(mail.host, mail.port, timeout=timeout) as server:
         server.starttls(context=ssl.create_default_context())      # 메일 서버의 인증서를 확인한다(기본값은 확인하지 않는다)
         server.login(mail.username, mail.password)
-        server.send_message(message(mail, to, subject, page, plain))
+        server.send_message(message(mail, to, subject, page, plain, attachments))
 
 
 # ── 모델이 쓰는 메일 도구: 받는 사람은 언제나 그 계정 자신이다 ──

@@ -158,11 +158,11 @@ class AgentTests(unittest.TestCase):
 
 
 class ThinkingTests(unittest.TestCase):
-    def test_reply_cut_off_while_thinking_is_asked_again_without_thinking(self):
+    def test_empty_reply_is_asked_again_still_thinking(self):
         llm = ScriptedLlm([{'content': '', 'finish_reason': 'length'}, {'content': '답입니다'}])
         events = []
         outcome, _ = run(llm, FakeHub({}), listener=events.append)
-        self.assertEqual((outcome.answer, outcome.stopped, llm.thinking), ('답입니다', '', [None, False]))
+        self.assertEqual((outcome.answer, outcome.stopped, llm.thinking), ('답입니다', '', [None, None]))     # 생각을 끄지 않는다
         self.assertEqual([event['type'] for event in events if event['type'] != 'context'], ['reset', 'delta', 'answer'])
         llm = ScriptedLlm([{'content': '쓰다가 끊긴 답', 'finish_reason': 'length'}])       # 글이 있으면 그대로 내놓는다
         outcome, _ = run(llm, FakeHub({}))
@@ -186,15 +186,18 @@ class ThinkingTests(unittest.TestCase):
         run(llm, hub)
         self.assertEqual((llm.thinking, llm.limits), ([None, None], [None, None]))
 
-    def test_thinking_that_ends_empty_or_runs_out_is_asked_again_without_thinking(self):
-        for first in ({'content': '', 'finish_reason': 'stop'},                       # 속으로만 따져 보고 끝났다
-                      {'content': '쓰다가 끊긴 답', 'finish_reason': 'length'}):       # 생각에 길이를 다 썼다
+    def test_thinking_that_ends_empty_or_runs_out_is_asked_again(self):
+        # 빈 답은 생각을 켠 채로, (옛 설정 thinking_steps 에서) 생각에 길이를 다 쓴 답만 생각 없이 다시 묻는다
+        for first, thinking, limits, steps in (({'content': '', 'finish_reason': 'stop'}, [None, None], [4000, 4000], Limits(thinking_steps=1, thinking_tokens=4000)),
+                                               ({'content': '', 'finish_reason': 'stop'}, [None, None], [None, None], Limits()),
+                                               ({'content': '쓰다가 끊긴 답', 'finish_reason': 'length'}, [None, False], [4000, None],
+                                                Limits(thinking_steps=1, thinking_tokens=4000))):
             llm = ScriptedLlm([first, {'content': '답입니다.'}])
             llm.settings = SimpleNamespace(thinking='on')
             events = []
-            outcome, _ = run(llm, FakeHub({}), listener=events.append)
+            outcome, _ = run(llm, FakeHub({}), listener=events.append, limits=steps)
             self.assertEqual((outcome.answer, outcome.steps, outcome.stopped), ('답입니다.', 1, ''))
-            self.assertEqual((llm.thinking, llm.limits), ([None, False], [4000, None]))
+            self.assertEqual((llm.thinking, llm.limits), (thinking, limits))
             self.assertIn('reset', [event['type'] for event in events])
 
     def test_earlier_searches_are_described_with_how_much_was_seen(self):
@@ -249,7 +252,7 @@ class ReviewAllTests(unittest.TestCase):
         self.assertEqual(answer['items'][1], {'title': '과제 3', 'project_number': '1003', 'url': 'https://www.ntis.go.kr/p?id=3', 'year': 2025,
                                               'government_funds_text': '5원', 'summary': '드론 방제'})
         self.assertEqual(answer['related_terms'], {'query_text': [{'term': '무인기', 'uses': 9}]})          # 첫 쪽의 추천은 그대로 전한다
-        self.assertEqual((sum(size for size, _ in seen), {thinking for _, thinking in seen}), (250, {False}))
+        self.assertEqual((sum(size for size, _ in seen), {thinking for _, thinking in seen}), (250, {None}))     # 고르는 물음도 설정(생각 켬)을 따른다
         self.assertEqual((progress[-1], result.summary), ((250, 250), {'total': 250, 'checked': 250, 'matched': 84}))
 
     def test_the_same_project_registered_for_several_years_is_counted_once(self):
@@ -412,7 +415,7 @@ class FeedbackTests(unittest.TestCase):
         self.assertTrue(outcome.answer.startswith('공고 663건을 모두 확인했고, 맞는 233건 가운데 36건을 싣습니다'))
         self.assertEqual(agent._table_rows(outcome.answer), [30, 6])           # 표는 그대로
         self.assertIn('모두 36건', llm.requests[1][0][-1]['content'])
-        self.assertEqual((llm.streamed[1], llm.thinking[1]), (False, False))     # 고치는 물음은 화면에 흘리지 않는다
+        self.assertEqual((llm.streamed[1], llm.thinking[1]), (False, None))      # 고치는 물음은 화면에 흘리지 않는다(생각은 설정대로)
         self.assertEqual([event['text'] for event in heard if event['type'] == 'answer'], [outcome.answer])
 
     def test_the_answer_is_kept_when_the_count_agrees_or_the_fix_is_unusable(self):
@@ -644,7 +647,7 @@ class QualityTests(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith('| 공고 ') and '[' in line and '원주' not in line], [row for row in rows if '공고 3[' not in row])
         self.assertNotIn('없는 공고', outcome.answer)
         self.assertIn('[표 점검]', llm.requests[2][0][-1]['content'])
-        self.assertEqual((llm.thinking[2], llm.streamed[2]), (False, False))
+        self.assertEqual((llm.thinking[2], llm.streamed[2]), (None, False))
         # 고칠 줄이 없다고 하면 그대로, 발췌를 받지 않은 답이나 줄이 적은 표는 점검하지 않는다
         llm = ScriptedLlm([{'tool_calls': [call('get_history_requirements', {'notice_ids': ['PBLN_1']})]}, {'content': answer}, {'content': '없음'}])
         self.assertEqual(run(llm, hub)[0].answer, answer)
@@ -674,7 +677,7 @@ class QualityTests(unittest.TestCase):
         outcome, _ = run(llm, FakeHub({}))
         self.assertEqual(outcome.answer, fixed + '\n\n' + self.CHECK)                       # 표는 그대로, 첫 문장만
         self.assertIn('수집 대상 아님 1건', llm.requests[1][0][-1]['content'])
-        self.assertEqual(llm.thinking[1], False)
+        self.assertEqual(llm.thinking[1], None)
         # 고친 문장이 여전히 "0건"이면 받지 않는다
         self.assertEqual(run(ScriptedLlm([{'content': answer}, {'content': '0건입니다.'}]), FakeHub({}))[0].answer, answer)
         # 표 없이 글로만 수집 대상이 아니라고 하는 답도 같다(실측: "찾지 못했습니다 … 대학 자체 게시판이라 수집 대상이 아닙니다")
@@ -708,6 +711,16 @@ class QualityTests(unittest.TestCase):
         self.assertEqual([event['text'] for event in heard if event['type'] == 'answer'], [outcome.answer])
 
 
+class OpenerTests(unittest.TestCase):
+    def test_announcing_first_line_is_dropped_so_the_count_sentence_comes_first(self):
+        self.assertEqual(agent._drop_opener('의료 AI 관련 지원사업을 찾아 정리해 드리겠습니다.\n\n수집된 공고 35건 중 12건을 싣습니다.'), '수집된 공고 35건 중 12건을 싣습니다.')
+        self.assertEqual(agent._drop_opener('**지원사업을 찾아 정리해 드립니다.**\n6건입니다.'), '6건입니다.')
+        for kept in ('공고 6건을 정리해 드립니다.\n| a |',            # 건수가 든 첫 문장은 내용이다
+                     '찾아 드리겠습니다.',                            # 그 한 줄뿐이면 그대로
+                     '접수 중인 공고는 없습니다.\n다른 조건으로 찾아볼까요?'):
+            self.assertEqual(agent._drop_opener(kept), kept)
+
+
 class LlmClientTests(unittest.TestCase):
     def client(self, handler, **extra):
         return Client(Llm(base_url='http://llm.test/v1', model='hai', **extra), transport=httpx.MockTransport(handler))
@@ -730,8 +743,13 @@ class LlmClientTests(unittest.TestCase):
         self.assertNotIn('chat_template_kwargs', seen['body'])                # 설정이 없으면 모델 기본에 맡긴다
         asyncio.run(self.client(handler, thinking='off').complete([{'role': 'user', 'content': 'hi'}]))
         self.assertEqual(seen['body']['chat_template_kwargs'], {'enable_thinking': False})
-        asyncio.run(self.client(handler, thinking='off').complete([{'role': 'user', 'content': 'hi'}], thinking=True))
-        self.assertEqual(seen['body']['chat_template_kwargs'], {'enable_thinking': True})
+        self.assertNotIn('reasoning_effort', seen['body'])
+        asyncio.run(self.client(handler, thinking='off').complete([{'role': 'user', 'content': 'hi'}], thinking=True, max_tokens=100))
+        body = seen['body']                                                   # 생각을 켜면 깊이(xhigh)와 속생각 상한을 주고, 답 길이에 속생각 몫을 더한다
+        self.assertEqual((body['reasoning_effort'], body['thinking_token_budget'], body['max_tokens'], 'chat_template_kwargs' in body),
+                         ('xhigh', 32768, 100 + 32768, False))
+        asyncio.run(self.client(handler, thinking='on', effort='high', thinking_budget=1000).complete([{'role': 'user', 'content': 'hi'}], max_tokens=100))
+        self.assertEqual((seen['body']['reasoning_effort'], seen['body']['thinking_token_budget'], seen['body']['max_tokens']), ('high', 1000, 1100))
         asyncio.run(self.client(handler, max_tokens=4096).complete([{'role': 'user', 'content': 'hi'}], max_tokens=100))
         self.assertEqual(seen['body']['max_tokens'], 100)                     # 이번 답만 짧게 묶을 수 있다(설정값보다 크게는 안 된다)
         asyncio.run(self.client(handler, max_tokens=4096).complete([{'role': 'user', 'content': 'hi'}], max_tokens=99999))
@@ -783,9 +801,13 @@ class SettingsAndToolsTests(unittest.TestCase):
     def test_settings(self):
         settings = self.load('[llm]\nbase_url = "http://10.0.0.1:8000/v1/"\nmodel = "hai"\nmax_tokens = 999999\n[agent]\nmax_steps = 5\n'
                              '[[mcp]]\nname = "ntis"\nurl = "http://127.0.0.1:8768/mcp"\n')
-        self.assertEqual((settings.llm.base_url, settings.llm.max_tokens, settings.agent.max_steps), ('http://10.0.0.1:8000/v1', 65536, 5))
+        self.assertEqual((settings.llm.base_url, settings.llm.max_tokens, settings.agent.max_steps), ('http://10.0.0.1:8000/v1', 131072, 5))
         self.assertEqual(settings.servers, (McpServer('ntis', 'http://127.0.0.1:8768/mcp'),))
-        for text, expected in (('[agent]\nmax_steps = 3\n', 'base_url'), ('[llm]\nbase_url = "http://x/v1"\n', 'model'),
+        self.assertEqual((settings.llm.effort, settings.llm.thinking_budget, settings.agent.thinking_steps), ('xhigh', 32768, 0))   # 기본: 모든 단계에서 xhigh
+        tuned = self.load('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\neffort = "low"\nthinking_budget = 2000\n')
+        self.assertEqual((tuned.llm.effort, tuned.llm.thinking_budget), ('low', 2000))
+        for text, expected in (('[agent]\nmax_steps = 3\n', 'base_url'),
+                               ('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\neffort = "medium"\n', 'effort'),   # 모델 서버가 400 으로 거절하는 값 ('[llm]\nbase_url = "http://x/v1"\n', 'model'),
                                ('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\ntemperature = "hot"\n', '숫자'),
                                ('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\n[[mcp]]\nname = "a"\nurl = "ftp://x"\n', 'name 과 url'),
                                ('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\n[[mcp]]\nname = "a"\nurl = "http://x"\n[[mcp]]\nname = "a"\nurl = "http://y"\n', '겹칩니다')):
@@ -953,6 +975,91 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(lines[-1], '접수 중인 것은 [1]뿐입니다.')            # 줄글은 건드리지 않는다
         self.assertEqual(agent._fix_status('| 가[1] | 접수 중 |', self.book(), date(2026, 11, 30)), ('| 가[1] | 접수 중 |', 0))
         self.assertEqual(agent._fix_status('| 가 | 접수 중 |', self.book(), date(2026, 12, 1))[1], 0)
+
+    def test_rows_citing_notices_not_open_yet_say_so(self):
+        from datetime import date
+        book = SimpleNamespace(items=self.book().items + [{'n': 5, 'facts': [['접수', '2026-12-08 ~ 2026-12-31']]},
+                                                          {'n': 6, 'facts': [['접수', '2026-12-20']]}])
+        fixed, count = agent._fix_status('| 사[5] | 접수 중 |\n| 아[6] | 접수 중 |\n| 자[2, 5] | 접수 중 |', book, date(2026, 12, 1))
+        self.assertEqual(count, 1)
+        self.assertEqual(fixed.split('\n'), ['| 사[5] | 접수 예정 |',
+                                              '| 아[6] | 접수 중 |',             # 날짜가 하나뿐이면 시작일인지 몰라 두기
+                                              '| 자[2, 5] | 접수 중 |'])         # 하나라도 접수 중이면 두기
+        self.assertEqual(agent._fix_status('| 사[5] | 접수 중 |', book, date(2026, 12, 8)), ('| 사[5] | 접수 중 |', 0))      # 시작일 당일은 접수 중
+
+
+class StatusConditionTests(unittest.TestCase):
+    """고른 접수 상태(접수 중·예정·마감)가 아닌 공고를 싣고 "(조건: …)"이라 적은 답은 한 번 돌려보내고, 그래도 남은 줄은 뺀다.
+    실측(15라운드): "접수 예정"만 골랐는데 이미 접수 중인 공고 8건을 싣고 "(조건: … 접수 예정)"이라 적었다."""
+
+    def book(self):
+        return SimpleNamespace(items=[{'n': 1, 'facts': [['접수', '2026-11-17 ~ 2026-12-31']]}, {'n': 2, 'facts': [['접수', '2026-12-08 ~ 2026-12-31']]},
+                                      {'n': 3, 'facts': [['접수', '2026-12-31']]}, {'n': 4, 'facts': [['접수', '2026-10-01 ~ 2026-11-30']]}])
+
+    TABLE = '예정 공고입니다. (조건: 전국 · 접수 예정)\n\n| 공고 | 마감 |\n|---|---|\n| 가[1] | 12-31 |\n| 나[2] | 12-31 |\n| 다[3] | 12-31 |\n| 라[1, 2] | 12-31 |'
+
+    def test_rows_outside_the_chosen_status_are_found_and_dropped(self):
+        from datetime import date
+        today = date(2026, 12, 1)
+        self.assertEqual(agent._off_status(self.TABLE, self.book(), ['soon'], today), {1: 'open'})      # 날짜가 하나뿐인 [3], 섞인 줄은 두기
+        note = agent._status_note({1: 'open', 4: 'closed'}, ['soon'], today)
+        self.assertIn('"접수 예정"', note)
+        self.assertIn('[1]은 이미 접수 중인 공고', note)
+        self.assertIn('[4]은 마감된 공고', note)
+        fixed, count = agent._drop_off_status(self.TABLE, self.book(), ['soon'], today)
+        self.assertEqual(count, 1)
+        self.assertNotIn('| 가[1] |', fixed)
+        self.assertIn('| 나[2] |', fixed)
+        # "(조건:"을 빼도 따진다. 질문이 상태·때를 따로 말했거나, 상태를 모두 고른 경우, 상태를 모르는 실행은 건드리지 않는다
+        self.assertEqual(agent._off_status(self.TABLE.replace('(조건: 전국 · 접수 예정)', ''), self.book(), ['soon'], today, 'AI 공고'), {1: 'open'})
+        self.assertEqual(agent._off_status(self.TABLE, self.book(), ['soon'], today, '지금 접수 중인 AI 공고'), {})
+        self.assertEqual(agent._off_status(self.TABLE, self.book(), ['soon'], today, '작년 AI 공고'), {})
+        self.assertEqual(agent._off_status(self.TABLE, self.book(), ['open', 'soon', 'closed'], today), {})
+        self.assertEqual(agent._off_status(self.TABLE, self.book(), None, today), {})
+        # 표의 줄이 모두 빠지면 표 대신 한 줄
+        only = '없음 (조건: 전국 · 접수 예정)\n\n| 공고 | 마감 |\n|---|---|\n| 가[1] | 12-31 |\n\n끝.'
+        self.assertEqual(agent._drop_off_status(only, self.book(), ['soon'], today)[0],
+                         '없음 (조건: 전국 · 접수 예정)\n\n고른 상태(접수 예정)에 맞는 공고 없음\n\n끝.')
+
+    def test_ended_rows_without_source_dates_are_dropped_unless_closed_is_chosen(self):
+        from datetime import date
+        today = date(2026, 12, 9)
+        book = SimpleNamespace(items=[{'n': 2, 'facts': [['접수', '2026-12-17 ~ 2027-01-06']]}])
+        answer = ('예정 1건과 끝난 2건입니다.\n\n**접수 예정**\n\n| 공고 | 접수 기간 |\n|---|---|\n| 가[2] | 12.17~1.6 |\n| 나 | 11.24~12.1(종료) |\n\n'
+                  '**웹에서 확인한 공고 — 모두 접수가 끝난 건**\n\n| 공고 | 접수 기간 |\n|---|---|\n| 다 | 5.26 마감 |\n| 라 | 기간 미확인 |\n\n- 다음 모집은 진흥원에서.')
+        fixed, count = agent._drop_off_status(answer, book, ['soon'], today)
+        self.assertEqual(count, 3)                       # 스스로 "종료"라 한 줄, "접수가 끝난 건" 제목 아래 줄들
+        self.assertEqual(fixed, '예정 1건과 끝난 2건입니다.\n\n**접수 예정**\n\n| 공고 | 접수 기간 |\n|---|---|\n| 가[2] | 12.17~1.6 |\n\n- 다음 모집은 진흥원에서.')
+        self.assertEqual(agent._drop_off_status(answer, book, ['soon', 'closed'], today), (answer, 0))      # 마감도 골랐으면 둔다
+
+    def test_the_chosen_status_goes_into_the_search_arguments(self):
+        from datetime import date
+        today = date(2026, 12, 7)
+        put = lambda name, arguments, status, question='AI 공고': agent._with_status(name, arguments, status, question, today)
+        self.assertEqual(put('search_notices', {'query': 'AI'}, ['soon']), {'query': 'AI', 'start_from': '2026-12-08'})
+        self.assertEqual(put('search_notices', {'query': 'AI'}, ['open']), {'query': 'AI', 'start_to': '2026-12-07'})
+        self.assertEqual(put('search_notices', {'query': 'AI'}, ['open', 'soon']), {'query': 'AI'})
+        self.assertEqual(put('search_history', {'query_text': 'AI'}, ['open', 'soon']), {'query_text': 'AI', 'status': '진행중'})
+        self.assertEqual(put('search_history', {'query_text': 'AI', 'status': '진행중'}, ['closed']), {'query_text': 'AI', 'status': '마감'})
+        self.assertEqual(put('search_history', {'query_text': 'AI'}, ['open', 'closed']), {'query_text': 'AI', 'start_to': '2026-12-07'})
+        self.assertEqual(put('search_history', {'query_text': 'AI'}, ['soon', 'closed']), {'query_text': 'AI'})      # 한 범위로 못 쓴다
+        self.assertEqual(put('review_all', {'tool': 'search_notices', 'arguments': {'query': 'AI'}, 'criteria': 'x'}, ['soon'])['arguments'],
+                         {'query': 'AI', 'start_from': '2026-12-08'})
+        self.assertEqual(put('search_notices', {'query': 'AI'}, ['soon'], '지금 접수 중인 AI 공고'), {'query': 'AI'})      # 질문이 우선
+        self.assertEqual(put('search_notices', {'query': 'AI'}, None), {'query': 'AI'})
+        self.assertEqual(put('get_notice', {'notice_id': 'x'}, ['soon']), {'notice_id': 'x'})
+
+    def test_an_answer_against_the_chosen_status_is_sent_back_once(self):
+        from datetime import date
+        book = SimpleNamespace(items=[{'n': 1, 'facts': [['접수', f'2020-01-01 ~ {date.today().year + 1}-12-31']]}])
+        local = SimpleNamespace(sources=book, status=['soon'], specs=lambda: [])
+        replies = [{'content': '| 공고 | 마감 |\n|---|---|\n| 가[1] | 12-31 |\n(조건: 전국 · 접수 예정)'},
+                   {'content': '접수 예정인 공고는 없습니다. (조건: 전국 · 접수 예정)'}]
+        llm, events = ScriptedLlm(replies), []
+        outcome = asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '공고 찾아줘'}], Limits(),
+                                        events.append, local))
+        self.assertEqual((outcome.answer, len(llm.requests)), ('접수 예정인 공고는 없습니다. (조건: 전국 · 접수 예정)', 2))
+        self.assertIn('[1]은 이미 접수 중인 공고', llm.requests[1][0][-1]['content'])
 
 
 class FileHonestyTests(unittest.TestCase):
@@ -1191,7 +1298,7 @@ class ContextTests(unittest.TestCase):
             path = Path(folder) / 'config.toml'
             path.write_text('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\ncontext_window = 131072\n', encoding='utf-8')
             self.assertEqual(Settings.load(path).llm.context_window, 131072)
-        self.assertEqual(Llm('http://x/v1', 'm').context_window, 262144)
+        self.assertEqual(Llm('http://x/v1', 'm').context_window, 1048576)
 
 
 class ChatRecordTests(unittest.TestCase):
@@ -1235,3 +1342,67 @@ class ChatRecordTests(unittest.TestCase):
         self.assertIn('「엑셀로 줘」에 대한 답에서 만든 파일: 강원 공고.xlsx (file_id: f1)', note)
         self.assertIn('file_id 는 답에 적지 않습니다', note)
         self.assertNotIn('stopped', client.get('/api/conversations/' + done['conversation_id']).json()['messages'][-1])
+
+
+class DailySectionsTests(unittest.TestCase):
+    def test_a_daily_report_missing_a_section_is_sent_back_once(self):
+        from chat import tasks
+        order = tasks.daily_instruction({'title': 'x', 'what': 'x'}, '2026-12-09')
+        rule = '|' + '---|' * len(tasks.NOTICE_COLUMNS)
+        row = '| 가[1] | 전국 | 2026-12-31 | 내용. | 공고문 확인 | 공고문 확인 | 가능 — 전국 |'
+        first = '\n'.join(['**이번 주 마감**', '', tasks.NOTICE_HEADER, rule, row, '', '**새 공고**', '', '없음', '', '**접수 예정**', '', '없음'])
+        second = first.replace('**접수 예정**', '**지금 신청할 수 있는 공고**\n\n없음\n\n**접수 예정**')
+        llm = ScriptedLlm([{'content': first}, {'content': second}, {'content': 'never'}])
+        outcome = asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': order}], Limits()))
+        self.assertEqual(len(llm.requests), 2)
+        self.assertIn('지금 신청할 수 있는 공고', outcome.answer)
+        self.assertIn('"지금 신청할 수 있는 공고" 부분이 없습니다', llm.requests[1][0][-1]['content'])
+
+    def test_chat_answers_are_not_checked_for_daily_sections(self):
+        from chat import tasks
+        rule = '|' + '---|' * len(tasks.NOTICE_COLUMNS)
+        answer = '\n'.join([tasks.NOTICE_HEADER, rule, '| 가[1] | 전국 | 2026-12-31 | 내용. | 공고문 확인 | 공고문 확인 | 가능 — 전국 |'])
+        llm = ScriptedLlm([{'content': answer}])
+        run(llm, FakeHub({}), '의료 AI 공고 찾아줘')
+        self.assertEqual(len(llm.requests), 1)
+
+
+class OpenClaimTests(unittest.TestCase):
+    TEXT = '\n'.join(['접수 예정 1건과 접수 중인 공고 2건입니다.', '', '**접수 예정**', '', '| 공고 | 기간 |', '|---|---|', '| 가[1] | 2027-01-04~ |', '',
+                      '**지금 접수 중이며 닿는 공고(참고)**', '', '| 공고 | 기간 |', '|---|---|', '| 나[2] | 12-17~ |', '| 다[3] | 12-15~ |'])
+
+    def book(self):
+        from datetime import date, timedelta
+        later = lambda days: (date.today() + timedelta(days=days)).isoformat()
+        return SimpleNamespace(items=[{'n': 1, 'facts': [['접수', f'{later(30)} ~ {later(60)}']]}, {'n': 2, 'facts': [['접수', f'{later(8)} ~ {later(28)}']]},
+                                      {'n': 3, 'facts': [['접수', f'{later(6)} ~ {later(15)}']]}])
+
+    def test_open_heading_over_not_started_notices_is_found_and_fixed(self):
+        from datetime import date
+        self.assertEqual(agent._wrong_open(self.TEXT, self.book(), date.today()), {2: 'soon', 3: 'soon'})
+        fixed, count = agent._fix_status(self.TEXT, self.book())
+        self.assertEqual(count, 1)
+        self.assertIn('**접수 예정이며 닿는 공고(참고)**', fixed)
+
+    def test_wrong_open_claim_is_sent_back_once(self):
+        local = SimpleNamespace(sources=self.book(), specs=lambda: [])
+        llm = ScriptedLlm([{'content': self.TEXT}, {'content': '접수 예정 3건입니다.'}])
+        outcome = asyncio.run(agent.run(llm, FakeHub({}), [{'role': 'system', 'content': 'S'}, {'role': 'user', 'content': '공고 찾아줘'}], Limits(), None, local))
+        self.assertEqual((outcome.answer, len(llm.requests)), ('접수 예정 3건입니다.', 2))
+        self.assertIn('[2] [3]은 접수 시작 전(접수 예정)인 공고', llm.requests[1][0][-1]['content'])
+
+
+class EndedWebRowTests(unittest.TestCase):
+    def test_web_rows_ended_by_status_cell_or_period_are_dropped(self):
+        from datetime import date
+        text = '\n'.join(['웹에서 찾은 사업입니다.', '', '| 사업명 | 접수 기간 | 상태 |', '|---|---|---|',
+                          '| 가 | 2026.7.6~8.12 | 접수 중 [14] |', '| 나 | 2026.5.26~6.12 | 마감 [14] |', '| 다 | 2026.11.24~12.1 (8일 전 마감) | 확인 [17] |',
+                          '| 라 | 2026.10.19 게시, 마감 2026.10.30 | 원문 미확인 [7] |', '| 마 | 모집 공고 없음 | 공고 없음 [16] |',
+                          '| 바 | 2026.12.15~2027.1.6 | 예정 [8] |', '| 사 | 2026.12.1~1.6 | 예정 [9] |'])
+        fixed, count = agent._drop_off_status(text, SimpleNamespace(items=[]), ['soon'], date(2026, 12, 9))
+        self.assertEqual(count, 4)
+        for name in ('| 가 |', '| 나 |', '| 다 |', '| 라 |'):
+            self.assertNotIn(name, fixed)
+        for name in ('| 마 |', '| 바 |', '| 사 |'):
+            self.assertIn(name, fixed)
+        self.assertEqual(agent._drop_off_status(text, SimpleNamespace(items=[]), ['soon', 'closed'], date(2026, 12, 9))[1], 0)

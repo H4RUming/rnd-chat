@@ -22,11 +22,12 @@ class ColumnTests(unittest.TestCase):
         # 8라운드: 내용 요약 → 사업 내용. 9라운드: 지원 금액
         self.assertEqual(tasks.NOTICE_COLUMNS, ('공고명', '지역', '신청 마감', '사업 내용', '지원 금액', '준비할 것', '내 조건'))
         self.assertEqual(tasks.NOTICE_HEADER, '| 공고명 | 지역 | 신청 마감 | 사업 내용 | 지원 금액 | 준비할 것 | 내 조건 |')
-        order = tasks.instruction({'kind': tasks.DAILY, 'topics': ['인공지능'], 'title': '데일리 보고', 'what': 'x'}, DAY)
-        self.assertIn(tasks.NOTICE_HEADER, order)
-        for expected in ('이 일곱 개를', '단계(기간) 하는 일: 금액', '총액은 공고문에 적혀 있을 때만', '내 조건은 늘 맨 끝 칸', '두 문장으로 풀어 씁니다', '제목을 되풀이하지 않습니다', '신청 대상(누가 신청하는지)은 칸으로 따로 두지 않습니다', 'documents',
-                         '"공고문 확인"이라고만', '110자 이내', '빈 항목 이름만 적지 않고', '판정은 내 정보 안내대로'):
-            self.assertIn(expected, order)
+        # 12-09: 칸은 공고마다 따로 쓴다(rows). 칸 규칙은 CELL_RULES, 금액 규칙은 MONEY_PROMPT 에 있다
+        for expected in ('두 문장으로 풀어 씁니다', '제목을 되풀이하지 않습니다', 'documents', '"공고문 확인"이라고만', '110자 이내', '빈 항목 이름만 적지 않고',
+                         '판정은 위 내 정보 안내대로'):
+            self.assertIn(expected, tasks.CELL_RULES)
+        for expected in ('단계(기간) 하는 일: 금액', '총액은 공고문에 적혀 있을 때만'):
+            self.assertIn(expected, tasks.MONEY_PROMPT)
         header = tasks.NOTICE_HEADER.strip('|').split('|')
         columns = mailer.notice_columns(header)
         self.assertEqual(tasks._prepare_at(columns, [cell.strip() for cell in header]), 5)

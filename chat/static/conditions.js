@@ -1,15 +1,23 @@
-// 검색 조건(지역·분야·기간)과 내 회사 요약. app.js · profile.js 다음에 읽혀 그 안의 el · icon · api · state · bindMenu · openSheet 등을 쓴다.
-// - 빈 새 대화(첫 화면, body.empty): 입력창 아래 줄 안의 고르기 셋(지역 · 분야 · 기간)과 그 아래 "내 회사" 줄.
+// 검색 조건(지역·분야·상태·기간)과 내 회사 요약. app.js · profile.js 다음에 읽혀 그 안의 el · icon · api · state · bindMenu · openSheet 등을 쓴다.
+// - 빈 새 대화(첫 화면, body.empty): 입력창 아래 줄 안의 고르기 셋(지역 · 분야 · 상태·기간)과 그 아래 "내 회사" 줄.
 // - 글이 있는 대화: 오른쪽 "내 조건" 패널(#conds). 좁은 화면에서는 입력창 위 한 줄(#condstrip)이 같은 패널을 아래 시트로 연다.
 // 어느 쪽이든 같은 조건(/api/conditions 에 저장)을 고친다. 고르기·칩은 폭이 정해져 있어 무엇을 골라도 크기가 바뀌지 않는다.
 'use strict';
 
 const fieldsLabel = (fields) => (fields.length <= 2 ? fields.join('·') : `${fields[0]} 외 ${fields.length - 1}`);
-const PERIOD_NAMES = {open: '접수 중', '1m': '최근 1개월', '3m': '최근 3개월', '1y': '최근 1년', year: '올해'};
-const periodLabel = (period) => {                           // 서버의 conditions.period_label 과 같다
-  if (period.kind !== 'custom') return PERIOD_NAMES[period.kind] || '접수 중';
+const PERIOD_NAMES = {'1m': '최근 1개월', '3m': '최근 3개월', '1y': '최근 1년', year: '올해'};
+const STATUS_NAMES = {open: '접수 중', soon: '접수 예정', closed: '마감'};
+const DEFAULT_STATUS = ['open', 'soon'];
+const periodLabel = (period) => {                           // 서버의 conditions.period_label 과 같다(전체면 빈 글)
+  if (period.kind !== 'custom') return PERIOD_NAMES[period.kind] || '';
   return period.from && period.to ? `${period.from}~${period.to}` : period.from ? `${period.from}부터` : `${period.to}까지`;
 };
+const statusOf = (now) => (Array.isArray(now && now.status) && now.status.length ? now.status : DEFAULT_STATUS);
+const statusLabel = (status) => {                           // 서버의 conditions.status_label 과 같다: 접수 중·예정 | 접수 예정·마감 | 마감
+  const names = status.map((kind) => STATUS_NAMES[kind]).filter(Boolean);
+  return names.map((name, at) => (at && names[0] === '접수 중' && name === '접수 예정' ? '예정' : name)).join('·');
+};
+const whenLabel = (now) => [statusLabel(statusOf(now)), periodLabel((now && now.period) || {kind: 'all'})].filter(Boolean).join(' · ');
 const regionsOf = (now) => (Array.isArray(now && now.region) ? now.region : now && now.region ? [now.region] : []);      // 예전 모양(한 지역)도 받는다
 const regionLabel = (now) => {                              // 전국 | 강원·충북 · 전국 포함 | 서울·부산 외 3
   const list = regionsOf(now);
@@ -51,6 +59,13 @@ function pickField(tag) {
   const tags = state.tags || [], fields = (state.conditions.fields || []).filter((field) => tags.includes(field));
   setCondition({fields: tags.filter((other) => (other === tag ? !fields.includes(tag) : fields.includes(other)))});
 }
+function pickStatus(kind) {                                 // 켜고 끈다. 마지막 하나는 끌 수 없다. 마감을 켤 때 기간이 전체면 최근 1년으로
+  const now = statusOf(state.conditions), on = now.includes(kind);
+  if (on && now.length === 1) return;
+  const status = Object.keys(STATUS_NAMES).filter((other) => (other === kind ? !on : now.includes(other)));
+  const period = state.conditions.period || {kind: 'all'};
+  setCondition(kind === 'closed' && !on && period.kind === 'all' ? {status, period: {kind: '1y', from: '', to: ''}} : {status});
+}
 function pickPeriod(kind) {
   if (kind === 'custom') { condUi.periodDraft = true; paintConditions(); return; }
   condUi.periodDraft = false;
@@ -83,7 +98,7 @@ function periodRange(period) {                              // 직접 지정: �
 }
 
 // ── 첫 화면: 입력창 안의 고르기 셋 ──
-const SELECTORS = [{key: 'region', title: '지역'}, {key: 'fields', title: '분야'}, {key: 'period', title: '기간'}];
+const SELECTORS = [{key: 'region', title: '지역'}, {key: 'fields', title: '분야'}, {key: 'period', title: '상태·기간'}];
 
 function buildSelectors() {
   const row = $('selectors');
@@ -141,8 +156,13 @@ function fieldChoices(className) {
   return el('div', {class: className}, ...tags.map((tag) => toggleButton(tag, fields.includes(tag), 'f:' + tag, () => pickField(tag))));
 }
 
+function statusChoices(className) {
+  const status = statusOf(state.conditions);
+  return el('div', {class: className}, ...Object.entries(STATUS_NAMES).map(([kind, name]) => toggleButton(name, status.includes(kind), 's:' + kind, () => pickStatus(kind))));
+}
+
 function periodChoices(className) {
-  const period = state.conditions.period || {kind: 'open'}, custom = period.kind === 'custom' || condUi.periodDraft;
+  const period = state.conditions.period || {kind: 'all'}, custom = period.kind === 'custom' || condUi.periodDraft;
   return el('div', {class: className}, ...(state.choices.periods || []).map((entry) => toggleButton(
     entry.name, entry.kind === 'custom' ? custom : period.kind === entry.kind && !condUi.periodDraft, 'p:' + entry.kind, () => pickPeriod(entry.kind))));
 }
@@ -151,8 +171,8 @@ function paintSelectors() {
   if (!condUi.built) buildSelectors();
   const now = state.conditions, tags = state.tags || [];
   const fields = (now.fields || []).filter((field) => tags.includes(field));
-  const period = now.period || {kind: 'open'};
-  const values = {region: regionLabel(now), fields: fields.length ? fieldsLabel(fields) : '전체', period: periodLabel(period)};
+  const period = now.period || {kind: 'all'};
+  const values = {region: regionLabel(now), fields: fields.length ? fieldsLabel(fields) : '전체', period: whenLabel(now)};
   for (const entry of SELECTORS) {
     entry.value.textContent = values[entry.key];
     entry.button.setAttribute('aria-label', `${entry.title}: ${values[entry.key]}`);
@@ -163,7 +183,7 @@ function paintSelectors() {
         const edit = el('button', {type: 'button', class: 'menu-link', 'data-k': 'edit'}, icon(tags.length ? 'edit' : 'plus'), el('span', {text: tags.length ? '관심 분야 고치기' : '관심 분야 고르기'}));
         edit.addEventListener('click', () => { closeMenus(); openSheet('tags'); });
         entry.menu.replaceChildren(fieldChoices('choices'), edit);
-      } else entry.menu.replaceChildren(periodChoices('grid-chips period'), period.kind === 'custom' || condUi.periodDraft ? periodRange(period) : '');
+      } else entry.menu.replaceChildren(statusChoices('grid-chips period status'), periodChoices('grid-chips period'), period.kind === 'custom' || condUi.periodDraft ? periodRange(period) : '');
     });
   }
 }
@@ -200,7 +220,7 @@ function segment(options, className) {                     // options: [{label, 
 function paintPanel() {
   const box = $('conds'), now = state.conditions, data = companyData();
   const picked = regionsOf(now), tags = state.tags || [], fields = (now.fields || []).filter((field) => tags.includes(field));
-  const period = now.period || {kind: 'open'};
+  const period = now.period || {kind: 'all'}, status = statusOf(now);
   const edit = (section) => () => { closeCondSheet(); openSheet(section); };
   const head = el('div', {class: 'conds-head'}, el('strong', {text: '내 조건'}), el('span', {class: 'spacer'}));
   const all = el('button', {type: 'button', class: 'link', 'data-k': 'all', text: '모두 고치기'});
@@ -229,6 +249,7 @@ function paintPanel() {
                          {label: only, on: picked.length && !now.nationwide, disabled: !picked.length, key: 'n:off', pick: () => setCondition({nationwide: false})}], 'two');
   const fold = condUi.regionsOpen ? el('button', {type: 'button', class: 'link fold', 'data-k': 'fold', text: '접기'}) : null;
   if (fold) fold.addEventListener('click', () => { condUi.regionsOpen = false; paintConditions(); });
+  const statuses = segment(Object.entries(STATUS_NAMES).map(([kind, name]) => ({label: name, on: status.includes(kind), key: 's:' + kind, pick: () => pickStatus(kind)})));
   const custom = period.kind === 'custom' || condUi.periodDraft;
   const periods = segment((state.choices.periods || []).map((entry) => ({
     label: entry.kind === '1m' || entry.kind === '3m' || entry.kind === '1y' ? entry.name.replace('최근 ', '') : entry.name,
@@ -237,7 +258,7 @@ function paintPanel() {
   keepFocus(box, () => {
     const scroll = box.scrollTop;
     box.replaceChildren(head, block('회사', company), block('찾을 분야', fieldBox), block('찾을 지역', regionBox, scope),
-                        block('기간', periods, custom ? periodRange(period) : ''));
+                        block('상태', statuses), block('기간', periods, custom ? periodRange(period) : ''));
     box.scrollTop = scroll;
   });
 }
@@ -246,7 +267,7 @@ function paintStrip() {
   const strip = $('condstrip'), now = state.conditions, data = companyData();
   const tags = state.tags || [], fields = (now.fields || []).filter((field) => tags.includes(field));
   const who = data ? companyShort(data) : '';
-  const rest = [regionLabel(now), fields.length ? fieldsLabel(fields) : '', periodLabel(now.period || {kind: 'open'})].filter(Boolean).join(' · ');
+  const rest = [regionLabel(now), fields.length ? fieldsLabel(fields) : '', whenLabel(now)].filter(Boolean).join(' · ');
   strip.replaceChildren(el('span', {class: 'strip-text'}, who ? el('b', {text: who}) : null, el('span', {text: (who ? ' · ' : '') + rest})), icon('sliders'));
   strip.setAttribute('aria-label', '내 조건');
 }

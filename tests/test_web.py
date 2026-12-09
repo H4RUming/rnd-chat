@@ -211,20 +211,21 @@ class WebTests(unittest.TestCase):
 
     def test_search_conditions_are_kept_per_account_and_told_to_the_model(self):
         kim, lee = self.client('kim'), self.client('lee', 'plain-password')
-        OPEN = {'kind': 'open', 'from': '', 'to': ''}
+        OPEN, STATUS = {'kind': 'all', 'from': '', 'to': ''}, ['open', 'soon']
         me = kim.get('/api/me').json()
-        self.assertEqual((me['conditions'], me['tags']), ({'region': [], 'nationwide': True, 'fields': [], 'period': OPEN}, []))      # 전국은 처음부터 켜져 있다
-        self.assertTrue('강원' in me['choices']['regions'] and ['open', '1m', '3m', '1y', 'year', 'custom'] == [entry['kind'] for entry in me['choices']['periods']])
+        self.assertEqual((me['conditions'], me['tags']), ({'region': [], 'nationwide': True, 'fields': [], 'status': STATUS, 'period': OPEN}, []))      # 전국은 처음부터 켜져 있다
+        self.assertTrue('강원' in me['choices']['regions'] and ['all', '1m', '3m', '1y', 'year', 'custom'] == [entry['kind'] for entry in me['choices']['periods']]
+                        and ['open', 'soon', 'closed'] == [entry['kind'] for entry in me['choices']['statuses']])
         self.ask(kim, '지원사업 알려줘')
         self.assertNotIn('검색 조건', self.local.system_note)                 # 고른 것이 없으면 모델에 아무 말도 덧붙이지 않는다
         saved = kim.post('/api/conditions', json={'region': '강원', 'applicant': '개인사업자', 'closed': False, 'extra': 1}, headers=API)      # 예전 모양(한 지역)도 받는다
-        self.assertEqual(saved.json()['conditions'], {'region': ['강원'], 'nationwide': True, 'fields': [], 'period': OPEN})
+        self.assertEqual(saved.json()['conditions'], {'region': ['강원'], 'nationwide': True, 'fields': [], 'status': STATUS, 'period': OPEN})
         self.assertEqual(kim.get('/api/me').json()['conditions']['region'], ['강원'])
         self.assertEqual(lee.get('/api/me').json()['conditions']['region'], [])       # 다른 계정의 것은 그대로다
         self.ask(kim, '지원사업 알려줘')
         system = self.local.system_note
-        for expected in ('- 지역: 강원과 전국', 'region 에 "강원,전국"', '지금 접수 중인 공고만 찾습니다(search_notices)',
-                         '(조건: 강원 · 전국 포함 · 접수 중)', '질문이 우선', '강원과 전국이 각각 몇 건'):
+        for expected in ('- 지역: 강원과 전국', 'region 에 "강원,전국"', '지금 게시 중인 공고 search_notices 로 찾습니다',
+                         '(조건: 강원 · 전국 포함 · 접수 중·예정)', '질문이 우선', '강원과 전국이 각각 몇 건'):
             self.assertIn(expected, system)
         self.assertNotIn('신청 주체', system)                                    # 신청 주체는 내 정보(기업 형태)로 옮겼다
         # 전국은 지역을 고른 뒤에만 끌 수 있다: 끄면 그 지역 공고만 찾는다
@@ -232,13 +233,13 @@ class WebTests(unittest.TestCase):
         self.assertEqual((only['region'], only['nationwide']), (['강원'], False))
         self.ask(kim, '지원사업 알려줘')
         self.assertIn('- 지역: 강원만', self.local.system_note)
-        self.assertIn('(조건: 강원 · 접수 중)', self.local.system_note)
+        self.assertIn('(조건: 강원 · 접수 중·예정)', self.local.system_note)
         self.assertEqual(kim.post('/api/conditions', json={'nationwide': False}, headers=API).json()['conditions']['nationwide'], True)
         # 고를 수 없는 값은 버린다. 예전 "마감 포함"(closed)은 최근 1년(등록일 기준, 마감 포함)으로 옮긴다
         self.assertEqual(kim.post('/api/conditions', json={'region': '화성', 'applicant': ['x'], 'closed': True}, headers=API).json()['conditions'],
-                         {'region': [], 'nationwide': True, 'fields': [], 'period': {'kind': '1y', 'from': '', 'to': ''}})
+                         {'region': [], 'nationwide': True, 'fields': [], 'status': ['open', 'soon', 'closed'], 'period': {'kind': '1y', 'from': '', 'to': ''}})
         self.ask(kim, '지원사업 알려줘')
-        self.assertIn('마감된 공고 포함', self.local.system_note)
+        self.assertIn('마감된 공고까지 찾으므로', self.local.system_note)
         self.assertIn('search_history 에 posted_from="', self.local.system_note)
         self.assertIn('- 지역: 전국(지역을 가리지 않고', self.local.system_note)
         self.assertEqual(kim.post('/api/conditions', content=b'{', headers=API).status_code, 400)
@@ -248,12 +249,12 @@ class WebTests(unittest.TestCase):
         self.assertEqual((many['region'], many['nationwide'], many['period']['kind']), (['강원', '충북'], True, 'year'))
         self.ask(kim, '지원사업 알려줘')
         year = __import__('datetime').date.today().year
-        for expected in ('- 지역: 강원·충북과 전국', 'region 에 "강원,충북,전국"', '고른 지역 각각과 전국이 몇 건', '(조건: 강원·충북 · 전국 포함 · 올해)',
+        for expected in ('- 지역: 강원·충북과 전국', 'region 에 "강원,충북,전국"', '고른 지역 각각과 전국이 몇 건', '(조건: 강원·충북 · 전국 포함 · 접수 중·예정·마감 · 올해)',
                          f'posted_from="{year}-01-01"'):
             self.assertIn(expected, self.local.system_note)
         kim.post('/api/conditions', json={'region': ['경기', '대구'], 'nationwide': False, 'period': {'kind': 'custom', 'from': '2026-06-30', 'to': '2026-01-01'}}, headers=API)
         self.ask(kim, '지원사업 알려줘')
-        for expected in ('- 지역: 대구·경기만', 'region 에 "대구,경기"를 넣습니다', '고른 지역 각각이 몇 건', '(조건: 대구·경기 · 2026-01-01~2026-06-30)',
+        for expected in ('- 지역: 대구·경기만', 'region 에 "대구,경기"를 넣습니다', '고른 지역 각각이 몇 건', '(조건: 대구·경기 · 접수 중·예정·마감 · 2026-01-01~2026-06-30)',
                          'posted_from="2026-01-01", posted_to="2026-06-30"'):
             self.assertIn(expected, self.local.system_note)
         # 분야는 관심 분야 태그 가운데서만 고른다. 태그에서 빠지면 조건에서도 빠진다
@@ -263,7 +264,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(chosen['fields'], ['디지털헬스', '양자 센서'])
         self.ask(kim, '공고 찾아줘')
         for expected in ('- 분야: 디지털헬스·양자 센서', '디지털헬스: "디지털헬스|디지털 헬스|헬스케어|원격의료|웰니스"', '양자 센서: "양자 센서"',
-                         '(조건: 전국 · 디지털헬스·양자 센서 · 최근 3개월)', 'and_text'):
+                         '(조건: 전국 · 디지털헬스·양자 센서 · 접수 중·예정·마감 · 최근 3개월)', 'and_text'):
             self.assertIn(expected, self.local.system_note)
         kim.post('/api/profile', json={'tags': ['인공지능', '양자 센서']}, headers=API)
         self.assertEqual(kim.get('/api/me').json()['conditions']['fields'], ['양자 센서'])
@@ -664,7 +665,7 @@ class WebTests(unittest.TestCase):
                 self.asked.append((questions, list(muted)))
                 return self.topics
             for module, name, fake in ((web.brief, 'interests', interests),
-                                       (web.mailer, 'send', lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain)))):
+                                       (web.mailer, 'send', lambda mail, to, subject, page, plain, **more: self.sent.append((to, subject, page, plain)))):
                 self.addCleanup(setattr, module, name, getattr(module, name))
                 setattr(module, name, fake)
         self.app = web.create_app(settings, self.users, runner=self.runner, throttle=self.throttle)
@@ -892,9 +893,9 @@ class WebTests(unittest.TestCase):
         self.signup_settings = dataclasses.replace(
             self.settings, signup=Signup(enabled=True, admin='kim', **options), briefing=Briefing(app_url='https://rnd.test'),
             mail=Mail(username='bot@gmail.com', password='app-password'), users=({'name': 'kim', 'email': 'kim@example.org'}, {'name': 'lee'}))
-        self.sent = []
+        self.sent, self.attached = [], []
         self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain))
+        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.restart()
 
     def apply(self, client, name, email, password):
@@ -988,9 +989,9 @@ class WebTests(unittest.TestCase):
 [mail]\nusername = "bot@gmail.com"\npassword = "app-password"\n\n[briefing]\napp_url = "https://rnd.test"\n\n[signup]\nenabled = true\nadmin = "kim"\nnotify = "boss@example.org"\n""", encoding='utf-8')
         settings = Settings.load(config)
         self.assertEqual((settings.config, settings.signup.notify), (str(config), 'boss@example.org'))
-        self.sent = []
+        self.sent, self.attached = [], []
         self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain: self.sent.append((to, subject, page, plain))
+        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.app = web.create_app(settings, auth.Users(list(settings.users)), runner=lambda *args: None, throttle=self.throttle)
         guest = self.client()
         for name in ('박연구', 'choi'):
@@ -1031,7 +1032,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual((guest.get('/signup').status_code, guest.get('/api/me').status_code, 'set-cookie' in guest.get('/signup').headers), (200, 401, False))
         # 로그인 화면은 스스로 로그인 여부를 확인해 가려던 곳으로 보낸다(다른 사이트에서 넘어온 첫 요청에는 쿠키가 실리지 않는다)
         script = guest.get('/static/login.js').text
-        self.assertTrue("fetch('/api/me'" in script and "location.replace(onward ? '/?view=accounts' : '/')" in script and 'name="next"' in guest.get('/login').text)
+        self.assertTrue("fetch('/api/me'" in script and 'location.replace(target)' in script and 'daily-' in script and 'name="next"' in guest.get('/login').text)
         # 로그인한 사람이 회원가입 화면을 열어도 본 화면으로 튀지 않는다
         self.assertEqual((kim.get('/signup').status_code, 'location' in kim.get('/signup').headers), (200, False))
         # 로그인하면 기억해 둔 곳으로 간다. 정해 둔 값이 아니면 무시한다

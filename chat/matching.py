@@ -100,10 +100,29 @@ def regions(text: str) -> list[str]:
     return sorted(found, key=found.get)
 
 
+_HEAD_OFFICE = re.compile(r'본사|주된\s*사무소|본점')
+
+
 def _region_check(text: str, company: dict[str, Any]) -> tuple[str, str] | None:
-    region, city = company.get('region') or '', _stem(company.get('city') or '')
-    if not region:
+    """소재지 조건. 소재지가 여러 곳이면 곳마다 따져 한 곳이라도 맞으면 충족이다. 다만 공고가 본사 소재를 따지는데 맞는 곳이 첫 곳(본사인지
+    모른다)이 아니면 대조로 둔다. 어느 곳도 맞지 않으면 첫 곳의 결과(어긋남·시군 미입력)를 쓴다."""
+    places = company.get('places') or ([{'region': company.get('region') or '', 'city': company.get('city') or ''}] if company.get('region') else [])
+    if not places:
         return ('missing', '소재지 미입력') if interests._NEEDS['region'].search(text) else None
+    results = [_place_check(text, place['region'], _stem(place.get('city') or '')) for place in places]
+    if len(places) == 1:
+        return results[0]
+    for at, result in enumerate(results):
+        if result and result[0] == 'ok':
+            if at and _HEAD_OFFICE.search(text):
+                return 'value', f'소재지({"·".join(interests.place_names(company))}) 대조 — 본사 기준'
+            return result
+    if any(result is None for result in results):
+        return None
+    return next((result for result in results if result[0] == 'missing'), results[0])
+
+
+def _place_check(text: str, region: str, city: str) -> tuple[str, str] | None:
     named_cities, named_regions = cities(text), regions(text)
     if city and city in named_cities:
         return 'ok', f'소재지 충족({city})'
@@ -312,7 +331,7 @@ def check(text: Any, company: dict[str, Any] | None, today: date | None = None) 
         if not interests._NEEDS[key].search(text):
             continue
         value = company.get(key)
-        if value in ('', None):
+        if value in ('', None, []):
             found.append((key, 'missing', f'{interests.FACTS[key]} 미입력'))
         else:
             found.append((key, 'value', f'{interests.FACTS[key]}({interests._value(company, key, today)}) 대조'))

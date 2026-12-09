@@ -18,8 +18,11 @@ class Llm:
     temperature: float = 0.0
     max_tokens: int = 4096
     thinking: str = ''                   # 'on' | 'off' | ''(모델 기본). 생각하는 모델이 답하기 전에 따져 보게 할지
+    effort: str = 'xhigh'                # 생각을 켰을 때의 깊이(reasoning_effort): low | high | xhigh
+    thinking_budget: int = 32768         # 생각을 켰을 때 속생각 길이의 상한(토큰). 답의 길이(max_tokens)와 따로 센다
     timeout: float = 300.0
-    context_window: int = 262144         # 모델이 한 번에 읽을 수 있는 토큰 수. 한 번의 요청이 이것의 70%를 넘으면 앞선 결과를 줄여 이어 간다
+    context_window: int = 1048576        # 모델이 한 번에 읽을 수 있는 토큰 수. 한 번의 요청이 이것의 70%를 넘으면 앞선 결과를 줄여 이어 간다
+    parallel: int = 8                    # 한 작업(공고마다 칸 쓰기, 전체 확인)이 모델 서버에 한꺼번에 보내는 호출 수(서버는 10개까지 받는다. 채팅 몫을 남긴다)
 
 
 @dataclass(frozen=True)
@@ -31,7 +34,7 @@ class Agent:
     turn_result_chars: int = 300000      # 질문 하나에서 모델에 넘기는 도구 결과의 합(모델이 한 번에 읽을 수 있는 양을 넘지 않게)
     turn_prompt_tokens: int = 2000000    # 질문 하나에 모델이 읽는 토큰의 합이 이만큼을 넘으면 더 찾지 않고 답하게 한다(헤매는 실행을 묶는 안전장치. 문맥은 줄여 가며 이어 가므로 보통은 닿지 않는다)
     max_images: int = 4
-    thinking_steps: int = 1              # [llm] thinking 이 켜져 있을 때, 질문마다 앞의 몇 단계까지 속생각을 쓸지(0 이면 모든 단계)
+    thinking_steps: int = 0              # [llm] thinking 이 켜져 있을 때, 질문마다 앞의 몇 단계까지 속생각을 쓸지(0 이면 모든 단계)
     thinking_tokens: int = 4000          # 속생각을 쓰는 단계의 길이 상한(속생각 + 답). 넘으면 생각 없이 다시 묻는다
 
 
@@ -128,18 +131,21 @@ class Settings:
         users = tuple(entry for entry in config.get('users', []) if isinstance(entry, dict))
         return cls(
             llm=Llm(base_url=base_url, model=str(llm['model']).strip(), api_key=str(llm.get('api_key') or '').strip(),
-                    temperature=_number(llm, 'temperature', 0.0, 0.0, 2.0), max_tokens=int(_number(llm, 'max_tokens', 4096, 64, 65536)),
+                    temperature=_number(llm, 'temperature', 0.0, 0.0, 2.0), max_tokens=int(_number(llm, 'max_tokens', 4096, 64, 131072)),
                     timeout=_number(llm, 'timeout', 300.0, 5.0, 3600.0),
-                    context_window=int(_number(llm, 'context_window', 262144, 4096, 10000000)),
+                    context_window=int(_number(llm, 'context_window', 1048576, 4096, 10000000)),
+                    effort=_choice(llm, 'effort', 'xhigh', ('low', 'high', 'xhigh')),
+                    thinking_budget=int(_number(llm, 'thinking_budget', 32768, 256, 262144)),
+                    parallel=int(_number(llm, 'parallel', 8, 1, 64)),
                     thinking={True: 'on', False: 'off'}[_flag(llm, 'thinking', True)] if 'thinking' in llm else ''),
             agent=Agent(max_steps=int(_number(agent, 'max_steps', 24, 1, 100)),
-                        tool_result_chars=int(_number(agent, 'tool_result_chars', 100000, 1000, 400000)),
-                        turn_result_chars=int(_number(agent, 'turn_result_chars', 300000, 10000, 2000000)),
+                        tool_result_chars=int(_number(agent, 'tool_result_chars', 100000, 1000, 1000000)),
+                        turn_result_chars=int(_number(agent, 'turn_result_chars', 300000, 10000, 4000000)),
                         turn_prompt_tokens=int(_number(agent, 'turn_prompt_tokens', 2000000, 20000, 20000000)),
                         sweep_max_items=int(_number(agent, 'sweep_max_items', 5000, 100, 200000)),
                         sweep_seconds=_number(agent, 'sweep_seconds', 600.0, 10.0, 7200.0),
                         max_images=int(_number(agent, 'max_images', 4, 0, 16)),
-                        thinking_steps=int(_number(agent, 'thinking_steps', 1, 0, 50)),
+                        thinking_steps=int(_number(agent, 'thinking_steps', 0, 0, 50)),
                         thinking_tokens=int(_number(agent, 'thinking_tokens', 4000, 256, 65536))),
             servers=tuple(servers),
             web=Web(host=str(web.get('host') or '127.0.0.1'), port=int(_number(web, 'port', 8080, 1, 65535)),
@@ -241,6 +247,13 @@ def _flag(table: dict[str, Any], name: str, default: bool) -> bool:
     value = table.get(name, default)
     if not isinstance(value, bool):
         raise ValueError(f'설정 {name} 은 true 또는 false 여야 합니다')
+    return value
+
+
+def _choice(table: dict[str, Any], name: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = str(table.get(name, default)).strip()
+    if value not in allowed:
+        raise ValueError(f'설정 {name} 은 {", ".join(allowed)} 가운데 하나여야 합니다')
     return value
 
 

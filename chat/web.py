@@ -45,7 +45,7 @@ from starlette.routing import Route
 
 from . import agent, brief, conditions, configfile, docs, editing, files as filestore, geo, hwp, mailer, storage, sweep, tasks
 from . import cards
-from . import interests, matching
+from . import interests, matching, rows
 from .auth import Session, Sessions, Throttle, Users, hash_password
 from .llm import Client, LlmError
 from .localtools import NAMES as LOCAL_TOOLS, LocalTools
@@ -66,6 +66,18 @@ MAX_ATTACHMENTS, EARLIER_PDF_TEXT, EARLIER_OUTLINE = 3, 8000, 5000
 AGENT_TITLE = '에이전트'          # 에이전트 대화의 제목(대화 목록에 보인다)
 DAILY_TIMES = ('08:00', '09:00', '10:00', '13:00', '18:00')      # 설문의 "데일리 보고" 시각(받지 않음은 데일리 보고를 멈춰 둔다)
 ONWARD = {'accounts': '/?view=accounts', 'profile': '/?profile=1'}      # 로그인한 뒤 갈 곳(메일의 링크). 정해 둔 값만 받는다
+_DAILY_NEXT = re.compile(r'daily-(20\d{2}-\d{2}-\d{2})')                # 그 밖에: 메일의 "전체 목록 보기"(그날의 데일리 보고 전체 목록)
+
+
+def onward_of(value: Any) -> str:
+    """로그인한 뒤 갈 곳의 이름(정해 둔 값과 daily-날짜만). 모르는 값이면 빈 글."""
+    value = str(value or '')
+    return value if value in ONWARD or _DAILY_NEXT.fullmatch(value) else ''
+
+
+def onward_url(value: str) -> str:
+    found = _DAILY_NEXT.fullmatch(value or '')
+    return f'/daily/{found[1]}' if found else ONWARD.get(value, '/')
 # 설문에서 고를 수 있는 값(내 정보 GET 이 함께 준다)
 PROFILE_CHOICES = {
     'regions': list(interests.REGIONS), 'cities': {region: list(names) for region, names in matching.CITIES.items()},
@@ -843,6 +855,39 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 log.info('brief topics moved to a task user=%s', owner)
             database.save_profile(owner, {**profile, 'moved': True}, time.time())
 
+    def recent_of(user: str, day: str, sources: Sources) -> dict[str, Any]:
+        """데일리 보고의 "대화에서 찾던 공고"의 근거: 최근 대화에서 물은 것과, 그 대화들의 답에 실렸던 아직 마감 전인 공고.
+        공고는 에이전트 대화의 출처로 올려 두고(번호를 준다) 그 번호를 함께 돌려준다. 모델이 싣지 않은 것은 실행 뒤 tidy 가 덜어 낸다."""
+        now = time.time()
+        talks = [item for item in conversations.items(user) if item.get('kind') != 'assistant' and now - float(item.get('updated') or 0) <= tasks.RECENT_DAYS * 86400]
+        notices: list[dict[str, Any]] = []
+        taken: set[str] = set()
+        for item in sorted(talks, key=lambda item: -float(item.get('updated') or 0)):
+            known = {source['n']: source for source in item.get('sources') or [] if isinstance(source, dict) and 'n' in source}
+            when = time.strftime('%m-%d', time.localtime(float(item.get('updated') or 0)))
+            for message in reversed(item['messages']):
+                if message['role'] != 'assistant':
+                    continue
+                for number in dict.fromkeys(cited_numbers(message['content'])):
+                    source = known.get(number)
+                    url = str((source or {}).get('url') or '')
+                    end = tasks.source_window(source)[1]
+                    if not source or url in taken or not tasks._PBLN.search(url) or (end and end < day) or len(notices) >= tasks.RECENT_NOTICES:
+                        continue
+                    taken.add(url)
+                    mine = sources.adopt(source)
+                    if mine:
+                        notices.append({'n': mine, 'title': source.get('title') or '', 'end': end, 'day': when, 'talk': ' '.join(str(item.get('title') or '').split())[:30]})
+        return {'questions': brief.asked(talks, now, tasks.RECENT_DAYS)[:tasks.RECENT_QUESTIONS], 'notices': notices}
+
+    def full_list(answer: str, items: list[dict[str, Any]], day: str, company: dict[str, Any], chosen: dict[str, Any], topics: list[str]) -> tuple[str, bytes]:
+        """데일리 보고의 전체 목록: (웹 페이지 HTML, 엑셀). 메일에 7건씩만 실은 부분의 나머지("그 밖에 N건")까지 모두 싣는다."""
+        page, _ = mailer.render(tasks.expand(answer, items), items, f'데일리 보고 전체 목록 · {int(day[5:7])}월 {int(day[8:10])}일', briefing.app_url,
+                                day=day, kind=mailer.DAILY, full=f'/daily/{day}?format=xlsx', full_label='엑셀로 받기',
+                                **tasks.daily_mail(company, conditions.where(chosen), topics, ''))
+        data = docs.build_xlsx([{'name': f'전체 목록 {day}', 'columns': list(tasks.REST_COLUMNS), 'rows': tasks.full_rows(answer, items)}])
+        return page, data
+
     async def run_task(user: str, task_id: str, day: str, force: bool = False, mail: bool = False) -> dict[str, Any] | None:
         """맡긴 일 하나를 한다: 찾아서 쓰기 → (알릴 것이 있으면) 에이전트 대화에 올리기 → 메일. force: 화면에서 지금 하라고 한 것(새 것이 없어도 올린다).
         mail: 그 일의 메일 설정과 상관없이 메일로도 보낸다(run_task_now: "어떻게 오는지 메일로 보내줘"). 한 번만 하는 일은 하고 나면 지운다.
@@ -882,8 +927,13 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 task = {**task, 'topics': tags_of(user)}
                 order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user), conditions=conditions.where(chosen),
                                           others=[entry for entry in database.tasks(user) if entry['id'] != task_id and not entry.get('paused')],
-                                          checklists=[entry for entry in checklists.summaries(user) if entry['done'] < entry['total']])
+                                          checklists=[entry for entry in checklists.summaries(user) if entry['done'] < entry['total']],
+                                          recent=(recent := recent_of(user, day, sources)))
                 local.system_note = conditions.note(chosen, daily=True) + profile_note(user, local) + checklists.note(user)      # 내 정보, 체크리스트의 남은 항목·일정까지
+                # 에이전트가 발췌를 받는 순간 그 공고들의 칸(사업 내용·준비할 것·내 조건·지원 금액)을 공고마다 동시에 쓰기 시작한다
+                local.prefetch = rows.Prefetch(state['llm'], hub, lambda: company_of(user), tags_of(user), day)
+                local.chores = any(entry['id'] != task_id and not entry.get('paused') for entry in database.tasks(user)) or bool(
+                    [entry for entry in checklists.summaries(user) if entry['done'] < entry['total']])
             else:
                 order = tasks.instruction(task, day, str(task.get('last_ok') or ''), notes_of(user))
             async with gate:
@@ -894,7 +944,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             if not answer:
                 raise RuntimeError('결과 글이 비어 있습니다')
             if daily:                                            # 공고 표의 마감일·내 조건·요약의 숫자를 원자료(출처·공고문 발췌)와 맞춘다
-                answer = await tasks.settle_report(answer, sources.items, local, day, state['llm'])
+                answer = tasks.check_reasons(await tasks.settle_report(answer, sources.items, local, day, state['llm'], tags_of(user)), sources.items, recent)
             known = {source['n']: source['url'] for source in sources.items}
             cited = [known[number] for number in sorted(cited_numbers(answer)) if number in known]
             kept = {'last_ok': day, 'seen': tasks.remember(task, cited)}
@@ -916,9 +966,15 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             if (task.get('mail') or mail) and mail_ok(user):
                 try:
                     label = tasks.subject(task, day, answer)
-                    page, plain = mailer.render(answer, sources.items, label, briefing.app_url, day=day, kind=mailer.DAILY if daily else mailer.TASK,
+                    attachments: list[tuple[str, bytes]] = []
+                    full = ''
+                    if daily:                                    # 7건씩만 싣고 나머지는 전체 목록(링크·엑셀 첨부)으로
+                        attachments = [(f'데일리 보고 전체 목록 {day}.xlsx', full_list(answer, sources.items, day, company_of(user), chosen, tags_of(user))[1])]
+                        full = f'{briefing.app_url}/daily/{day}' if briefing.app_url and tasks.has_rest(answer) else ''
+                    page, plain = mailer.render(tasks.mail_text(answer) if daily else answer, sources.items, label, briefing.app_url, day=day,
+                                                kind=mailer.DAILY if daily else mailer.TASK, full=full,
                                                 **(tasks.daily_mail(company_of(user), conditions.where(chosen), tags_of(user), briefing.app_url) if daily else {}))
-                    await asyncio.to_thread(mailer.send, settings.mail, emails[user], label, page, plain)
+                    await asyncio.to_thread(mailer.send, settings.mail, emails[user], label, page, plain, attachments=attachments)
                     note = 'mailed'
                     count_usage(user, mails=1)
                     posted['mailed'] = True                      # 화면에 "메일로 보냄"을 붙인다
@@ -1776,7 +1832,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return Response('요청이 너무 큽니다.', status_code=413)      # 본문을 읽기 전에 거른다(파일을 붙인 폼도 받지 않는다)
         form = await request.form(max_files=0, max_fields=8)
         name, password = str(form.get('username') or '').strip()[:64], str(form.get('password') or '')
-        onward = str(form.get('next') or '') if form.get('next') in ONWARD else ''      # 로그인한 뒤 갈 곳(메일의 "검토하러 가기"·"회사 정보 고르기")
+        onward = onward_of(form.get('next'))             # 로그인한 뒤 갈 곳(메일의 "검토하러 가기"·"회사 정보 고르기"·"전체 목록 보기")
         ip, key = client_ip(request), limit_key(request)
         locked = RedirectResponse('/login?error=locked' + (f'&next={onward}' if onward else ''), status_code=303)
         if throttle.locked_for(name) or ip_throttle.locked_for(key):
@@ -1798,7 +1854,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         throttle.success(name)
         log.info('login ok user=%s ip=%s', name, ip)
         record_visit(name, request, force=True)
-        return signed_in(RedirectResponse(ONWARD.get(onward, '/'), status_code=303), name, request)
+        return signed_in(RedirectResponse(onward_url(onward), status_code=303), name, request)
 
     def signed_in(response: Response, name: str, request: Request) -> Response:
         response.set_cookie(COOKIE, sessions.create(name, users.stamp(name)), max_age=int(sessions.lifetime), httponly=True, samesite='strict',
@@ -2043,6 +2099,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 local.system_note += agent.earlier_searches([message.get('steps') or [] for message in earlier[-CONTEXT_MESSAGES:] if message['role'] == 'assistant'])
                 local.system_note += _history_note(_for_model(earlier[-CONTEXT_MESSAGES:]))      # 앞선 답에서 만든 파일(file_id)·띄운 질문 카드
                 local.system_note += conditions.note(conditions_of(session.user), tags_of(session.user))
+                local.status = conditions_of(session.user)['status']      # 고른 접수 상태: 어긴 줄을 돌려보내고 빼는 데 쓴다(agent._off_rows)
                 local.system_note += profile_note(session.user, local)          # 내 정보(기업 정보·관심 분야): 공고의 신청 자격과 대조한다
                 local.system_note += checklists.note(session.user)
                 if desk_on:
@@ -2281,6 +2338,10 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             message = None
         if item is None or message is None or message['role'] != 'assistant' or kind not in ('docx', 'xlsx'):
             return JSONResponse({'error': '내보낼 답을 찾지 못했습니다.'}, status_code=404)
+        asked = item['messages'][int(request.query_params['index']) - 1] if int(request.query_params['index']) > 0 else {}
+        daily = daily_of(session.user) if item.get('kind') == 'assistant' else None
+        if daily and (asked.get('auto') or {}).get('task') == daily['id']:      # 데일리 보고는 "그 밖에 N건"의 공고까지 모두 싣는다
+            message = {**message, 'content': tasks.expand(message['content'], item.get('sources') or [])}
         try:
             if kind == 'docx':
                 content, cited = renumber(message['content'], item.get('sources') or [])     # 번호를 화면과 같게(처음 나온 순서)
@@ -2297,6 +2358,37 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
         except docs.DocumentError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
         return download(docs.safe_filename(item['title'], kind), kind, data)
+
+    def daily_report(user: str, day: str) -> str | None:
+        """그날 올린 데일리 보고의 글(지금 하기로 여러 번 올렸으면 마지막 것). 없거나 대화에서 밀려났으면 None."""
+        daily = daily_of(user)
+        item = conversations.assistant(user) if daily else None
+        messages = item['messages'] if item else []
+        for index in range(len(messages) - 2, -1, -1):
+            auto = messages[index].get('auto') or {}
+            if messages[index]['role'] == 'user' and auto.get('task') == daily['id'] and auto.get('day') == day and messages[index + 1]['role'] == 'assistant':
+                return messages[index + 1]['content']
+        return None
+
+    async def daily_page(request: Request) -> Response:
+        """메일의 "전체 목록 보기": 그날 데일리 보고의 공고를 모두 싣는 페이지. ?format=xlsx 면 같은 목록의 엑셀."""
+        day = request.path_params['day']
+        if not re.fullmatch(r'20\d{2}-\d{2}-\d{2}', day):
+            return Response('not found', status_code=404)
+        session = current(request)
+        if session is None:                              # 메일에서 넘어온 첫 요청에는 쿠키가 실리지 않는다(index 와 같다)
+            return RedirectResponse(f'/login?next=daily-{day}', status_code=303)
+        answer = daily_report(session.user, day) if desk_on else None
+        if answer is None:
+            return Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                            '<title>데일리 보고</title><p style="font-family:sans-serif;padding:24px">그날의 데일리 보고가 남아 있지 않습니다.</p>',
+                            status_code=404, media_type='text/html; charset=utf-8')
+        user = session.user
+        items = conversations.assistant(user).get('sources') or []
+        page, data = full_list(answer, items, day, company_of(user), conditions_of(user), tags_of(user))
+        if request.query_params.get('format') == 'xlsx':
+            return download(f'데일리 보고 전체 목록 {day}.xlsx', 'xlsx', data)
+        return Response(page, media_type='text/html; charset=utf-8', headers={'cache-control': 'no-store'})
 
     def desk_state(user: str) -> dict[str, Any]:
         mine = database.tasks(user) if desk_on else []
@@ -2504,7 +2596,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
               Route('/api/assistant', assistant_api, methods=['GET', 'POST']), Route('/api/search', search_api), Route('/api/status', status_api), Route('/api/files', upload, methods=['POST']), Route('/api/files', file_list),
               Route('/api/files/{file_id}', file, methods=['GET', 'DELETE']),
               Route('/api/files/{file_id}/info', file_info), Route('/api/files/{file_id}/pages/{page}', file_page),
-              Route('/api/conversations/{conversation_id}/export', export), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
+              Route('/api/conversations/{conversation_id}/export', export), Route('/daily/{day}', daily_page), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
               Route('/logout', logout, methods=['POST']), Route('/api/me', me), Route('/api/conditions', conditions_api, methods=['POST']),
               Route('/api/profile', profile_api, methods=['GET', 'POST']),
               Route('/api/conversations', conversation_list, methods=['GET', 'DELETE']),

@@ -131,6 +131,15 @@ class Sources:
         self.fresh.append(source)
         return source['n']
 
+    def adopt(self, source: dict[str, Any]) -> int:
+        """다른 대화의 출처 하나를 이 대화로 옮겨 번호를 준다(카드의 사실·요약도 함께). 꽉 찼으면 0."""
+        number = self.register(source['url'], source.get('title') or '', None, source.get('tool') or '')
+        if number:
+            known = self._by_url[source['url']]
+            known['facts'] = known.get('facts') or list(source.get('facts') or [])
+            known['snippet'] = known.get('snippet') or str(source.get('snippet') or '')
+        return number
+
     def prune(self, keep: set[int]) -> None:
         """keep 에 없는 번호의 출처를 덜어 낸다(목록은 그 자리에서 고친다: 대화가 같은 목록을 들고 있다)."""
         self.items[:] = [item for item in self.items if item['n'] in keep]
