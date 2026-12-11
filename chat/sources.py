@@ -16,8 +16,11 @@ MAX_SOURCES = 900                    # 대화 하나에 쌓아 두는 출처 수
 TIDY_OVER = 300                      # 이보다 많이 쌓이면 답이 가리키지 않는 출처를 덜어 낸다(다음 질문의 검색이 번호를 받을 자리)
 MAX_SUMMARY_ITEMS = 8                # 도구 한 번의 결과에서 화면에 보여 주는 항목 수
 BIZINFO_NOTICE = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId={}'
+IRIS_NOTICE = 'https://www.iris.go.kr/contents/retrieveBsnsAncmView.do?ancmId={}'
 _NOTICE_ID = re.compile(r'PBLN_\d{6,20}')
+_IRIS_ID = re.compile(r'IRIS_(\d{4,10})')
 SITES = {'www.ntis.go.kr': 'NTIS', 'ntis.go.kr': 'NTIS', 'www.bizinfo.go.kr': '기업마당', 'bizinfo.go.kr': '기업마당',
+         'www.iris.go.kr': 'IRIS', 'iris.go.kr': 'IRIS',
          'scienceon.kisti.re.kr': 'ScienceON'}
 # 카드에 보여 줄 값: (이름표, 자료의 키들). 앞에서부터 있는 것만, 몇 개까지만 싣는다.
 FACTS = [('수행기관', ('organization',)), ('부처', ('ministry',)), ('사업', ('program',)), ('연구기간', ('total_period',)),
@@ -94,6 +97,9 @@ def _address(item: dict[str, Any]) -> str:
     url = _http(item.get('url')) or _http(item.get('project_url'))
     if not url and isinstance(item.get('notice_id'), str) and _NOTICE_ID.fullmatch(item['notice_id']):
         url = BIZINFO_NOTICE.format(item['notice_id'])
+    iris = _IRIS_ID.fullmatch(item['notice_id']) if not url and isinstance(item.get('notice_id'), str) else None
+    if iris:
+        url = IRIS_NOTICE.format(iris[1])
     return url
 
 

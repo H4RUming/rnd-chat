@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 
 from chat import agent, sources, tools
-from chat.llm import Client, LlmError
+from chat.llm import Client, LlmError, careful
 from chat.settings import Agent as Limits, Llm, McpServer, Settings
 
 
@@ -169,36 +169,24 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual((outcome.answer, outcome.stopped, llm.thinking), ('쓰다가 끊긴 답', 'length', [None]))
 
 
-    def test_thinking_is_used_for_planning_only_and_kept_short(self):
+    def test_thinking_is_never_turned_off(self):
+        # 생각은 모든 단계에서 켠다(끄는 설정 thinking_steps 는 없앴다 — 코드 검토 12-11). 옛 설정이 남아 있어도 읽지 않는다
         hub = FakeHub({'search_projects': tools.ToolResult('{"total": 3}')})
         replies = [{'tool_calls': [call('search_projects', {'query_text': '드론|무인기'})]}, {'content': '3건입니다.'}]
         llm = ScriptedLlm(replies)
         llm.settings = SimpleNamespace(thinking='on')
-        run(llm, hub, limits=Limits(thinking_steps=1, thinking_tokens=4000))
-        # 첫 단계(무엇을 어떻게 찾을지)만 생각하고 길이를 묶는다. 결과를 읽고 답하는 단계는 생각 없이 한다
-        self.assertEqual((llm.thinking, llm.limits), ([None, False], [4000, None]))
-        llm = ScriptedLlm(replies)
-        llm.settings = SimpleNamespace(thinking='on')
-        run(llm, hub, limits=Limits(thinking_steps=0))                    # 0: 모든 단계에서 제한 없이 생각한다
-        self.assertEqual((llm.thinking, llm.limits), ([None, None], [None, None]))
-        llm = ScriptedLlm(replies)
-        llm.settings = SimpleNamespace(thinking='off')
         run(llm, hub)
         self.assertEqual((llm.thinking, llm.limits), ([None, None], [None, None]))
+        self.assertFalse(hasattr(Limits(), 'thinking_steps'))
 
-    def test_thinking_that_ends_empty_or_runs_out_is_asked_again(self):
-        # 빈 답은 생각을 켠 채로, (옛 설정 thinking_steps 에서) 생각에 길이를 다 쓴 답만 생각 없이 다시 묻는다
-        for first, thinking, limits, steps in (({'content': '', 'finish_reason': 'stop'}, [None, None], [4000, 4000], Limits(thinking_steps=1, thinking_tokens=4000)),
-                                               ({'content': '', 'finish_reason': 'stop'}, [None, None], [None, None], Limits()),
-                                               ({'content': '쓰다가 끊긴 답', 'finish_reason': 'length'}, [None, False], [4000, None],
-                                                Limits(thinking_steps=1, thinking_tokens=4000))):
-            llm = ScriptedLlm([first, {'content': '답입니다.'}])
-            llm.settings = SimpleNamespace(thinking='on')
-            events = []
-            outcome, _ = run(llm, FakeHub({}), listener=events.append, limits=steps)
-            self.assertEqual((outcome.answer, outcome.steps, outcome.stopped), ('답입니다.', 1, ''))
-            self.assertEqual((llm.thinking, llm.limits), (thinking, limits))
-            self.assertIn('reset', [event['type'] for event in events])
+    def test_thinking_that_ends_empty_is_asked_again_with_thinking(self):
+        llm = ScriptedLlm([{'content': '', 'finish_reason': 'stop'}, {'content': '답입니다.'}])
+        llm.settings = SimpleNamespace(thinking='on')
+        events = []
+        outcome, _ = run(llm, FakeHub({}), listener=events.append)
+        self.assertEqual((outcome.answer, outcome.steps, outcome.stopped), ('답입니다.', 1, ''))
+        self.assertEqual((llm.thinking, llm.limits), ([None, None], [None, None]))
+        self.assertIn('reset', [event['type'] for event in events])
 
     def test_earlier_searches_are_described_with_how_much_was_seen(self):
         turns = [[{'name': 'search_projects', 'args': {'query_text': '양자컴퓨팅', 'limit': 10, 'sort': ''},
@@ -771,11 +759,15 @@ class LlmClientTests(unittest.TestCase):
         self.assertEqual(seen['body']['chat_template_kwargs'], {'enable_thinking': False})
         self.assertNotIn('reasoning_effort', seen['body'])
         asyncio.run(self.client(handler, thinking='off').complete([{'role': 'user', 'content': 'hi'}], thinking=True, max_tokens=100))
-        body = seen['body']                                                   # 생각을 켜면 깊이(xhigh)와 속생각 상한을 주고, 답 길이에 속생각 몫을 더한다
+        body = seen['body']                                                   # 생각을 켜면 깊이(기본 low)와 속생각 상한을 주고, 답 길이에 속생각 몫을 더한다
         self.assertEqual((body['reasoning_effort'], body['thinking_token_budget'], body['max_tokens'], 'chat_template_kwargs' in body),
-                         ('xhigh', 32768, 100 + 32768, False))
+                         ('low', 32768, 100 + 32768, False))
         asyncio.run(self.client(handler, thinking='on', effort='high', thinking_budget=1000).complete([{'role': 'user', 'content': 'hi'}], max_tokens=100))
         self.assertEqual((seen['body']['reasoning_effort'], seen['body']['thinking_token_budget'], seen['body']['max_tokens']), ('high', 1000, 1100))
+        client = self.client(handler, thinking='on')                          # 틀리면 안 되는 호출만 careful_effort(기본 high)
+        asyncio.run(client.complete([{'role': 'user', 'content': 'hi'}], **careful(client)))
+        self.assertEqual(seen['body']['reasoning_effort'], 'high')
+        self.assertEqual(careful(object()), {})                               # 설정 없는 가짜 모델에는 붙이지 않는다
         asyncio.run(self.client(handler, max_tokens=4096).complete([{'role': 'user', 'content': 'hi'}], max_tokens=100))
         self.assertEqual(seen['body']['max_tokens'], 100)                     # 이번 답만 짧게 묶을 수 있다(설정값보다 크게는 안 된다)
         asyncio.run(self.client(handler, max_tokens=4096).complete([{'role': 'user', 'content': 'hi'}], max_tokens=99999))
@@ -829,7 +821,8 @@ class SettingsAndToolsTests(unittest.TestCase):
                              '[[mcp]]\nname = "ntis"\nurl = "http://127.0.0.1:8768/mcp"\n')
         self.assertEqual((settings.llm.base_url, settings.llm.max_tokens, settings.agent.max_steps), ('http://10.0.0.1:8000/v1', 131072, 5))
         self.assertEqual(settings.servers, (McpServer('ntis', 'http://127.0.0.1:8768/mcp'),))
-        self.assertEqual((settings.llm.effort, settings.llm.thinking_budget, settings.agent.thinking_steps), ('xhigh', 32768, 0))   # 기본: 모든 단계에서 xhigh
+        self.assertEqual((settings.llm.effort, settings.llm.thinking_budget, hasattr(settings.agent, 'thinking_steps')), ('low', 32768, False))   # 기본: 모든 단계에서 생각, 깊이는 low
+        self.assertEqual(settings.llm.careful_effort, 'high')
         tuned = self.load('[llm]\nbase_url = "http://x/v1"\nmodel = "m"\neffort = "low"\nthinking_budget = 2000\n')
         self.assertEqual((tuned.llm.effort, tuned.llm.thinking_budget), ('low', 2000))
         for text, expected in (('[agent]\nmax_steps = 3\n', 'base_url'),
@@ -1453,6 +1446,9 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(agent.foreign_words('세 과제 모두 끝났고(마지막 ones 2025년 2월 종료)'), ['ones'])
         self.assertEqual(agent.foreign_words('본문에만 언급된 과제는 kapsam에 없습니다.'), ['kapsam에'])
         self.assertEqual(agent.foreign_words('사업화연계是直接지원'), ['是直接'])
+        self.assertEqual(agent.foreign_words('산업기술개발 various(지원한도 기관 유형별 상이)'), ['various'])     # 괄호에 붙은 낱말(12-11 low 실측)
+        self.assertEqual(agent.foreign_words('설비 도입비를 Supporting 하는 공고'), ['Supporting'])               # 첫 글자만 큰 낱말
+        self.assertEqual(agent.foreign_words('Python 교육 지원', 'Python 개발자 양성'), [])                         # 자료에 있는 이름은 둔다
         self.assertEqual(agent.foreign_words('새 공고를 찾아 정리해 알려adro입니다.'), ['알려adro입니다'])
         for fine in ('AI를 쓰는 SW로 R&D를', 'report.xlsx로 저장', 'https://www.bizinfo.go.kr/abc에서', 'hwp 파일로', 'TIPS는 "Tech Incubator Program for Startup"으로'):
             self.assertEqual(agent.foreign_words(fine), [], fine)

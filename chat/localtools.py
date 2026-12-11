@@ -171,6 +171,9 @@ CREATED_NOTE ='파일이 사용자 화면에 카드로 표시되었습니다(미
 
 def notice_id(value: Any) -> str | None:
     """공고 번호를 PBLN_000000000127876 꼴로. 숫자만 적거나 0 을 줄여 적은 것도 받는다. 공고 번호가 아니면 None."""
+    iris = re.fullmatch(r'IRIS[_-]?(\d{4,10})', str(value or '').strip().upper())
+    if iris:
+        return 'IRIS_' + iris.group(1)
     found = re.fullmatch(r'(?:PBLN[_-]?)?0*(\d{1,15})', str(value or '').strip().upper())
     return f'PBLN_{int(found.group(1)):015d}' if found and int(found.group(1)) else None
 

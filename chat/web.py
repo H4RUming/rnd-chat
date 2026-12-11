@@ -949,6 +949,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
                 raise RuntimeError('결과 글이 비어 있습니다')
             if daily:                                            # 공고 표의 마감일·내 조건·요약의 숫자를 원자료(출처·공고문 발췌)와 맞춘다
                 answer = tasks.check_reasons(await tasks.settle_report(answer, sources.items, local, day, state['llm'], tags_of(user)), sources.items, recent)
+                answer = tasks.with_upcoming(answer, await tasks.upcoming_section(hub, tags_of(user), str(task.get('last_ok') or ''), day))      # IRIS 공모예고(코드가 씀)
             known = {source['n']: source['url'] for source in sources.items}
             cited = [known[number] for number in sorted(cited_numbers(answer)) if number in known]
             kept = {'last_ok': day, 'seen': tasks.remember(task, cited)}

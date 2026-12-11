@@ -21,7 +21,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from . import conditions, interests, mailer
-from .llm import background_gate
+from .llm import background_gate, careful
 from .tools import ToolResult
 
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
@@ -330,11 +330,13 @@ def is_daily_order(question: str) -> bool:
     return (question or '').startswith('[맡긴 일 실행]') and '데일리 보고' in (question or '')[:200]
 
 
-def missing_sections(answer: str) -> list[str]:
-    """데일리 보고(표로 쓴 것이든 고르기만 한 것이든)에서 빠진 부분의 제목(REQUIRED_SECTIONS 가운데 제목 줄이 없는 것). 부분 제목이 하나도 없으면 빈 목록."""
+def missing_sections(answer: str, report: bool = False) -> list[str]:
+    """데일리 보고(표로 쓴 것이든 고르기만 한 것이든)에서 빠진 부분의 제목(REQUIRED_SECTIONS 가운데 제목 줄이 없는 것). 부분 제목이 하나도 없으면 빈 목록.
+    report 가 참이면(데일리 보고를 쓰라고 시킨 답) 부분 제목이 하나도 없는 글도 모든 부분이 빠진 것으로 본다
+    (12-11 실측: 부분 없이 글머리표 요약만 쓴 보고가 그대로 나갔다)."""
     counts = tally(answer)
     if not counts:                                       # 부분 제목이 하나도 없는 글(보고가 아닌 답)
-        return []
+        return [title for key, title in SECTIONS if key in REQUIRED_SECTIONS] if report and (answer or '').strip() and not is_quiet(answer) else []
     return [title for key, title in SECTIONS if key in REQUIRED_SECTIONS and key not in counts]
 
 
@@ -542,7 +544,25 @@ def remember(task: dict[str, Any], cited: list[str]) -> list[str]:
 # 사업 내용의 금액·비율이 발췌에 없으면 그 말만 뺀다(지어낸 숫자를 싣지 않는다).
 REQUIREMENTS = 'get_history_requirements'
 REQUIREMENTS_BATCH = 30
-_PBLN = re.compile(r'PBLN_\d{6,20}')
+
+
+class _NoticeIds:
+    """글·주소에서 공고 번호를 찾는다: 기업마당 PBLN_…, IRIS IRIS_…(IRIS 주소의 ancmId=… 도 IRIS_… 로 읽는다).
+    search 는 [0] 이 공고 번호인 것(없으면 None), findall 은 공고 번호 목록을 준다."""
+    _FOUND = re.compile(r'PBLN_\d{6,20}|IRIS_\d{4,10}|iris\.go\.kr/[^\s"\'<>)]*?[?&]ancmId=(\d{4,10})')
+
+    def _id(self, match: re.Match) -> str:
+        return 'IRIS_' + match[1] if match[1] else match[0]
+
+    def search(self, text: str) -> tuple[str] | None:
+        match = self._FOUND.search(text or '')
+        return (self._id(match),) if match else None
+
+    def findall(self, text: str) -> list[str]:
+        return [self._id(match) for match in self._FOUND.finditer(text or '')]
+
+
+_PBLN = _NoticeIds()
 _TABLE_ROW = re.compile(r'^\s*\|.*\|\s*$')
 _TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$')
 _UNITS = {'조': 10 ** 12, '억': 10 ** 8, '천만': 10 ** 7, '백만': 10 ** 6, '만': 10 ** 4, '천': 10 ** 3}
@@ -990,13 +1010,13 @@ async def money_one(llm: Any, hub: Any, notice: str, excerpt: dict[str, Any], ap
         for name, (mime, data) in zip(names, images):
             content += [{'type': 'text', 'text': f'{name}:'}, {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}}]
     messages = [{'role': 'user', 'content': content}]
-    reply = await llm.complete(messages, max_tokens=600)
+    reply = await llm.complete(messages, max_tokens=600, **careful(llm))
     cell = ' '.join(str(reply.get('content') or '').split()).strip('"“”')
     problems = money_problems(cell, document)
     if cell and problems:
         listed = '\n'.join(f'- {item} — {why}' for item, why in problems)
         messages += [{'role': 'assistant', 'content': cell}, {'role': 'user', 'content': MONEY_REPAIR.format(problems=listed)}]
-        again = ' '.join(str((await llm.complete(messages, max_tokens=600)).get('content') or '').split()).strip('"“”')
+        again = ' '.join(str((await llm.complete(messages, max_tokens=600, **careful(llm))).get('content') or '').split()).strip('"“”')
         if again and len(_money_items(checked_money(again, document, True))) >= len(_money_items(checked_money(cell, document, True))):
             cell = again
     return {'cell': cell, 'backing': document} if cell else None
@@ -1734,6 +1754,70 @@ async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, 
     except ValueError:
         today = date.today()
     return conditions.fix_start_words(conditions.fix_weekdays(report, today), today)
+
+
+UPCOMING_TITLE = '곧 공고될 사업'
+UPCOMING_MAX = 8
+UPCOMING_FIRST_DAYS = 14             # 처음 쓰는 보고는 최근 이만큼 사이에 올라온 공모예고를 본다
+
+
+def _eok(won: Any) -> str:
+    try:
+        value = int(won or 0)
+    except (TypeError, ValueError):
+        return ''
+    return f'{value / 10 ** 8:g}억' if value >= 10 ** 8 else (f'{value // 10 ** 4:,}만' if value else '')
+
+
+def upcoming_lines(previews: list[dict[str, Any]], limit: int = UPCOMING_MAX) -> list[str]:
+    """공모예고(IRIS) → 보고의 한 줄씩: 사업명 · 부처/전문기관 · 공고 예정 시기 · 과제당 연구비 · 지원 기간. 숫자는 자료의 칸 그대로 옮긴다."""
+    out = []
+    for item in previews[:limit]:
+        if not isinstance(item, dict) or not item.get('title'):
+            continue
+        low, high = _eok(item.get('budget_per_project_min_won')), _eok(item.get('budget_per_project_max_won'))
+        money = (f'과제당 {low}~{high} 원' if low and high and low != high else f'과제당 {high or low} 원') if (low or high) else ''
+        where = '/'.join(part for part in (item.get('ministry'), item.get('agency')) if part)
+        parts = [' '.join(str(item['title']).split()), where, f'공고 예정 {item["expected_call"]}' if item.get('expected_call') else '',
+                 money, f'지원 기간 {item["period"]}' if item.get('period') else '']
+        out.append('- ' + ' · '.join(part for part in parts if part))
+    return out
+
+
+async def upcoming_section(hub: Any, topics: list[str], since: str, day: str) -> str:
+    """데일리 보고 끝에 붙이는 "곧 공고될 사업": IRIS 공모예고 가운데 관심 분야에 맞고 지난 보고 뒤에 새로 올라온 것. 없거나 자료가 없으면 빈 글.
+    모델이 아니라 코드가 자료 칸 그대로 쓴다(지어낼 틈이 없게)."""
+    words = [' '.join(str(topic).split()) for topic in topics or [] if str(topic).strip()]
+    if hub is None or not words or 'upcoming_rnd' not in getattr(hub, 'tools', {}):
+        return ''
+    try:
+        start = since or (date.fromisoformat(_day_of(day)) - timedelta(days=UPCOMING_FIRST_DAYS)).isoformat()
+    except ValueError:
+        return ''
+    result = await hub.call('upcoming_rnd', {'kind': 'previews', 'query_text': '|'.join(words), 'posted_from': start,
+                                              'limit': UPCOMING_MAX + 1, 'match': 'main'})      # 사업 내용에 한 번 스친 사업은 뺀다(12-11 실측: AI 관심에 수재해관리 사업)
+    try:
+        found = json.loads(result.text) if not result.is_error else {}
+    except ValueError:
+        return ''
+    previews = ((found or {}).get('previews') or {}).get('results') or []
+    lines = upcoming_lines(previews)
+    if not lines:
+        return ''
+    total = int(((found or {}).get('previews') or {}).get('total') or len(lines))
+    more = [f'그 밖에 {total - len(lines)}건은 IRIS 공모예고에서 볼 수 있습니다.'] if total > len(lines) else []
+    return '\n'.join(['', f'**{UPCOMING_TITLE}**', '', *lines, *more])
+
+
+def with_upcoming(report: str, section: str) -> str:
+    """"곧 공고될 사업"을 "챙길 일" 앞(없으면 끝)에 넣는다."""
+    if not section:
+        return report
+    lines = (report or '').split('\n')
+    at = next((index for index, line in enumerate(lines) if re.match(r'^\s*(?:#{1,6}\s*|\*\*)\s*챙길\s*일', line)), None)
+    if at is None:
+        return (report or '').rstrip() + '\n' + section
+    return '\n'.join(lines[:at]).rstrip() + '\n' + section + '\n\n' + '\n'.join(lines[at:])
 
 
 def daily_mail(company: dict[str, Any], where: str, topics: list[str], app_url: str) -> dict[str, str]:

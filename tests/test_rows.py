@@ -19,12 +19,14 @@ def source(n, title, start='2026-12-01', end='2026-12-31', web=False):
 class Hub:
     tools = {'get_history_requirements': object()}
 
+    END = {'PBLN_000000000000001': '2026-12-12'}          # [1]은 이번 주 마감
+
     def __init__(self):
         self.calls = []
 
     async def call(self, name, arguments):
         self.calls.append(arguments['notice_ids'])
-        return ToolResult(json.dumps({'results': [{'notice_id': key, 'title': f'공고 {int(key[5:])}', 'region': '전국', 'application_end': '2026-12-31',
+        return ToolResult(json.dumps({'results': [{'notice_id': key, 'title': f'공고 {int(key[5:])}', 'region': '전국', 'application_end': self.END.get(key, '2026-12-31'),
                                                    'overview': f'공고 {int(key[5:])} 개요', 'eligibility': ['중소기업'], 'support': ['컨설팅']}
                                                   for key in arguments['notice_ids']]}, ensure_ascii=False))
 
@@ -130,7 +132,7 @@ class BuildTests(unittest.TestCase):
             async def complete(self, messages, **kwargs):
                 return {'content': '모르겠습니다', 'tool_calls': [], 'finish_reason': 'stop', 'usage': {}}
         report, _, _ = self.build(Broken())
-        self.assertIn('| 공고 1 [1] | 전국 | 2026-12-31 | 공고문 확인 | 공고문 확인 | 공고문 확인 | 확인 필요 — 신청 자격 공고문 확인 |', report)
+        self.assertIn('| 공고 1 [1] | 전국 | 2026-12-12 | 공고문 확인 | 공고문 확인 | 공고문 확인 | 확인 필요 — 신청 자격 공고문 확인 |', report)
 
     def test_settle_report_assembles_and_then_checks_as_before(self):
         llm = CellLlm({'공고 11': '불가 — 창원 소재 기업만'})
@@ -202,3 +204,27 @@ class ResectionTests(unittest.TestCase):
         excerpts = {'PBLN_000000000000002': {'application_start': '2026-06-25', 'application_end': '2027-02-28'}}
         rows._resection(sections, items, excerpts, '2026-12-09')
         self.assertEqual([sections[0]['picks'], sections[1]['picks']], [[(2, '')], [(3, ''), (1, '')]])
+
+    def test_started_notice_leaves_upcoming_even_without_an_open_section(self):
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000'
+        sections = [{'key': '마감', 'title': '이번 주 마감', 'picks': [], 'text': []},
+                    {'key': '예정', 'title': '접수 예정', 'picks': [(1, ''), (2, '')], 'text': []}]
+        items = {1: {'n': 1, 'url': url + '1', 'facts': [['접수', '2026-12-01 ~ 2027-01-30']]},
+                 2: {'n': 2, 'url': url + '2', 'facts': [['접수', '2027-01-05 ~ 2027-01-30']]}}
+        rows._resection(sections, items, {}, '2026-12-11')
+        self.assertEqual([(section['key'], section['picks']) for section in sections], [('마감', []), ('접수 중', [(1, '')]), ('예정', [(2, '')])])
+
+    def test_this_week_keeps_only_deadlines_within_six_days(self):
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000'
+        sections = [{'key': '마감', 'title': '이번 주 마감', 'picks': [(1, ''), (2, ''), (3, ''), (4, '')], 'text': []},
+                    {'key': '새 공고', 'title': '새 공고', 'picks': [], 'text': []},
+                    {'key': '', 'title': '챙길 일', 'picks': [], 'text': ['- 없음']}]
+        items = {1: {'n': 1, 'url': url + '1', 'facts': [['접수', '2026-11-20 ~ 2026-12-17']]},     # 6일 뒤: 남는다
+                 2: {'n': 2, 'url': url + '2', 'facts': [['접수', '2026-12-12 ~ 2026-12-18']]},     # 7일 뒤·내일 시작: 접수 예정으로
+                 3: {'n': 3, 'url': url + '3', 'facts': [['접수', '2026-11-20 ~ 2026-12-15']]},     # 발췌의 마감일이 앞선다
+                 4: {'n': 4, 'url': url + '4', 'facts': [['접수', '2026-12-01 ~ 2026-12-11']]}}      # 오늘 마감: 남는다
+        excerpts = {'PBLN_000000000000003': {'application_end': '2027-01-09'}}
+        rows._resection(sections, items, excerpts, '2026-12-11')
+        self.assertEqual([section['key'] for section in sections], ['마감', '새 공고', '접수 중', '예정', ''])
+        self.assertEqual(sections[0]['picks'], [(1, ''), (4, '')])
+        self.assertEqual([sections[2]['picks'], sections[3]['picks']], [[(3, '')], [(2, '')]])

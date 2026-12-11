@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
-from .llm import LlmError, lanes
+from .llm import LlmError, careful, lanes
 from .tools import ToolResult
 
 NAME = 'review_all'
@@ -211,7 +211,7 @@ async def review_all(llm: Any, hub: Any, arguments: dict[str, Any], max_items: i
             try:
                 reply = await llm.complete([{'role': 'system', 'content': _JUDGE},
                                             {'role': 'user', 'content': f'조건: {criteria}\n\n자료 {len(batch)}건:\n{listing}'}],
-                                           max_tokens=4000)
+                                           max_tokens=4000, **careful(llm))
                 picked = _picked(reply['content'], len(batch))
             except LlmError:
                 picked = None

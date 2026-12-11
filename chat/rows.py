@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import date, timedelta
 from typing import Any, Callable
 
 from . import interests, tasks
 from .agent import foreign_words
-from .llm import LlmError, background_gate
+from .llm import LlmError, background_gate, careful
 
 ROWS_PER_SECTION = 7             # 부분마다 메일 표에 싣는 공고 수(나머지는 "그 밖에 N건"으로 전체 목록에)
 BUILD_TIMEOUT = 600.0            # 칸 쓰기를 기다리는 시간 전체(넘으면 다 쓴 것까지만 쓰고 나머지 칸은 "공고문 확인")
@@ -112,7 +113,7 @@ async def write_cells(llm: Any, excerpt: dict[str, Any], profile: str, topics: l
     known, written = _excerpt_text(excerpt), None
     for _ in range(2):
         try:
-            reply = await llm.complete(messages, max_tokens=CELL_TOKENS)
+            reply = await llm.complete(messages, max_tokens=CELL_TOKENS, **careful(llm))
         except LlmError:
             return written
         cells = _parse_cells(reply.get('content') or '')
@@ -210,20 +211,57 @@ def _start_of(item: dict[str, Any], excerpt: dict[str, Any] | None) -> str:
     return start
 
 
+def _end_of(item: dict[str, Any], excerpt: dict[str, Any] | None) -> str:
+    """신청 마감일: 표의 마감 칸(_row)과 같은 차례로 — 공고문 발췌의 application_end, 없으면 출처의 접수 기간."""
+    found = re.match(r'\s*(20\d{2}-\d{2}-\d{2})', str((excerpt or {}).get('application_end') or ''))
+    return found[1] if found else tasks.source_window(item)[1]
+
+
+def _section(sections: list[dict[str, Any]], key: str) -> dict[str, Any]:
+    """그 부분(없으면 SECTIONS 차례에 맞는 자리에 빈 부분을 만들어 넣는다)."""
+    found = next((section for section in sections if section['key'] == key), None)
+    if found:
+        return found
+    order = [name for name, _ in tasks.SECTIONS]
+    title = dict(tasks.SECTIONS)[key]
+    made = {'title': title, 'key': key, 'picks': [], 'text': []}
+    at = next((index for index, section in enumerate(sections)
+               if not section['key'] or (section['key'] in order and order.index(section['key']) > order.index(key))), len(sections))
+    sections.insert(at, made)
+    return made
+
+
 def _resection(sections: list[dict[str, Any]], items: dict[int, dict[str, Any]], excerpts: dict[str, dict[str, Any]], day: str) -> None:
-    """접수 예정에 고른 공고 가운데 이미 신청이 시작된 것은 "지금 신청할 수 있는 공고"로, 그 반대는 접수 예정으로 옮긴다.
-    12-09 실측: 출처에는 마감일(2027-02-28)만 있고 발췌에 시작일(2026-06-25, 상시 접수)이 있는 공고를 접수 예정에 실었다."""
-    by_key = {section['key']: section for section in sections if section['key'] in ('접수 중', '예정')}
-    if len(by_key) < 2:
-        return
-    for source, target, wrong in (('예정', '접수 중', lambda start: start <= day), ('접수 중', '예정', lambda start: start > day)):
+    """부분을 날짜로 바로잡는다.
+    - 이번 주 마감에 고른 공고 가운데 마감일이 오늘~6일 뒤 밖인 것은 "지금 신청할 수 있는 공고"로 옮긴다
+      (12-11 실측: 12-11 보고의 이번 주 마감에 12-18 마감 공고. 지시에 기간을 적어도 모델이 하루 이틀 넘긴다).
+    - 접수 예정에 고른 공고 가운데 이미 신청이 시작된 것은 "지금 신청할 수 있는 공고"로, 그 반대는 접수 예정으로 옮긴다.
+      12-09 실측: 출처에는 마감일(2027-02-28)만 있고 발췌에 시작일(2026-06-25, 상시 접수)이 있는 공고를 접수 예정에 실었다."""
+    try:
+        soon = (date.fromisoformat(day[:10]) + timedelta(days=6)).isoformat()
+    except ValueError:
+        soon = ''
+    week = next((section for section in sections if section['key'] == '마감'), None)
+    if week and soon:
         kept, moved = [], []
-        for number, reason in by_key[source]['picks']:
+        for number, reason in week['picks']:
+            end = _end_of(items[number], excerpts.get(_notice_key(items[number]) or ''))
+            (moved if end and end > soon else kept).append((number, reason))
+        if moved:
+            week['picks'] = kept
+            _section(sections, '접수 중')['picks'] += moved
+    for source, target, wrong in (('예정', '접수 중', lambda start: start <= day), ('접수 중', '예정', lambda start: start > day)):
+        here = next((section for section in sections if section['key'] == source), None)
+        if here is None:
+            continue
+        kept, moved = [], []
+        for number, reason in here['picks']:
             item = items[number]
             start = _start_of(item, excerpts.get(_notice_key(item) or ''))
             (moved if start and wrong(start) else kept).append((number, reason))
-        by_key[source]['picks'] = kept
-        by_key[target]['picks'] += moved
+        if moved:                                        # 옮길 부분이 없으면 만든다(코드 검토 12-11: 접수 예정만 있으면 시작된 공고가 남았다)
+            here['picks'] = kept
+            _section(sections, target)['picks'] += moved
 
 
 def _row(item: dict[str, Any], number: int, excerpt: dict[str, Any] | None, cells: dict[str, str] | None, reason: str | None) -> str:
@@ -271,7 +309,7 @@ async def build(answer: str, sources: list[dict[str, Any]], local: Any, day: str
         section['picks'] = kept
     if prefetch.fetching:                                # 에이전트가 읽은 공고의 발췌(신청 시작일이 든다)를 먼저 받아 둔다
         await asyncio.gather(*prefetch.fetching, return_exceptions=True)
-    unread = [key for section in sections if section['key'] in ('접수 중', '예정') for number, _ in section['picks']
+    unread = [key for section in sections if section['key'] in ('마감', '접수 중', '예정') for number, _ in section['picks']
               if (key := _notice_key(items[number])) and key not in prefetch.excerpts]
     if unread:                                           # 읽지 않고 고른 공고도 발췌만 받는다(칸 쓰기는 need 가 보이는 공고만)
         prefetch.excerpts.update(await tasks.notice_excerpts(prefetch.hub, unread))

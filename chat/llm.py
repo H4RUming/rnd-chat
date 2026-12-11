@@ -27,6 +27,13 @@ def background_gate(llm: Any) -> asyncio.Semaphore:
     return gates[loop]
 
 
+def careful(llm: Any) -> dict[str, str]:
+    """틀리면 안 되는 호출에 붙이는 인자(설정 [llm] careful_effort, 기본 high). 기본 깊이(effort, 기본 low)보다 깊게 따져 보게 한다.
+    설정을 모르는 가짜 모델(시험)에는 아무것도 붙이지 않는다."""
+    effort = getattr(getattr(llm, 'settings', None), 'careful_effort', '')
+    return {'effort': effort} if effort else {}
+
+
 def lanes(llm: Any, default: int = 8) -> int:
     """한 작업이 이 모델에 한꺼번에 보낼 호출 수(설정 [llm] parallel). 설정을 모르는 가짜 모델이면 default."""
     return max(1, int(getattr(getattr(llm, 'settings', None), 'parallel', default) or default))
@@ -48,11 +55,12 @@ class Client:
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                        on_text: Callable[[str], Awaitable[None] | None] | None = None, thinking: bool | None = None,
-                       max_tokens: int | None = None) -> dict[str, Any]:
+                       max_tokens: int | None = None, effort: str | None = None) -> dict[str, Any]:
         """답 하나를 받는다. 돌려주는 것: {'content': 글, 'tool_calls': [{'id', 'name', 'arguments'}], 'finish_reason', 'usage'}.
 
         on_text 를 주면 스트리밍으로 받아, 글이 조각조각 올 때마다 on_text(조각)을 부른다. 돌려주는 값은 같다.
         thinking: 답하기 전에 속으로 따져 보게 할지(생각하는 모델에서만 뜻이 있다). None 이면 설정을, 설정도 없으면 모델 기본을 따른다.
+        effort: 이번 호출의 생각 깊이(low | high | xhigh). 주지 않으면 설정 effort. 중요한 호출은 careful(llm) 로 넘긴다.
         max_tokens: 이번 답(속생각 뺀 글)의 길이 상한. 주지 않으면 설정값. 생각을 켜면 속생각 상한(thinking_budget)만큼 더 받는다.
         """
         answer = min(max_tokens or self.settings.max_tokens, self.settings.max_tokens)
@@ -62,7 +70,7 @@ class Client:
             thinking = self.settings.thinking == 'on'
         if thinking:
             # 생각의 깊이(reasoning_effort)와 속생각 길이 상한(vLLM thinking_token_budget). 속생각도 max_tokens 에 들어가므로 그만큼 더한다
-            body.update(reasoning_effort=self.settings.effort, thinking_token_budget=self.settings.thinking_budget,
+            body.update(reasoning_effort=effort or self.settings.effort, thinking_token_budget=self.settings.thinking_budget,
                         max_tokens=answer + self.settings.thinking_budget)
         elif thinking is False:                          # vLLM 이 대화 틀(chat template)에 넘겨 주는 값. 모르는 모델은 무시한다
             body['chat_template_kwargs'] = {'enable_thinking': False}

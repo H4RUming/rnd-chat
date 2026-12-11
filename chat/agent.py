@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from . import conditions, interests, matching, sources as sourcing, sweep, tasks
-from .llm import Client, LlmError
+from .llm import Client, LlmError, careful
 from .settings import Agent as Limits
 from .tools import Hub, ToolResult, parse_arguments
 
@@ -44,6 +44,8 @@ SYSTEM = '''당신은 한국의 R&D 지원사업과 국가연구개발 과제를
 질문에는 도구로 자료를 직접 찾아 답합니다. 기억으로 공고·과제를 지어내기 금지.
 - 지금 신청할 수 있는 지원사업 공고: 기업마당 도구(search_notices, get_notice, read_document). 공고명이 달라 보여도 첨부 본문에 내용이 있을 수 있으니 본문까지 확인.
 - 마감된 공고까지 포함한 이력, "최근 n년" 취합, 연도·부처·분야별 건수: 공고 이력 도구(search_history, count_history).
+- 공고는 기업마당과 IRIS(범부처통합연구지원시스템, 정부 R&D 공고) 두 곳에서 모읍니다. 검색 결과의 source 가 출처이고, 두 곳에 같은 공고가 올라온 것은 IRIS 쪽 한 건만 나옵니다(same_notice_on_bizinfo). 답에서 공고를 소개할 때 출처를 함께 밝힙니다.
+- 곧 공고될 R&D 사업(공모예고)과 사업설명회 일정: upcoming_rnd. 공모예고는 아직 신청할 수 없는 사업이라 "지금 신청 가능"으로 소개하지 않습니다.
 - 공고에 걸린 외부 링크의 내용: 링크 열기 도구(open_link, view_link).
 - 수집한 자료에 없는 것(대학·산학협력단·RISE 사업단·기관이 자기 홈페이지에만 올린 공고, 수집 뒤 바뀐 일정): 웹 검색 도구(search_web). 수집한 자료로 먼저 찾고, 없으면 "수집 대상 아님"으로 멈추지 말고 search_web 으로 찾은 다음 맞아 보이는 결과를 open_link 로 열어 원문(첨부 포함)을 확인합니다. 웹 검색 결과의 제목·소개글은 확인되지 않은 정보라 cite 가 없습니다. 인용은 연 원문만 합니다.
 - 정부가 지원한 연구개발 과제, 그 성과(논문·특허), 연구보고서, 연도·부처·기관별 과제 수: NTIS 도구(search_projects, count_projects 등).
@@ -208,9 +210,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     excerpted = False                                   # 이번 질문에서 공고문 발췌(get_history_requirements)를 받았는지
     barren: dict[tuple[str, str], tuple[int, set[str]]] = {}      # 검색 조건 → (새 자료 없이 끝난 횟수, 그때 쓴 낱말들): 낱말만 바꿔 되풀이하는 검색
     names = {spec['function']['name'] for spec in tools or []}
-    # 속생각을 몇 단계까지 쓸지는 thinking_steps(0 = 모든 단계). 옛 모델에서는 모든 단계에 켜면 답 하나에 5분이 걸려 앞 단계만 썼다.
-    # 2026-12-09 모델 교체(빠른 Qwen4) 뒤로는 모든 단계에서 xhigh 로 생각한다(속생각 길이는 [llm] thinking_budget 으로 묶는다).
-    thinks = getattr(getattr(llm, 'settings', None), 'thinking', '') == 'on'
+    # 생각은 모든 단계에서 켠다. 깊이는 기본 [llm] effort(low), 틀리면 안 되는 호출만 careful_effort(high) — 12-11 사용자: xhigh 는 답이 너무 오래 걸린다.
     window = int(getattr(getattr(llm, 'settings', None), 'context_window', 0) or CONTEXT_WINDOW)
     meter = {'peak': 0, 'last': 0, 'chars': 0, 'compressed': 0}      # last: 마지막 요청이 읽은 토큰 수, chars: 그때 대화의 글자 수
     start = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=len(messages))      # 이번 질문의 자리
@@ -324,7 +324,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
         await emit({'type': 'stage', 'stage': 'reviewing'})      # 표를 공고문과 다시 대조한다(실측 25초 안팎)
         try:
             reply = await ask(messages + [{'role': 'assistant', 'content': text}, {'role': 'user', 'content': RECHECK}],
-                              max_tokens=8000)
+                              max_tokens=8000, **careful(llm))
         except LlmError:
             return text
         return _replace_rows(text, reply['content'] or '')
@@ -401,14 +401,6 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             '첫 문장을 표에 실은 건수와 맞게 고쳐, 그 한 문장만 다시 쓰세요. 확인한 건수와 맞는 건수는 그대로 두고 실은 건수만 고칩니다. 다른 말은 쓰지 않습니다.'),
             lambda line, rest: rows in _stated_counts(line) and (_reason_gap(line + '\n' + rest) is None or bool(_reason_gap(text))))
 
-    def mode(step: int) -> dict[str, Any]:
-        """이 단계를 어떻게 물을지: 생각을 끄는 단계, 또는 생각하되 길이를 묶는 단계."""
-        if not thinks or not limits.thinking_steps:          # 생각을 안 쓰거나, 모든 단계에서 제한 없이 쓴다
-            return {}
-        if step > limits.thinking_steps:
-            return {'thinking': False}
-        return {'max_tokens': limits.thinking_tokens}        # 속생각이 끝없이 길어지는 일을 막는다(넘으면 아래에서 생각 없이 다시 묻는다)
-
     def finish(text: str) -> str:
         """내보내기 직전: 대화 기록용 내부 표기를 지우고, 파일에 관한 말이 이번 차례에 실제로 일어난 일과 맞는지 기계적으로 바로잡는다."""
         text = _no_html_breaks(strip_markers(text))
@@ -429,18 +421,13 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             # 문맥을 거듭 줄였다: 이번 질문의 자료가 문맥보다 크다. 더 가져와도 또 줄여야 하니 지금 가진 것으로 마무리하게 한다.
             squeezed = True
             break
-        how = mode(step)
-        reply = await ask(messages, tools, **stream, **how)
+        reply = await ask(messages, tools, **stream)
         empty = not reply['tool_calls'] and not reply['content'].strip()
-        if how.get('thinking') is not False and 'max_tokens' in how and reply['finish_reason'] == 'length':
-            # (thinking_steps 를 따로 정한 옛 설정만) 생각에 길이를 다 썼다: 생각을 끄고 한 번 더 묻는다
-            await emit({'type': 'reset'})
-            reply = await ask(messages, tools, **stream, thinking=False)
-        elif empty:
+        if empty:
             # 속으로만 따져 보다 빈 답으로 끝났다. 생각을 끄면 앞서 찾은 것을 놓치므로(12-09 사용자: 생각 없이는 기억력이 없는 수준)
             # 생각을 켠 채로 한 번 더 묻는다
             await emit({'type': 'reset'})
-            reply = await ask(messages, tools, **stream, **how)
+            reply = await ask(messages, tools, **stream)
         calls = reply['tool_calls']
         raw = _raw_call(reply['content']) if not calls else ''
         if reply['finish_reason'] == 'length' and (calls or raw):
@@ -515,7 +502,7 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
             messages.append({'role': 'assistant', 'content': reply['content']})
             messages.append({'role': 'user', 'content': LANGUAGE_NOTE.format(example=english[0][:80])})
             continue
-        lacking = [] if calls or sections_told or not tasks.is_daily_order(question) else tasks.missing_sections(reply['content'] or '')
+        lacking = [] if calls or sections_told or not tasks.is_daily_order(question) else tasks.missing_sections(reply['content'] or '', report=True)
         if lacking:
             # 실측(12-09, xhigh): 데일리 보고에서 "지금 신청할 수 있는 공고" 부분을 통째로 빼먹었다(실을 것이 없으면 "없음"이라고 쓰라는데도).
             # 없는 부분을 코드가 "없음"으로 채우면 거짓일 수 있어, 한 번 돌려보내 그 부분을 넣게 한다.
@@ -752,9 +739,8 @@ async def run(llm: Client, hub: Hub, messages: list[dict[str, Any]], limits: Lim
     else:
         messages.append({'role': 'user', 'content': ('필요한 조회는 이미 다 했습니다. 도구를 더 부르지 말고, 위에서 찾은 자료로 답을 쓰세요. 답의 모양은 평소대로입니다(첫 문장에 확인한 건수와 맞는 건수, 그 아래 표).' if repeating else
                                                  '도구를 더 부르지 말고, 지금까지 찾은 내용만으로 답을 마무리하세요. 확인하지 못한 부분은 그렇다고 밝히세요.')})
-    quiet = {'thinking': False} if thinks and limits.thinking_steps else {}
     await squeeze()
-    reply = await ask(messages, **stream, **quiet)
+    reply = await ask(messages, **stream)
     if not (reply['content'] or '').strip():
         # 빈 답으로 끝나는 일이 있다(실측). 같은 말로 다시 물으면 또 비므로, 비었다고 알리고 이번에는 생각하고 쓰게 한다.
         # 그래도 비면 빈 화면 대신 사정을 알린다.
@@ -1408,6 +1394,7 @@ PLAIN_WORDS = ('다음 줄은 한국어 글인데 외국어 낱말 {words}이(�
 # "** periodically 챙겨 보기"), 그리고 한자·가나·키릴 문자. 대문자 약어(AI를, SW로), 영어 구절(공고 영문명), 주소·파일 이름은 뺀다.
 _LOWER = re.compile(r'^([a-z]{3,})([가-힣][가-힣]*)?$')
 _INSIDE = re.compile(r'[가-힣][a-z]{2,}')
+_CAPITAL = re.compile(r'^[A-Z][a-z]{3,}(?:[가-힣]+)?$')
 _EDGE = '*_()[]{}"\'.,:;!?·~「」『』<>'
 _COMMON_LOWER = {'pdf', 'hwp', 'hwpx', 'docx', 'xlsx', 'xls', 'csv', 'zip', 'jpg', 'png', 'url', 'www', 'http', 'https', 'com', 'api', 'app', 'web',
                  'email', 'etc', 'via', 'kwh', 'ton', 'ppm', 'ppb', 'mail', 'sns', 'faq', 'rpm', 'dpi', 'fps', 'bps', 'kbps', 'mbps', 'gbps',
@@ -1424,7 +1411,9 @@ def foreign_words(line: str, known: str = '') -> list[str]:
     """한국어 줄에 섞인 외국 낱말들. 도구 결과(known)에 그대로 있는 것(공고 이름의 한자·영문 등)은 뺀다."""
     if not re.search('[가-힣]', line):
         return []
-    found, tokens = [], line.split()
+    found, tokens = [], []
+    for token in line.split():                           # 괄호·빗금에 붙은 낱말도 따로 본다(실측: "various(지원한도"). 주소는 통째로
+        tokens += [token] if ('://' in token or 'www.' in token or '@' in token) else [part for part in re.split(r'[()\[\]{}/]+', token) if part]
     for index, token in enumerate(tokens):
         if '://' in token or 'www.' in token or '@' in token:
             continue
@@ -1432,7 +1421,7 @@ def foreign_words(line: str, known: str = '') -> list[str]:
         if _INSIDE.search(bare) and bare not in known:          # 한국어 낱말 한가운데에 낀 영어(실측: "알려adro입니다")
             found.append(bare)
             continue
-        match = _LOWER.match(bare)
+        match = _LOWER.match(bare) or _LOWER.match(bare.lower() if _CAPITAL.match(bare) else '')      # 첫 글자만 큰 영어 낱말도(실측: "Supporting 하는")
         if not match or match[1] in _COMMON_LOWER:
             continue
         before = tokens[index - 1].strip(_EDGE) if index else ''
