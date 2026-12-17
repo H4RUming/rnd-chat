@@ -296,6 +296,8 @@ async def build(answer: str, sources: list[dict[str, Any]], local: Any, day: str
         company = getattr(local, 'profile', None)
         prefetch = Prefetch(llm, getattr(local, 'hub', None), company if callable(company) else (lambda: None), topics or [], day)
     sections = parse(answer)
+    order = [key for key, _ in tasks.SECTIONS]       # 모델이 옛 차례로 써도 정한 차례(새 공고가 맨 위)로, 챙길 일 등은 뒤에
+    sections.sort(key=lambda section: order.index(section['key']) if section['key'] in order else len(order))
     used: set[str] = set()
     for section in sections:                             # 한 공고는 한 부분에만(먼저 나온 곳), 없는 번호는 버린다
         kept = []

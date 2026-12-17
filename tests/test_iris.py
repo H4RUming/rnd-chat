@@ -96,7 +96,7 @@ class IrisTests(unittest.TestCase):
     def test_daily_without_any_section_is_sent_back(self):
         loose = '- 이번 주 마감 2건은 확인이 필요합니다.\n- 양자 과제는 1건입니다.'
         self.assertEqual(tasks.missing_sections(loose), [])                    # 보통 답에는 묻지 않는다
-        self.assertEqual(tasks.missing_sections(loose, report=True), ['이번 주 마감', '새 공고', '지금 신청할 수 있는 공고', '접수 예정'])
+        self.assertEqual(tasks.missing_sections(loose, report=True), ['새 공고', '이번 주 마감', '지금 신청할 수 있는 공고', '접수 예정'])
         self.assertEqual(tasks.missing_sections(tasks.QUIET, report=True), [])
 
 

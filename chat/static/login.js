@@ -9,8 +9,9 @@
   const ONWARD = {accounts: '/?view=accounts', profile: '/?profile=1'};      // 메일의 "검토하러 가기" · "회사 정보 고르기"
   const wanted = new URLSearchParams(location.search).get('next') || '';
   const daily = /^daily-(20\d{2}-\d{2}-\d{2})$/.exec(wanted);      // 메일의 "전체 목록 보기"
-  const onward = Object.hasOwn(ONWARD, wanted) || daily ? wanted : '';
-  const target = daily ? `/daily/${daily[1]}` : onward ? ONWARD[onward] : '/';
+  const rfp = /^rfp(?:-(\d{1,12}))?$/.exec(wanted);                 // IRIS 인터넷 공시 화면(목록, 공시 하나)
+  const onward = Object.hasOwn(ONWARD, wanted) || daily || rfp ? wanted : '';
+  const target = daily ? `/daily/${daily[1]}` : rfp ? (rfp[1] ? `/rfp/${rfp[1]}` : '/rfp') : onward ? ONWARD[onward] : '/';
   $('next').value = onward;
   fetch('/api/me', {credentials: 'same-origin'}).then((response) => {
     if (response.ok) location.replace(target);

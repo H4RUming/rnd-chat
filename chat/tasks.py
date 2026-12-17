@@ -31,7 +31,7 @@ _DAY_WORDS = {**{name: key for key, name in DAY_NAMES.items()}, **{f'{name}요�
 NOTIFY = ('always', 'new')
 QUIET = '새 소식 없음'
 MAX_SEEN = 3000                  # 일 하나가 기억하는 "이미 보여 준 자료" 수
-STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
+STATE = ('last', 'last_now', 'last_ok', 'seen', 'created', 'feedback', 'added', 'pblntf_seen')      # 실행하면서 붙는 값(모델이 고치는 값이 아니다)
 # added: 데일리 보고의 topics 가운데 에이전트가 스스로 더한 것(화면에 표시한다). 모델은 save_task 로 이 값을 바꾸지 못한다
 MAX_NOTES, NOTE_CHARS = 30, 200  # 메모의 수와 길이
 REACTIONS = {'up': '좋았다', 'down': '별로였다'}
@@ -303,7 +303,8 @@ def gist(answer: str, limit: int = 40) -> str:
 _SECTION = re.compile(r'^\s*(?:#{1,6}\s*|\*\*)\s*(?:\d+[.)]\s*)?(.+?)\s*(?:\*\*)?\s*$')
 
 
-SECTIONS = (('대화', '대화에서 찾던 공고'), ('마감', '이번 주 마감'), ('새 공고', '새 공고'), ('접수 중', '지금 신청할 수 있는 공고'), ('예정', '접수 예정'))
+# 새 공고가 맨 위(12-16 교수: 마감보다 새 공고가 중요하다)
+SECTIONS = (('새 공고', '새 공고'), ('대화', '대화에서 찾던 공고'), ('마감', '이번 주 마감'), ('접수 중', '지금 신청할 수 있는 공고'), ('예정', '접수 예정'))
 RECENT_DAYS = 14                 # "대화에서 찾던 공고"가 돌아보는 대화 기간
 RECENT_QUESTIONS, RECENT_NOTICES = 15, 20
 
@@ -311,6 +312,8 @@ RECENT_QUESTIONS, RECENT_NOTICES = 15, 20
 def section_key(title: str) -> str:
     """데일리 보고의 부분 제목 → 부분 이름(SECTIONS 의 앞 값). 공고 부분이 아니면(챙길 일 등) 빈 글."""
     title = re.sub(r'\s+', ' ', title or '')
+    if '공시' in title:                                   # IRIS 인터넷 공시 부분(코드가 쓴 것)은 공고 부분이 아니다
+        return ''
     if '대화' in title or '찾던' in title:
         return '대화'
     if '예정' in title:
@@ -322,7 +325,7 @@ def section_key(title: str) -> str:
     return '접수 중' if re.search(r'신청\s*(?:할\s*수\s*있는|가능)|접수', title) else ''
 
 
-REQUIRED_SECTIONS = ('마감', '새 공고', '접수 중', '예정')      # 실을 것이 없어도 "없음"으로 남기는 부분(대화에서 찾던 공고·챙길 일은 없으면 뺀다)
+REQUIRED_SECTIONS = ('새 공고', '마감', '접수 중', '예정')      # 실을 것이 없어도 "없음"으로 남기는 부분(대화에서 찾던 공고·챙길 일은 없으면 뺀다)
 
 
 def is_daily_order(question: str) -> bool:
@@ -386,8 +389,11 @@ def subject(task: dict[str, Any], day: str, answer: str) -> str:
     if task.get('kind') != DAILY:
         return label
     counts = tally(answer)
-    if counts:
-        parts = [f'{name} {counts[key]}건' for key, name in (('마감', '이번 주 마감'), ('새 공고', '새 공고')) if counts.get(key)]
+    notices = pblntf_count(answer)
+    if counts or notices:
+        parts = [f'{name} {counts[key]}건' for key, name in (('새 공고', '새 공고'), ('마감', '이번 주 마감')) if counts.get(key)]
+        if notices:
+            parts.insert(0, f'새 인터넷 공시 {notices}건')
         point = ' · '.join(parts) or ('새로 마감되거나 올라온 공고 없음' if '마감' in counts or '새 공고' in counts else '')
     else:
         point = gist(answer)
@@ -447,10 +453,10 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 {seen}
 
 담을 것(차례대로):
-1. 대화에서 찾던 공고: 위 "대화에서 물은 것"·"답에 실렸던 공고"와 직접 이어지는 공고(지금 신청할 수 있거나 접수 예정인 것).
+1. 새 공고: {fresh}.
+2. 대화에서 찾던 공고: 위 "대화에서 물은 것"·"답에 실렸던 공고"와 직접 이어지는 공고(지금 신청할 수 있거나 접수 예정인 것).
    물은 내용에 맞는 공고를 도구로 새로 찾아도 됩니다. 물은 것과 낱말만 스치는 공고는 싣지 않습니다. 없으면 이 부분은 뺍니다.
-2. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
-3. 새 공고: {fresh}.
+3. 이번 주 마감: 오늘부터 {soon} 사이에 신청이 마감되는 공고.
 4. 지금 신청할 수 있는 공고: 지금 접수 중인 것 가운데 앞에 싣지 않은 것.
 5. 접수 예정: 신청 시작일이 오늘 뒤인 공고 가운데 앞에 싣지 않은 것.
 {chores}
@@ -465,7 +471,7 @@ def daily_instruction(task: dict[str, Any], day: str, since: str = '', notes: li
 - 실을 만한 공고는 공고 ID 들을 get_history_requirements 에 한꺼번에 넣어 발췌를 받고, 신청 자격을 내 정보와 대조해 고릅니다.
 
 쓰는 법(공고 표와 칸은 코드가 공고문을 읽어 공고마다 따로 씁니다. 여기서는 어느 공고를 어느 부분에 실을지만 정합니다):
-- 부분마다 굵은 제목("**대화에서 찾던 공고**", "**이번 주 마감**", "**새 공고**", "**지금 신청할 수 있는 공고**", "**접수 예정**", "**챙길 일**")을 달고,
+- 부분마다 굵은 제목("**새 공고**", "**대화에서 찾던 공고**", "**이번 주 마감**", "**지금 신청할 수 있는 공고**", "**접수 예정**", "**챙길 일**")을 달고,
   그 아래 실을 공고를 한 줄에 하나씩 출처 번호로만 적습니다: "- [12]"
   실을 것이 없는 부분은 "없음" 한 줄만(관계없는 자료로 채우기 금지).
 - "대화에서 찾던 공고"의 줄에만 번호 뒤에 찾던 이유를 40자 안팎으로 붙입니다: 어느 날 무엇을 물은 것과 이어지는지
@@ -1414,7 +1420,7 @@ def _filter_rows(answer: str, keep: Callable[[list[str], dict[str, Any]], bool])
 
 
 def one_section_each(answer: str, sources: list[dict[str, Any]]) -> str:
-    """한 공고는 한 부분에만: 앞 부분(이번 주 마감 > 새 공고 > 지금 신청할 수 있는 공고)에 이미 실은 공고의 줄을 뒤 표에서 지운다.
+    """한 공고는 한 부분에만: 앞 부분(새 공고 > 이번 주 마감 > 지금 신청할 수 있는 공고)에 이미 실은 공고의 줄을 뒤 표에서 지운다.
     실측(프롬프트 정리 뒤): 같은 공고를 "이번 주 마감"과 "새 공고"에 거듭 싣고 둘째 줄을 "(위와 동일)"로 채웠다(3번에 1번).
     줄이 다 빠진 표는 "없음"으로 바꾸고, 지운 줄이 있으면 첫 줄 요점의 부분별 건수를 표의 줄 수로 다시 적는다."""
     items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
@@ -1807,6 +1813,170 @@ async def upcoming_section(hub: Any, topics: list[str], since: str, day: str) ->
     total = int(((found or {}).get('previews') or {}).get('total') or len(lines))
     more = [f'그 밖에 {total - len(lines)}건은 IRIS 공모예고에서 볼 수 있습니다.'] if total > len(lines) else []
     return '\n'.join(['', f'**{UPCOMING_TITLE}**', '', *lines, *more])
+
+
+PBLNTF_TITLE = 'IRIS 인터넷 공시'                    # 새로 올라온 공시(관심 분야와 상관없이 전부)
+PBLNTF_OPEN_TITLE = '관심 분야 인터넷 공시 · 의견 접수 중'      # 관심 분야에 맞고 지금 의견을 받는 공시(새 공시 바로 아래)
+PBLNTF_MAX = 10
+PBLNTF_TOOL = 'iris_rfp_notices'
+
+
+def _short_clock(value: Any) -> str:
+    """'2026-12-18 23:59' → '12-18 23:59'(날짜만 있으면 '12-18')."""
+    text = str(value or '')
+    return text[5:16] if re.match(r'^\d{4}-\d{2}-\d{2}', text) else text
+
+
+def pblntf_lines(notices: list[dict[str, Any]], matched: dict[str, list[str]], limit: int = PBLNTF_MAX) -> list[str]:
+    """인터넷 공시 → 보고의 한 줄씩: 공시명 · 전문기관 · 과제 수(정부지원금 합) · 의견 접수 기간 · 담당자. 관심 분야에 맞는 과제는 아래에 이름을 단다.
+    숫자는 자료의 칸 그대로 옮긴다."""
+    out = []
+    for item in notices[:limit]:
+        if not isinstance(item, dict) or not item.get('title'):
+            continue
+        count, total = int(item.get('task_count') or 0), _eok(item.get('total_amount_won'))
+        tasks_text = (f'과제 {count}개' + (f'(정부지원금 합 {total} 원)' if total else '')) if count else ''
+        start, end = _short_clock(item.get('opinion_start')), _short_clock(item.get('opinion_end'))
+        period = f'의견 접수 {start}~{end}' if start and end else (f'의견 접수 ~{end}' if end else '')
+        title = ' '.join(str(item['title']).split()).replace('[', '〔').replace(']', '〕')
+        if re.fullmatch(r'[0-9]{1,12}', str(item.get('pblntf_id') or '')):      # 우리 화면의 공시 쪽으로 가는 링크(로그인한 사용자만 본다)
+            title = f'[{title}](/rfp/{item["pblntf_id"]})'
+        parts = [title, str(item.get('agency') or ''), tasks_text, period,
+                 f'담당 {item["manager"]}' if item.get('manager') else '']
+        names = matched.get(str(item.get('pblntf_id') or ''), [])
+        if names:      # 같은 줄에 단다(메일에서 따로 떨어진 줄은 다른 공시처럼 보였다)
+            parts.append('관심 분야 과제: ' + '; '.join(names[:3]) + (f' 외 {len(names) - 3}개' if len(names) > 3 else ''))      # 과제명에 쉼표가 있어 ; 로 잇는다
+        out.append('- ' + ' · '.join(part for part in parts if part))
+    return out
+
+
+# 주력 제품·기술 글에서 버리는 말: 어느 공시에나 나와 가려 주지 못한다
+_PRODUCT_STOP = frozenset('기반 기술 제품 제조 개발 생산 판매 서비스 솔루션 시스템 플랫폼 장비 기기 부품 소재 관련 분야 전문 사업 운영 설계 제작 공급 '
+                          '활용 이용 지원 연구 응용 고도화 국산화 상용화 사업화 차세대 스마트 디지털 신규 주력 자사 당사 기업 회사 업체 '
+                          'SW HW SYSTEM SOLUTION SERVICE PLATFORM'.split())
+PRODUCT_WORDS = 6
+
+
+def product_words(text: Any, known: list[str] | None = None) -> list[str]:
+    """내 정보의 주력 제품·기술 한 줄 → 공시를 고르는 낱말(12-17 사용자: 회사 정보도 관심 공시를 고르는 데 쓴다).
+    띄어쓰기·구두점으로 나누고, 어디에나 나오는 말(_PRODUCT_STOP)과 한 글자짜리는 버린다. 낱말을 지어내지 않는다(적힌 글자 그대로).
+    known: 이미 있는 관심 분야 태그(같은 말은 다시 넣지 않는다)."""
+    seen = {' '.join(str(word).split()).upper() for word in known or []}
+    out: list[str] = []
+    for word in re.split(r'[\s,·/()\[\]{}<>:;|&+"\'‘’“”、。.!?~]+', str(text or '')):
+        word = re.sub(r'(?<=[가-힣]{2})(?:용|형|류|및|등)$', '', word.strip('-_'))      # 식품용 → 식품
+        if len(word) < 2 or word.upper() in _PRODUCT_STOP or word in ('및', '등') or re.fullmatch(r'[\d.%-]+', word) or word.upper() in seen:
+            continue
+        seen.add(word.upper())
+        out.append(word)
+    return out[:PRODUCT_WORDS]
+
+
+async def pblntf_section(hub: Any, topics: list[str], since: str, day: str, seen: list[str] | None = None) -> tuple[str, list[str]]:
+    """데일리 보고의 "IRIS 인터넷 공시": 지난 보고 뒤에 처음 올라온 공시 전부(관심 분야와 상관없이. 12-16 교수: 공시 업데이트가 가장 중요).
+    관심 분야에 맞는 과제가 있으면 그 이름을 단다. 없거나 자료가 없으면 빈 글. 모델이 아니라 코드가 자료 칸 그대로 쓴다.
+    seen: 지난 보고들에 이미 실은 공시 ID(지난 보고 날 새벽에 올라온 공시가 다음 날 또 실리지 않게). 돌려주는 것: (글, 이번에 실은 공시 ID들)."""
+    if hub is None or PBLNTF_TOOL not in getattr(hub, 'tools', {}):
+        return '', []
+    try:
+        start = since or (date.fromisoformat(_day_of(day)) - timedelta(days=UPCOMING_FIRST_DAYS)).isoformat()
+    except ValueError:
+        return '', []
+    already = set(seen or [])
+
+    async def ask(arguments: dict[str, Any]) -> dict[str, Any]:
+        result = await hub.call(PBLNTF_TOOL, arguments)
+        try:
+            found = json.loads(result.text) if not result.is_error else {}
+        except ValueError:
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    found = await ask({'new_since': start, 'limit': 100, 'tasks': False})
+    notices = [item for item in found.get('results') or [] if isinstance(item, dict) and str(item.get('pblntf_id') or '') not in already]
+    if not notices:
+        return '', []
+    matched: dict[str, list[str]] = {}
+    words = [' '.join(str(topic).split()) for topic in topics or [] if str(topic).strip()]
+    if words:
+        hits = await ask({'new_since': start, 'query_text': '|'.join(words), 'limit': 100})
+        for item in hits.get('results') or []:
+            if isinstance(item, dict):
+                matched[str(item.get('pblntf_id') or '')] = [str(task.get('name') or '') for task in item.get('tasks') or []
+                                                             if isinstance(task, dict) and task.get('name')]
+    lines = pblntf_lines(notices, matched)
+    if not lines:
+        return '', []
+    total, shown = len(notices), min(len(notices), PBLNTF_MAX)
+    more = [f'그 밖에 {total - shown}건은 [인터넷 공시 목록](/rfp)에서 볼 수 있습니다.'] if total > shown else []
+    return '\n'.join(['', f'**새 {PBLNTF_TITLE}**', '', *lines, *more]), [str(item.get('pblntf_id') or '') for item in notices]
+
+
+async def pblntf_open_section(hub: Any, topics: list[str], day: str, skip: list[str] | None = None) -> str:
+    """데일리 보고의 "관심 분야 인터넷 공시 · 의견 접수 중": 관심 분야 낱말이 공시·과제·RFP 글에 나오고 지금 의견을 받는 공시(12-17 교수: 새 공시 바로 아래).
+    skip: 바로 위 "새 공시"에 이미 실은 공시 ID(두 번 싣지 않는다). 의견 접수가 먼저 끝나는 것부터. 관심 분야가 없거나 맞는 것이 없으면 빈 글."""
+    words = [' '.join(str(topic).split()) for topic in topics or [] if str(topic).strip()]
+    if hub is None or PBLNTF_TOOL not in getattr(hub, 'tools', {}) or not words:
+        return ''
+    try:
+        result = await hub.call(PBLNTF_TOOL, {'state': 'open', 'query_text': '|'.join(words), 'limit': 100})
+        found = json.loads(result.text) if not result.is_error else {}
+    except ValueError:
+        return ''
+    today, skipped = _day_of(day), set(skip or [])
+    notices = [item for item in (found.get('results') if isinstance(found, dict) else None) or []
+               if isinstance(item, dict) and str(item.get('pblntf_id') or '') not in skipped and item.get('still_posted') is not False
+               and str(item.get('opinion_end') or '')[:10] >= today]      # 자료 서버의 판정에 더해 날짜로 한 번 더 본다(끝난 것을 접수 중이라 하지 않게)
+    notices.sort(key=lambda item: str(item.get('opinion_end') or ''))
+    matched = {str(item.get('pblntf_id') or ''): [str(task.get('name') or '') for task in item.get('tasks') or [] if isinstance(task, dict) and task.get('name')]
+               for item in notices if item.get('tasks_matched')}
+    lines = pblntf_lines(notices, matched)
+    if not lines:
+        return ''
+    more = [f'그 밖에 {len(notices) - len(lines)}건은 [인터넷 공시 목록](/rfp)에서 볼 수 있습니다.'] if len(notices) > len(lines) else []
+    return '\n'.join(['', f'**{PBLNTF_OPEN_TITLE}**', '', *lines, *more])
+
+
+def pblntf_count(answer: str, title: str = PBLNTF_TITLE) -> int:
+    """보고에 실은 새 인터넷 공시 줄 수(코드가 쓴 "IRIS 인터넷 공시" 부분의 '- ' 줄). "그 밖에 n건" 도 더한다. title 을 주면 그 부분을 센다."""
+    count, inside = 0, False
+    for line in (answer or '').split('\n'):
+        if re.match(r'^\s*(?:#{1,6}\s*)?\*\*[^*]+\*\*\s*$', line):
+            inside = title in line
+        elif inside and line.startswith('- '):
+            count += 1
+        elif inside and (more := re.match(r'^그 밖에 (\d+)건은 ', line)):
+            count += int(more[1])
+    return count
+
+
+def with_pblntf(report: str, section: str) -> str:
+    """인터넷 공시 부분(새 공시, 그 아래 관심 분야·접수 중 공시)을 맨 위(첫 부분 앞. 부분이 없으면 끝)에 넣는다 — 새 공시 > 관심 공시 > 나머지(12-17 교수)."""
+    if not section:
+        return report
+    lines = (report or '').split('\n')
+    heads = [index for index, line in enumerate(lines) if re.match(r'^\s*(?:#{1,6}\s*)?\*\*[^*]+\*\*\s*$', line)]
+    at = heads[0] if heads else None
+    if at is None:
+        return (report or '').rstrip() + '\n' + section
+    return '\n'.join(lines[:at]).rstrip() + '\n' + section + '\n\n' + '\n'.join(lines[at:])
+
+
+def with_interest(report: str) -> str:
+    """관심 분야에 맞는 것을 한데 모은다: "지금 신청할 수 있는 공고" 부분을 인터넷 공시 부분 바로 뒤(공시 부분이 없으면 맨 앞 부분 자리)로 옮긴다.
+    메일은 이 둘을 "관심 분야" 한 칸에 색으로 나눠 싣는다(12-17 사용자). 옮길 부분이 없으면 그대로."""
+    lines = (report or '').split('\n')
+    heads = [index for index, line in enumerate(lines) if re.match(r'^\s*(?:#{1,6}\s*)?\*\*[^*]+\*\*\s*$', line)]
+    start = next((index for index in heads if section_key(lines[index]) == '접수 중'), None)
+    if start is None:
+        return report
+    end = next((index for index in heads if index > start), len(lines))
+    block, rest = lines[start:end], lines[:start] + lines[end:]
+    while block and not block[-1].strip():
+        block.pop()
+    heads = [index for index, line in enumerate(rest) if re.match(r'^\s*(?:#{1,6}\s*)?\*\*[^*]+\*\*\s*$', line)]
+    at = next((index for index in heads if '공시' not in rest[index]), len(rest))      # 공시 부분들 다음의 첫 부분 앞
+    return '\n'.join(rest[:at]).rstrip() + '\n\n' + '\n'.join(block) + ('\n\n' + '\n'.join(rest[at:]) if at < len(rest) else '\n')
 
 
 def with_upcoming(report: str, section: str) -> str:

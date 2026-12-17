@@ -192,7 +192,7 @@ class CardTests(unittest.TestCase):
                                   setup='https://rnd.test/?profile=1')
         self.assertIn('>R&amp;D 검색 · 데일리 보고</div>', page)
         self.assertIn('>12월 1일 (화)</h1>', page)
-        self.assertIn('이번 주 마감 <b style="color:#18181b">1</b> · 새 공고 <b style="color:#18181b">1</b> · 지금 신청 가능 <b style="color:#18181b">0</b>', page)
+        self.assertIn('새 공고 <b style="color:#18181b">1</b> · 이번 주 마감 <b style="color:#18181b">1</b> · 지금 신청 가능 <b style="color:#18181b">0</b>', page)
         self.assertNotIn('이번 주 마감 1건', page)                                                # 첫 줄은 머리의 요점으로 옮긴다(본문에 두 번 싣지 않는다)
         self.assertIn('>강원 · 법인 중소기업</div>', page)
         self.assertIn('href="https://rnd.test/?profile=1"', page)
@@ -201,7 +201,7 @@ class CardTests(unittest.TestCase):
         self.assertIn('>에이전트에서 이어서 보기</a>', page)
         self.assertEqual(page.count('받는 시각·조건은 에이전트의 내 조건에서 바꿀 수 있습니다.'), 1)
         self.assertEqual(len(cards_of(page)), 2)
-        self.assertTrue(plain.startswith('R&D 검색 · 데일리 보고\n12월 1일 (화)\n이번 주 마감 1 · 새 공고 1 · 지금 신청 가능 0\n강원 · 법인 중소기업\n'
+        self.assertTrue(plain.startswith('R&D 검색 · 데일리 보고\n12월 1일 (화)\n새 공고 1 · 이번 주 마감 1 · 지금 신청 가능 0\n강원 · 법인 중소기업\n'
                                          '회사 정보 고르기: https://rnd.test/?profile=1\n\n■ 이번 주 마감\n\n가\n강원 · 12월 3일 마감 (D-2)'), plain)
         self.assertTrue(plain.endswith('\n\nhttps://rnd.test'))
         bare, _ = self.render(body, [source(1, URL, '가')], kind=mailer.DAILY)

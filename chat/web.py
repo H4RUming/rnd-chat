@@ -46,6 +46,7 @@ from starlette.routing import Route
 from . import agent, brief, conditions, configfile, docs, editing, files as filestore, geo, hwp, mailer, storage, sweep, tasks
 from . import cards
 from . import interests, matching, rows
+from . import rfp as rfp_pages
 from .auth import Session, Sessions, Throttle, Users, hash_password
 from .llm import Client, LlmError
 from .localtools import NAMES as LOCAL_TOOLS, LocalTools
@@ -58,7 +59,7 @@ COOKIE = 'rnd_session'
 API_HEADER, API_HEADER_VALUE = 'x-requested-with', 'rnd-chat'
 STATIC = Path(__file__).resolve().parent / 'static'
 _JS, _CSS, _FONT = 'text/javascript; charset=utf-8', 'text/css; charset=utf-8', 'font/woff2'
-STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'reset.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS,
+STATIC_FILES = {'app.js': _JS, 'theme.js': _JS, 'login.js': _JS, 'backdrop.js': _JS, 'signup.js': _JS, 'reset.js': _JS, 'base.css': _CSS, 'login.css': _CSS, 'app.css': _CSS, 'rfp.css': _CSS,
                 'profile.js': _JS, 'profile.css': _CSS, 'conditions.js': _JS,
                 'd2coding-400.woff2': _FONT, 'd2coding-700.woff2': _FONT, 'd2coding-400-all.woff2': _FONT, 'd2coding-700-all.woff2': _FONT}
 MAX_CONVERSATIONS, MAX_MESSAGES, CONTEXT_MESSAGES = 50, 200, 20
@@ -69,15 +70,23 @@ ONWARD = {'accounts': '/?view=accounts', 'profile': '/?profile=1'}      # 로그
 _DAILY_NEXT = re.compile(r'daily-(20\d{2}-\d{2}-\d{2})')                # 그 밖에: 메일의 "전체 목록 보기"(그날의 데일리 보고 전체 목록)
 
 
+_RFP_NEXT = re.compile(r'rfp(?:-([0-9]{1,12}))?')                          # IRIS 인터넷 공시 화면(목록, 공시 하나)
+
+
 def onward_of(value: Any) -> str:
-    """로그인한 뒤 갈 곳의 이름(정해 둔 값과 daily-날짜만). 모르는 값이면 빈 글."""
+    """로그인한 뒤 갈 곳의 이름(정해 둔 값과 daily-날짜, rfp·rfp-공시번호만). 모르는 값이면 빈 글."""
     value = str(value or '')
-    return value if value in ONWARD or _DAILY_NEXT.fullmatch(value) else ''
+    return value if value in ONWARD or _DAILY_NEXT.fullmatch(value) or _RFP_NEXT.fullmatch(value) else ''
 
 
 def onward_url(value: str) -> str:
     found = _DAILY_NEXT.fullmatch(value or '')
-    return f'/daily/{found[1]}' if found else ONWARD.get(value, '/')
+    if found:
+        return f'/daily/{found[1]}'
+    found = _RFP_NEXT.fullmatch(value or '')
+    if found:
+        return f'/rfp/{found[1]}' if found[1] else '/rfp'
+    return ONWARD.get(value, '/')
 # 설문에서 고를 수 있는 값(내 정보 GET 이 함께 준다)
 PROFILE_CHOICES = {
     'regions': list(interests.REGIONS), 'cities': {region: list(names) for region, names in matching.CITIES.items()},
@@ -950,11 +959,18 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             if daily:                                            # 공고 표의 마감일·내 조건·요약의 숫자를 원자료(출처·공고문 발췌)와 맞춘다
                 answer = tasks.check_reasons(await tasks.settle_report(answer, sources.items, local, day, state['llm'], tags_of(user)), sources.items, recent)
                 answer = tasks.with_upcoming(answer, await tasks.upcoming_section(hub, tags_of(user), str(task.get('last_ok') or ''), day))      # IRIS 공모예고(코드가 씀)
+                wanted = [*tags_of(user), *tasks.product_words(company_of(user).get('product'), tags_of(user))]      # 공시를 고르는 낱말: 관심 태그 + 주력 제품·기술의 낱말
+                fresh_pblntf, pblntf_ids = await tasks.pblntf_section(hub, wanted, str(task.get('last_ok') or ''), day, task.get('pblntf_seen'))      # IRIS 인터넷 공시(코드가 씀)
+                open_pblntf = await tasks.pblntf_open_section(hub, wanted, day, pblntf_ids)      # 관심 분야에 맞고 의견 접수 중인 공시(새 공시 바로 아래)
+                answer = tasks.with_pblntf(answer, fresh_pblntf + ('\n' if fresh_pblntf and open_pblntf else '') + open_pblntf)
+                answer = tasks.with_interest(answer)      # 관심 분야: 공시 바로 뒤에 지금 신청할 수 있는 공고
             known = {source['n']: source['url'] for source in sources.items}
             cited = [known[number] for number in sorted(cited_numbers(answer)) if number in known]
             kept = {'last_ok': day, 'seen': tasks.remember(task, cited)}
+            if daily:
+                kept['pblntf_seen'] = list(dict.fromkeys([*(task.get('pblntf_seen') or []), *pblntf_ids]))[-300:]
             gone = stored() is None or conversations.get(user, item['id']) is not item      # 하는 동안 지웠다(일을 지우거나 처음부터 다시)
-            if gone or (not force and tasks.nothing_new(task, answer, cited)):
+            if gone or (not force and not (daily and fresh_pblntf) and tasks.nothing_new(task, answer, cited)):      # 새 공시만 있어도 알린다
                 for meta in created:                             # 올리지 않는 결과가 만든 파일은 남기지 않는다
                     store.delete(user, meta['id'])
                 if gone:
@@ -2397,6 +2413,79 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
             return download(f'데일리 보고 전체 목록 {day}.xlsx', 'xlsx', data)
         return Response(page, media_type='text/html; charset=utf-8', headers={'cache-control': 'no-store'})
 
+    # ── IRIS 인터넷 공시 화면(수집해 둔 공시·과제·첨부를 로그인한 사용자에게 보인다) ──
+    RFP_TOOL = 'iris_rfp_notices'
+
+    async def rfp_ask(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        if RFP_TOOL not in getattr(hub, 'tools', {}):
+            await hub.refresh()
+        if RFP_TOOL not in hub.tools:
+            return None
+        result = await hub.call(RFP_TOOL, arguments)
+        try:
+            found = json.loads(result.text) if not result.is_error else None
+        except ValueError:
+            return None
+        return found if isinstance(found, dict) else None
+
+    def rfp_page(body: str, status: int = 200) -> Response:
+        return Response(body, status_code=status, media_type='text/html; charset=utf-8', headers={'cache-control': 'no-store'})
+
+    async def rfp_list(request: Request) -> Response:
+        if current(request) is None:
+            return RedirectResponse('/login?next=rfp', status_code=303)
+        query = ' '.join(str(request.query_params.get('q') or '').split())[:100]
+        state = request.query_params.get('state') or 'all'
+        state = state if state in ('all', 'open', 'closed') else 'all'
+        try:
+            offset = max(int(request.query_params.get('offset') or 0), 0)
+        except ValueError:
+            offset = 0
+        found = await rfp_ask({'query_text': query, 'state': state, 'limit': rfp_pages.PAGE_SIZE, 'offset': offset, 'tasks': bool(query)})
+        return rfp_page(rfp_pages.list_page(found or {}, query, state, offset, datetime.now().date()), 200 if found is not None else 503)
+
+    async def rfp_detail(request: Request) -> Response:
+        pid = request.path_params['pblntf_id']
+        if not re.fullmatch(r'[0-9]{1,12}', pid):
+            return rfp_page(rfp_pages.missing_page(), 404)
+        if current(request) is None:
+            return RedirectResponse(f'/login?next=rfp-{pid}', status_code=303)
+        found = await rfp_ask({'pblntf_id': pid, 'limit': 1})
+        items = (found or {}).get('results') or []
+        if not items:
+            return rfp_page(rfp_pages.missing_page(), 404)
+        return rfp_page(rfp_pages.detail_page(items[0], datetime.now().date()))
+
+    async def rfp_file(request: Request) -> Response:
+        """공시 첨부 원본을 내려 준다. 파일은 이력 서버(같은 장비, 127.0.0.1)가 갖고 있어 거기서 받아 넘긴다. 로그인한 사용자만."""
+        if current(request) is None:
+            return Response('not found', status_code=404)
+        tool = getattr(hub, 'tools', {}).get(RFP_TOOL)
+        document = request.path_params['document_id']
+        if tool is None or not re.fullmatch(r'[0-9]{1,9}', document):
+            return Response('not found', status_code=404)
+        import httpx
+        from urllib.parse import unquote
+        base = urlsplit(tool.server.url)
+        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+        try:
+            upstream = await client.send(client.build_request('GET', f'{base.scheme}://{base.netloc}/rfp-file/{document}'), stream=True)
+        except httpx.HTTPError:
+            await client.aclose()
+            return Response('not found', status_code=404)
+
+        async def close() -> None:
+            await upstream.aclose()
+            await client.aclose()
+        if upstream.status_code != 200:
+            await close()
+            return Response('not found', status_code=404)
+        name = unquote(upstream.headers.get('x-file-name') or f'{document}.bin')
+        headers = {'content-disposition': f"attachment; filename*=UTF-8''{quote(name)}"}      # 항상 내려받기로만(브라우저가 열어서 실행하지 않게)
+        if upstream.headers.get('content-length'):
+            headers['content-length'] = upstream.headers['content-length']
+        return StreamingResponse(upstream.aiter_bytes(), media_type='application/octet-stream', headers=headers, background=BackgroundTask(close))
+
     def desk_state(user: str) -> dict[str, Any]:
         mine = database.tasks(user) if desk_on else []
         item = conversations.assistant(user) if desk_on else None
@@ -2603,7 +2692,8 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
               Route('/api/assistant', assistant_api, methods=['GET', 'POST']), Route('/api/search', search_api), Route('/api/status', status_api), Route('/api/files', upload, methods=['POST']), Route('/api/files', file_list),
               Route('/api/files/{file_id}', file, methods=['GET', 'DELETE']),
               Route('/api/files/{file_id}/info', file_info), Route('/api/files/{file_id}/pages/{page}', file_page),
-              Route('/api/conversations/{conversation_id}/export', export), Route('/daily/{day}', daily_page), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
+              Route('/api/conversations/{conversation_id}/export', export), Route('/daily/{day}', daily_page),
+              Route('/rfp', rfp_list), Route('/rfp/file/{document_id}', rfp_file), Route('/rfp/{pblntf_id}', rfp_detail), Route('/', index), Route('/static/{name}', static), Route('/login', login_page), Route('/login', login, methods=['POST']),
               Route('/logout', logout, methods=['POST']), Route('/api/me', me), Route('/api/conditions', conditions_api, methods=['POST']),
               Route('/api/profile', profile_api, methods=['GET', 'POST']),
               Route('/api/conversations', conversation_list, methods=['GET', 'DELETE']),

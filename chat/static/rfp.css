@@ -1,0 +1,45 @@
+/* IRIS 인터넷 공시 화면(/rfp, /rfp/{id}). 색·글꼴은 base.css 의 것을 쓴다. */
+body.rfp { margin: 0; background: var(--sunken); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.6; }
+.rfp main { max-width: 860px; margin: 0 auto; padding: 28px 18px 60px; }
+.rfp header { margin: 0 0 18px; }
+.rfp .home { color: var(--ink-3); font-size: 14px; text-decoration: none; }
+.rfp .home:hover { color: var(--link); }
+.rfp h1 { margin: 4px 0 6px; font-size: 24px; line-height: 1.35; word-break: keep-all; }
+.rfp .count { margin: 0; color: var(--ink-3); font-size: 14px; }
+.rfp .find { display: flex; gap: 8px; margin: 0 0 18px; }
+.rfp .find input { flex: 1; min-width: 0; }
+.rfp .find input, .rfp .find select, .rfp .find button { font: inherit; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
+.rfp .find button { background: var(--ink); color: var(--on-ink); border-color: var(--ink); cursor: pointer; }
+.rfp .find input:focus, .rfp .find select:focus { outline: none; box-shadow: var(--ring); border-color: var(--accent); }
+.rfp .card { display: block; margin: 0 0 12px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: inherit; text-decoration: none; }
+.rfp .card:hover { border-color: var(--line-strong); }
+.rfp .card h2 { margin: 0; font-size: 17px; line-height: 1.45; color: var(--link); word-break: keep-all; }
+.rfp .meta { margin: 6px 0 0; color: var(--ink-2); font-size: 14.5px; }
+.rfp .facts { margin: 6px 0 0; font-size: 15px; }
+.rfp .badge { display: inline-block; margin-left: 4px; padding: 1px 8px; border-radius: 999px; background: var(--hover); color: var(--ink-2); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.rfp .badge.soon { background: #fde8ea; color: #c22a35; }
+.rfp .badge.past, .rfp .badge.gone { color: var(--ink-3); }
+.rfp .hits { margin: 12px 0 0; padding: 12px 0 0; border-top: 1px solid var(--line); list-style: none; }
+.rfp .hits li { margin: 0 0 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); font-size: 14px; }
+.rfp .hit { display: block; margin-top: 2px; color: var(--ink-3); font-size: 13px; }
+.rfp .more { margin: 0; color: var(--ink-3); font-size: 13.5px; }
+.rfp .empty { color: var(--ink-3); }
+.rfp .pager { display: flex; gap: 14px; justify-content: center; margin: 18px 0 0; }
+.rfp .pager a, .rfp a { color: var(--link); }
+.rfp section { margin: 0 0 14px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.rfp section h2 { margin: 0 0 8px; font-size: 14px; color: var(--ink-3); }
+.rfp .text { margin: 0; white-space: pre-wrap; word-break: keep-all; overflow-wrap: anywhere; }
+.rfp .files { margin: 0; padding: 0; list-style: none; }
+.rfp .files li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 4px 0; font-size: 14.5px; }
+.rfp .files a, .rfp .pending { overflow-wrap: anywhere; }
+.rfp .kind, .rfp .size, .rfp .pending { color: var(--ink-3); font-size: 13px; }
+.rfp .scroll { overflow-x: auto; }
+.rfp table { width: 100%; border-collapse: collapse; }
+.rfp th { padding: 6px 8px; border-bottom: 1px solid var(--line-strong); color: var(--ink-3); font-size: 13px; font-weight: 400; text-align: left; white-space: nowrap; }
+.rfp td { padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.rfp tr:last-child td { border-bottom: 0; }
+.rfp .no { color: var(--ink-3); width: 1%; }
+.rfp .num { white-space: nowrap; text-align: right; }
+.rfp th:nth-child(n+3) { text-align: right; }
+.rfp .name { font-weight: 700; word-break: keep-all; }
+.rfp td .files { margin-top: 4px; }

@@ -12,6 +12,7 @@ from email.utils import formataddr, formatdate, make_msgid
 import html
 import json
 import re
+from urllib.parse import urlsplit
 import smtplib
 import ssl
 from typing import Any, Awaitable, Callable
@@ -238,6 +239,93 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     return page, '\n'.join(line for line in lines if line), used
 
 
+_PBLNTF_TOPIC = ' · 관심 분야 과제: '
+# 카드의 종류 색(왼쪽 띠와 이름표). 공시 = 공모 전에 RFP 를 미리 공개하고 의견을 받는 것, 공고 = 지금 신청을 받는 사업
+TONES = {'pblntf': ('인터넷 공시', '#5a3df0', '공모 전에 과제제안요구서(RFP)를 미리 공개하고 의견을 받는 중'),
+         'open': ('R&D 공고', '#0f8a5f', '지금 신청할 수 있는 사업')}
+INTEREST_TITLE = '관심 분야'
+
+
+def _toned(page: str, tone: str) -> str:
+    """카드에 종류 색을 입힌다: 왼쪽 띠 + 맨 위 이름표."""
+    if tone not in TONES:
+        return page
+    label, color, _ = TONES[tone]
+    head, found, rest = page.partition('<tr>')
+    if not found:
+        return page
+    head = head.replace(f'border:1px solid {_CARD_LINE};', f'border:1px solid {_CARD_LINE};border-left:4px solid {color};', 1)
+    tag = f'<tr><td style="padding:14px 18px 0;font-size:12.5px;font-weight:700;line-height:1.4;color:{color}">{label}</td></tr>'
+    return head + tag + '<tr>' + rest.replace('padding:18px 18px', 'padding:4px 18px', 1)
+
+
+def _legend() -> tuple[str, str]:
+    """색이 뜻하는 것(관심 분야 칸의 제목 아래)."""
+    page = ''.join(f'<div style="margin:0 0 4px;font-size:13.5px;line-height:1.5;color:{_SOFT}"><span style="display:inline-block;width:10px;height:10px;'
+                   f'border-radius:3px;background:{color};margin-right:7px"></span><b style="color:{color}">{label}</b> {note}</div>'
+                   for label, color, note in TONES.values())
+    return f'<div style="margin:0 0 12px">{page}</div>', '\n'.join(f'[{label}] {note}' for label, _, note in TONES.values())
+
+
+_PBLNTF_LINK = re.compile(r'^\s*\[(.+?)\]\((/rfp/[0-9]{1,12})\)')      # 공시명에 건 우리 화면 주소(tasks.pblntf_lines)
+_SITE_LINK = re.compile(r'\[([^\]\n]+)\]\((/rfp(?:/[0-9]{1,12})?)\)')
+
+
+def _pblntf_card(item: str, today: date, site: str = '') -> tuple[str, str] | None:
+    """데일리 보고의 IRIS 인터넷 공시 한 줄(tasks.pblntf_lines 가 쓴 것) → (카드 HTML, 글). 그 모양이 아니면 None(글머리 줄로 둔다).
+    공시명 · 전문기관 · 과제 n개(정부지원금 합 …) · 의견 접수 … · 담당 … · 관심 분야 과제: …"""
+    linked = _PBLNTF_LINK.match(item)
+    url = site + linked[2] if linked and site else ''      # site: 앱 주소. 없으면 링크 없는 카드
+    if linked:
+        item = linked[1] + item[linked.end():]
+    line, _, topic = _plain(item, cite=False).partition(_PBLNTF_TOPIC)
+    parts = [part.strip() for part in line.split(' · ')]
+    labeled = [at for at, part in enumerate(parts) if re.match(r'^(?:과제 \d+개|의견 접수 |담당 )', part)]
+    if not labeled or labeled[0] < 1:
+        return None
+    head, rest = parts[:labeled[0]], parts[labeled[0]:]
+    agency = head.pop() if len(head) > 1 else ''
+    title = ' · '.join(head)
+    find = lambda prefix: next((part for part in rest if part.startswith(prefix)), '')
+    tasks_text, period, manager = find('과제 '), find('의견 접수 '), find('담당 ')
+    closes = re.search(r'~\s*(\d{1,2})-(\d{1,2})(?:\s+(\d{2}:\d{2}))?', period)
+    opens = re.search(r'의견 접수\s+(\d{1,2})-(\d{1,2})', period)
+    when, badge = period, None
+    if closes:
+        end = due_date(f'{int(closes[1])}월 {int(closes[2])}일', today)
+        clock = f' {closes[3]}' if closes[3] else ''
+        start = f'{int(opens[1])}월 {int(opens[2])}일 ~ ' if opens else '~ '
+        when = f'의견 접수 {start}{int(closes[1])}월 {int(closes[2])}일{clock}'
+        badge = dday(end, today) if end else None
+    meta = ' · '.join(part for part in (agency, when) if part)
+    amount = re.sub(r'^과제 (\d+개)\((.*)\)$', r'과제 \1 · \2', tasks_text)
+    facts = ' · '.join(part for part in (amount, manager) if part)
+    names = [name.strip() for name in re.sub(r'\s*외 \d+개$', '', topic).split('; ') if name.strip()]
+    more = re.search(r'외 (\d+개)$', topic)
+    wrap = ';word-break:keep-all;overflow-wrap:break-word'
+    link = lambda inner, style: (f'<a href="{html.escape(url)}" target="_blank" style="display:block;text-decoration:none;{style}">{inner}</a>'
+                                 if url else f'<div style="{style}">{inner}</div>')
+    rows = [f'<tr><td>{link(html.escape(title), f"padding:18px 18px 0;font-size:18px;font-weight:700;line-height:1.45;color:{_LINK if url else _INK}{wrap}")}</td></tr>',
+            f'<tr><td style="padding:6px 18px 0;font-size:15px;line-height:1.6;color:{_SOFT}{wrap}">{html.escape(meta)}{" " + _badge(*badge) if badge else ""}</td></tr>']
+    if facts:
+        rows.append(f'<tr><td style="padding:10px 18px 0;font-size:16px;line-height:1.6;color:{_INK}{wrap}">{html.escape(facts)}</td></tr>')
+    if names:
+        rows.append(f'<tr><td style="padding:12px 18px 0"><div style="height:1px;line-height:1px;font-size:1px;background:{_CARD_RULE}">&nbsp;</div></td></tr>')
+        chips = ''.join(f'<div style="margin:0 0 6px;padding:5px 10px;border-radius:8px;background:{_PAGE};border:1px solid {_CARD_LINE};color:{_INK};'
+                        f'font-size:14px;line-height:1.5{wrap}">{html.escape(name)}</div>' for name in names)
+        tail = f'<div style="font-size:13.5px;line-height:1.5;color:{_MUTED}">외 {more[1]}</div>' if more else ''
+        rows.append(f'<tr><td style="padding:12px 18px 0"><span style="display:block;margin:0 0 7px;font-size:13px;font-weight:700;line-height:1.4;'
+                    f'color:{_MUTED}">관심 분야 과제</span>{chips}{tail}</td></tr>')
+    if url:
+        rows.append(f'<tr><td>{link("공시 보기 &rsaquo;", f"font-size:14px;font-weight:700;line-height:1.5;color:{_LINK};text-align:right;padding:8px 18px 14px")}</td></tr>')
+    else:
+        rows.append('<tr><td style="height:16px;line-height:16px;font-size:1px">&nbsp;</td></tr>')
+    page = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="border-collapse:separate;'
+            f'background:#ffffff;border:1px solid {_CARD_LINE};border-radius:14px;margin:0 0 12px">{"".join(rows)}</table>')
+    lines = [title, meta + (f' ({badge[0]})' if badge else ''), facts, ('관심 분야 과제: ' + topic) if topic else '', url]
+    return _toned(page, 'pblntf'), '\n'.join(line for line in lines if line)
+
+
 def _heading(text: str) -> str | None:
     """굵은 글 한 줄만 있는 문단(데일리 보고의 부분 제목 "**이번 주 마감**")이면 그 글."""
     found = re.fullmatch(r'\s*\*\*([^*\n]{1,40})\*\*\s*[:：]?\s*', text or '')
@@ -270,10 +358,26 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         else:
             blocks.pop(0)
     parts, plain, carded = [], [], set()
+    section = ''
+    from .tasks import PBLNTF_OPEN_TITLE, section_key
+    shared = False                 # 관심 분야 칸에 공시를 실었는가(그러면 공고 쪽의 "없음" 한 줄은 뺀다)
+    grouped, tone = False, ''      # 관심 분야 칸(공시 + 지금 신청할 수 있는 공고)을 이미 열었는가, 지금 부분의 카드 색
+    origin = urlsplit(link) if link else None
+    site = f'{origin.scheme}://{origin.netloc}' if origin and origin.scheme in ('http', 'https') and origin.netloc else ''      # 우리 화면(/rfp/…)으로 가는 링크의 앞부분
     for block in blocks:
         kind_of = block['type']
         heading = block['text'] if kind_of == 'heading' else _heading(block['text']) if kind_of == 'paragraph' else None
         if heading is not None:
+            section = _plain(heading)
+            waiting, applying = PBLNTF_OPEN_TITLE in section, kind == DAILY and section_key(section) == '접수 중'
+            tone = 'open' if applying else ''
+            if waiting or applying:      # 둘을 "관심 분야" 한 칸으로: 제목은 한 번, 그 아래 색 설명
+                if not grouped:
+                    legend = _legend()
+                    parts.append(f'<h2 style="margin:30px 0 8px;font-size:19px;line-height:1.4;color:{_INK}">{INTEREST_TITLE}</h2>{legend[0]}')
+                    plain.append(f'■ {INTEREST_TITLE}\n{legend[1]}')
+                grouped, shared = True, shared or waiting
+                continue
             parts.append(f'<h2 style="margin:30px 0 12px;font-size:19px;line-height:1.4;color:{_INK}">{_inline(heading, links)}</h2>')
             plain.append(f'■ {_plain(heading)}')
         elif kind_of == 'table':
@@ -282,8 +386,8 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             if columns is not None and body:
                 for row in body:
                     page, text, used = _card(row, header, columns, links, today, starts)
-                    parts.append(page)
-                    plain.append(text)
+                    parts.append(_toned(page, tone))
+                    plain.append(f'[{TONES[tone][0]}] {text}' if tone else text)
                     if used is not None:
                         carded.add(used)
                 continue
@@ -296,14 +400,21 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             parts.append(f'<div style="overflow-x:auto;margin:8px 0 16px"><table cellspacing="0" cellpadding="0" bgcolor="#ffffff" '
                          f'style="border-collapse:collapse;width:100%;background:#ffffff">{"".join(rows)}</table></div>')
             plain.append('\n'.join(' | '.join(_plain(str(cell)) for cell in row) for row in block['rows']))
+        elif kind_of == 'bullets' and '인터넷 공시' in section and all(cards := [_pblntf_card(item, today, site) for item in block['items']]):
+            parts.extend(page for page, _ in cards)      # 공시도 공고처럼 카드로(12-16)
+            plain.extend(f'[{TONES["pblntf"][0]}] {text}' for _, text in cards)
         elif kind_of in ('bullets', 'numbered'):
             tag = 'ol' if kind_of == 'numbered' else 'ul'
             parts.append(f'<{tag} style="margin:8px 0 14px;padding-left:22px">' + ''.join(
                 f'<li style="margin:4px 0;line-height:1.6">{_inline(item, links)}</li>' for item in block['items']) + f'</{tag}>')
             plain.append('\n'.join(f'{f"{at}." if tag == "ol" else "-"} {_plain(item)}' for at, item in enumerate(block['items'], 1)))
+        elif tone == 'open' and shared and re.fullmatch(r'\s*없음[.。]?\s*', _plain(block.get('text', ''))):
+            continue
         else:
-            parts.append(f'<p style="margin:10px 0;line-height:1.65">{_inline(block["text"], links)}</p>')
-            plain.append(_plain(block['text']))
+            shown = _SITE_LINK.sub(lambda m: f'<a href="{html.escape(site + m[2])}" target="_blank" style="color:{_LINK}">{m[1]}</a>' if site else m[1],
+                                   _inline(block['text'], links))      # 우리 화면으로 가는 링크(그 밖에 n건은 [인터넷 공시 목록](/rfp))
+            parts.append(f'<p style="margin:10px 0;line-height:1.65">{shown}</p>')
+            plain.append(_SITE_LINK.sub(lambda m: f'{m[1]}({site + m[2]})' if site else m[1], _plain(block['text'])))
     rest = [(number, source) for number, source in cited if number not in carded]
     if rest:
         parts.append(f'<div style="margin:30px 0 6px;font-size:13px;color:{_MUTED}">출처</div>' + ''.join(
@@ -316,8 +427,14 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         kicker, heading = 'R&D 검색 · 데일리 보고', f'{today.month}월 {today.day}일 ({WEEKDAYS[today.weekday()]})'
         from .tasks import tally                            # tasks 가 이 모듈을 읽으므로 여기서 읽는다
         counts = tally(markdown)
-        named = [(name, counts[key]) for key, name in (('대화', '대화 관련'), ('마감', '이번 주 마감'), ('새 공고', '새 공고'), ('접수 중', '지금 신청 가능'),
+        named = [(name, counts[key]) for key, name in (('새 공고', '새 공고'), ('대화', '대화 관련'), ('마감', '이번 주 마감'), ('접수 중', '지금 신청 가능'),
                                                        ('예정', '접수 예정')) if key in counts]
+        from .tasks import pblntf_count
+        if notices := pblntf_count(markdown):
+            named.insert(0, ('새 인터넷 공시', notices))
+        from .tasks import PBLNTF_OPEN_TITLE
+        if waiting := pblntf_count(markdown, PBLNTF_OPEN_TITLE):
+            named.insert(1 if notices else 0, ('관심 공시 접수 중', waiting))
         point_page = ' · '.join(f'{name} <b style="color:{_INK}">{count}</b>' for name, count in named) if named else _inline(lead, links, cite=False)
         point_plain = ' · '.join(f'{name} {count}' for name, count in named) if named else _plain(lead, cite=False)
     else:

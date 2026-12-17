@@ -78,7 +78,7 @@ class BuildTests(unittest.TestCase):
         llm = CellLlm()
         report, excerpts, money = self.build(llm)
         lines = report.split('\n')
-        self.assertEqual(lines[0], '대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 새 공고 10건 · 접수 예정 1건')
+        self.assertEqual(lines[0], '새 공고 10건 · 대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 접수 예정 1건')
         self.assertIn("| 공고 3 [3] | 전국 | 2026-12-31 | 공고 3 내용. 컨설팅을 받는다. | 공고문 확인 | 사업계획서 | 가능 — 중소기업 대상, 법인 중소기업으로 충족 | 12-05 '의료 AI' 질문 |", lines)
         self.assertIn(tasks.NOTICE_HEADER + ' 찾던 이유 |', lines)
         self.assertEqual(sum(line.startswith('| 공고 3 [3]') for line in lines), 1)           # 한 공고는 한 부분에만
@@ -87,6 +87,8 @@ class BuildTests(unittest.TestCase):
         self.assertIn('**지금 신청할 수 있는 공고**\n\n없음', report)
         self.assertIn('**챙길 일**\n\n- 체크리스트 2건 남음', report)
         self.assertNotIn('고른 메모', report)
+        heads = [line for line in lines if line.startswith('**')]                     # 모델이 옛 차례로 골라도 새 공고가 맨 위
+        self.assertEqual(heads[:3], ['**새 공고**', '**대화에서 찾던 공고**', '**이번 주 마감**'])
         self.assertEqual(len(llm.prompts), 10)                                            # 표에 싣는 10건만 쓴다(그 밖에 3건은 쓰지 않는다)
         self.assertLessEqual(llm.peak, 3)                                                 # 설정한 수만큼만 동시에
         self.assertGreater(llm.peak, 1)
@@ -139,7 +141,7 @@ class BuildTests(unittest.TestCase):
         local = SimpleNamespace(hub=Hub(), profile=lambda: interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업'}, strict=False))
         report = asyncio.run(tasks.settle_report(SELECTION, SOURCES, local, DAY, llm, ['인공지능']))
         self.assertNotIn('공고 11 [11]', report)                                           # 불가는 뺀다
-        self.assertTrue(report.startswith('대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 새 공고 9건 · 접수 예정 1건'))
+        self.assertTrue(report.startswith('새 공고 9건 · 대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 접수 예정 1건'))
 
 
 if __name__ == '__main__':
