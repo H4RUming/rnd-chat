@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import ipaddress
+import json
 import time
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ HASHING, HASH_WAITING = 2, 20    # 비밀번호 해시를 동시에 계산하는
 LOOPBACK = ('127.0.0.1', '::1', '::ffff:127.0.0.1')
 KEEP_VISIT_DAYS = 90             # 접속 기록(IP·위치)을 두는 날 수
 VISIT_EVERY = 600.0              # 같은 계정·같은 IP 의 접속을 기록에 고쳐 적는 간격(초)
+JSON_LIMIT = 262144              # 로그인한 API 의 JSON 본문 상한(256KB)
 
 
 def browser_name(text: str) -> str:
@@ -44,13 +46,15 @@ def browser_name(text: str) -> str:
 class SecurityHeaders:
     """모든 응답에 보안 헤더를 붙이는 ASGI 미들웨어(스트리밍 응답도 그대로 흘려보낸다)."""
 
-    def __init__(self, app):
-        self.app = app
+    def __init__(self, app, trust_forwarded: bool = False):
+        self.app, self.trust_forwarded = app, trust_forwarded
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
-        forwarded = dict(scope['headers']).get(b'x-forwarded-proto') == b'https'       # 앞단(터널)이 https 를 받았다
+        peer = (scope.get('client') or ('',))[0]
+        # x-forwarded-proto 는 trust_forwarded 를 켜고 같은 장비의 터널(127.0.0.1)에서 온 연결에서만 믿는다
+        forwarded = self.trust_forwarded and peer in LOOPBACK and dict(scope['headers']).get(b'x-forwarded-proto') == b'https'
         https = scope.get('scheme') == 'https' or forwarded
 
         async def wrapped(message):
@@ -152,13 +156,44 @@ class Guard:
         return response
 
 
+def _trusted_forwarded_https(request: Request) -> bool:
+    site = getattr(getattr(request.app, 'state', None), 'site', None)
+    trust = bool(site and site.settings.web.trust_forwarded)
+    peer = request.client.host if request.client else ''
+    return trust and peer in LOOPBACK and request.headers.get('x-forwarded-proto') == 'https'
+
+
 def is_https(request: Request) -> bool:
-    return request.url.scheme == 'https' or request.headers.get('x-forwarded-proto') == 'https'
+    return request.url.scheme == 'https' or _trusted_forwarded_https(request)
 
 
 def same_origin(request: Request) -> bool:
     origin = request.headers.get('origin')
-    return bool(origin) and urlsplit(origin).netloc.lower() == (request.headers.get('host') or '').lower()
+    if not origin:
+        return False
+    parsed = urlsplit(origin)
+    expected = 'https' if is_https(request) else 'http'
+    return parsed.scheme.lower() == expected and parsed.netloc.lower() == (request.headers.get('host') or '').lower()
+
+
+async def read_json(request: Request, limit: int = JSON_LIMIT, allow_empty: bool = False) -> tuple[Any, Response | None]:
+    """요청 본문을 limit 바이트까지만 읽어 JSON 으로 푼다. 넘으면 (None, 413), JSON 이 아니면 (None, 400)."""
+    declared = request.headers.get('content-length') or ''
+    if declared.isdigit() and int(declared) > limit:
+        return None, JSONResponse({'error': '요청이 너무 큽니다.'}, status_code=413)
+    chunks, total = [], 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            return None, JSONResponse({'error': '요청이 너무 큽니다.'}, status_code=413)
+        chunks.append(chunk)
+    raw = b''.join(chunks)
+    if not raw and allow_empty:
+        return {}, None
+    try:
+        return json.loads(raw), None
+    except ValueError:
+        return None, JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
 
 
 # ── 패스키: 기기(맥 키체인, 휴대폰)에 둔 열쇠로 비밀번호 없이 들어온다 ──

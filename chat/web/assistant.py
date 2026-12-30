@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-import json
 import logging
 import re
 from typing import Any
@@ -13,7 +12,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .. import conditions, interests, tasks
-from . import jobs, profiles, taskrun
+from . import guard, jobs, profiles, taskrun
 from .members import masked
 from .site import Site, site_of
 
@@ -99,11 +98,12 @@ async def assistant_api(request: Request) -> Response:
     if request.method == 'POST':
         if not site.desk_on:
             return JSONResponse({'error': '에이전트를 쓸 수 없게 설정되어 있습니다.'}, status_code=403)
-        try:
-            body = json.loads(await request.body() or b'{}')
-            task_id, action = str(body.get('id') or ''), str(body.get('action') or '')
-        except (ValueError, AttributeError):
-            body, task_id, action = {}, '', ''
+        body, refused = await guard.read_json(request, allow_empty=True)
+        if refused:
+            return refused
+        if not isinstance(body, dict):
+            body = {}
+        task_id, action = str(body.get('id') or ''), str(body.get('action') or '')
         if action == 'start':
             try:
                 await start_agent(site, user, body)
@@ -183,11 +183,12 @@ async def checklists_api(request: Request) -> Response:
         return JSONResponse({'error': '없는 체크리스트입니다.'}, status_code=404)
     if request.method == 'GET':
         return JSONResponse(found)
-    try:
-        body = json.loads(await request.body() or b'{}')
-        action = body.get('action')
-    except (ValueError, AttributeError):
+    body, refused = await guard.read_json(request, allow_empty=True)
+    if refused:
+        return refused
+    if not isinstance(body, dict):
         return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
+    action = body.get('action')
     if action == 'delete':
         site.checklists.delete(session.user, checklist_id)
         return JSONResponse({'ok': True})

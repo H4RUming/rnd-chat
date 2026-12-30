@@ -254,6 +254,8 @@ class MatchingTests(unittest.TestCase):
 
     def test_conditional_youth_wording_is_not_a_leader_condition(self):
         self.assertEqual(interests.unknown_needs('국내 중소기업 ※ 청년기업의 경우 증빙 추가 제출', ['leader']), [])
+        self.assertEqual(interests.unknown_needs('2027년 청년 AI 첫 일자리 경력지원 사업(청년 AI인재 채용 중소기업)', ['leader']), [])
+        self.assertEqual(interests.unknown_needs('청년 대표자(만 39세 이하)', ['leader']), ['대표자'])
         self.assertEqual(interests.unknown_needs('청년 창업자(만 39세 이하) 대상', ['leader']), ['대표자'])
 
     def test_judgements_follow_the_check(self):

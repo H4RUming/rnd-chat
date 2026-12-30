@@ -1,7 +1,6 @@
 """내 정보와 검색 조건의 API(/api/profile, /api/conditions). 저장은 profiles.Profiles 가 한다."""
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from starlette.requests import Request
@@ -9,7 +8,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .. import conditions, interests, matching, tasks
-from . import profiles
+from . import guard, profiles
 from .site import Site, site_of
 
 # 설문에서 고를 수 있는 값(내 정보 GET 이 함께 준다)
@@ -31,8 +30,11 @@ async def conditions_api(request: Request) -> Response:
     session = site.guard.api_guard(request, write=True)
     if isinstance(session, Response):
         return session
+    body, refused = await guard.read_json(request, allow_empty=True)
+    if refused:
+        return refused
     try:
-        chosen = conditions.clean(json.loads(await request.body() or b'{}'), site.profiles.tags_of(session.user))
+        chosen = conditions.clean(body, site.profiles.tags_of(session.user))
     except ValueError:
         return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
     site.profiles.keep_conditions(session.user, chosen)
@@ -55,11 +57,10 @@ async def profile_api(request: Request) -> Response:
     if isinstance(session, Response):
         return session
     if request.method == 'POST':
-        try:
-            body = json.loads(await request.body() or b'{}')
-            if not isinstance(body, dict):
-                raise ValueError
-        except ValueError:
+        body, refused = await guard.read_json(request, allow_empty=True)
+        if refused:
+            return refused
+        if not isinstance(body, dict):
             return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
         try:
             company = interests.clean_company(body['company']) if 'company' in body else None

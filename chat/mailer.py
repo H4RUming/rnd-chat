@@ -138,7 +138,7 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     def block(inner: str, style: str) -> str:
         style += ';word-break:keep-all;overflow-wrap:break-word'     # 한글 낱말이 줄 끝에서 쪼개지지 않게("예\n비창업자")
         if url:
-            return f'<a href="{html.escape(url)}" target="_blank" style="display:block;text-decoration:none;{style}">{inner}</a>'
+            return f'<a href="{html.escape(url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;{style}">{inner}</a>'
         return f'<div style="{style}">{inner}</div>'
     lower = judged or bool(items)                          # 나뉨 선 아래: 내 조건, 준비할 것
     rows = [f'<tr><td>{block(inner, f"{style};padding:{top}px 18px {(12 if lower else 16) if at == len(blocks) - 1 else 0}px")}</td></tr>'
@@ -236,7 +236,7 @@ def _pblntf_card(item: str, today: date, site: str = '') -> tuple[str, str] | No
     names = [name.strip() for name in re.sub(r'\s*외 \d+개$', '', topic).split('; ') if name.strip()]
     more = re.search(r'외 (\d+개)$', topic)
     wrap = ';word-break:keep-all;overflow-wrap:break-word'
-    link = lambda inner, style: (f'<a href="{html.escape(url)}" target="_blank" style="display:block;text-decoration:none;{style}">{inner}</a>'
+    link = lambda inner, style: (f'<a href="{html.escape(url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;{style}">{inner}</a>'
                                  if url else f'<div style="{style}">{inner}</div>')
     rows = [f'<tr><td>{link(html.escape(title), f"padding:18px 18px 0;font-size:18px;font-weight:700;line-height:1.45;color:{_LINK if url else _INK}{wrap}")}</td></tr>',
             f'<tr><td style="padding:6px 18px 0;font-size:15px;line-height:1.6;color:{_SOFT}{wrap}">{html.escape(meta)}{" " + _badge(*badge) if badge else ""}</td></tr>']
@@ -342,7 +342,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         elif tone == 'open' and shared and re.fullmatch(r'\s*없음[.。]?\s*', _plain(block.get('text', ''))):
             continue
         else:
-            shown = _SITE_LINK.sub(lambda m: f'<a href="{html.escape(site + m[2])}" target="_blank" style="color:{_LINK}">{m[1]}</a>' if site else m[1],
+            shown = _SITE_LINK.sub(lambda m: f'<a href="{html.escape(site + m[2])}" target="_blank" rel="noopener noreferrer" style="color:{_LINK}">{m[1]}</a>' if site else m[1],
                                    _inline(block['text'], links))      # 우리 화면으로 가는 링크(그 밖에 n건은 [인터넷 공시 목록](/rfp))
             parts.append(f'<p style="margin:10px 0;line-height:1.65">{shown}</p>')
             plain.append(_SITE_LINK.sub(lambda m: f'{m[1]}({site + m[2]})' if site else m[1], _plain(block['text'])))
@@ -372,15 +372,15 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             f'<h1 style="margin:4px 0 6px;font-size:26px;line-height:1.3;color:{_INK}">{html.escape(heading)}</h1>'
             + (f'<div style="font-size:16px;color:{_SOFT}">{point_page}</div>' if point_page else '')
             + (f'<div style="margin-top:4px;font-size:14px;color:{_MUTED}">{html.escape(scope)}</div>' if scope else '')
-            + (f'<div style="margin-top:16px"><a href="{html.escape(setup)}" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:22px;'
+            + (f'<div style="margin-top:16px"><a href="{html.escape(setup)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:10px 18px;border-radius:22px;'
                f'border:1px solid {_ACCENT};background:#ffffff;color:{_ACCENT};text-decoration:none;font-size:15px;font-weight:700">회사 정보 고르기</a></div>' if setup else ''))
     foot = ''
     if full:
-        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(full)}" target="_blank" style="display:inline-block;padding:12px 24px;'
+        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(full)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 24px;'
                  f'border-radius:24px;border:1px solid {_ACCENT};background:#ffffff;color:{_ACCENT};text-decoration:none;font-size:16px;font-weight:700">{html.escape(full_label)}</a></div>')
     if link:
         label = '에이전트에서 이어서 보기' if kind in (DAILY, TASK) else '이어서 묻기'
-        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(link)}" target="_blank" style="display:inline-block;padding:13px 26px;'
+        foot += (f'<div style="margin-top:28px;text-align:center"><a href="{html.escape(link)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:13px 26px;'
                  f'border-radius:24px;background:{_ACCENT};color:#ffffff;text-decoration:none;font-size:16px;font-weight:700">{label}</a></div>')
     if kind == DAILY:
         foot += f'<div style="margin-top:24px;font-size:13px;color:{_MUTED};text-align:center">받는 시각·조건은 에이전트의 내 조건에서 바꿀 수 있습니다.</div>'

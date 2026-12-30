@@ -31,7 +31,7 @@ def create_app(settings: Settings, users: Users, runner: Runner | None = None, h
     site = Site(settings, users, runner, hub, sessions, throttle, ip_throttle)
     jobs.move_old_briefs(site)
     app = Starlette(routes=[route for screen in SCREENS for route in screen.ROUTES], lifespan=_lifespan,
-                    middleware=[Middleware(SecurityHeaders), Middleware(TrustedHostMiddleware, allowed_hosts=list(settings.web.allowed_hosts))])
+                    middleware=[Middleware(SecurityHeaders, trust_forwarded=settings.web.trust_forwarded), Middleware(TrustedHostMiddleware, allowed_hosts=list(settings.web.allowed_hosts))])
     app.state.site = site
     return app
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import secrets
 import time
@@ -16,7 +15,7 @@ from starlette.routing import Route
 
 from .. import configfile, mailer
 from ..auth import hash_password
-from . import members
+from . import guard, members
 from .guard import COOKIE
 from .members import CODE_SECONDS, SIGNUP_EMAIL
 from .site import Site, site_of
@@ -42,11 +41,12 @@ async def account_api(request: Request) -> Response:
     user = session.user
     if request.method == 'GET':
         return JSONResponse(account_info(site, user))
-    try:
-        body = json.loads(await request.body())
-        action = str(body.get('action') or '')
-    except (ValueError, AttributeError):
+    body, refused = await guard.read_json(request)
+    if refused:
+        return refused
+    if not isinstance(body, dict):
         return JSONResponse({'error': '요청을 읽지 못했습니다.'}, status_code=400)
+    action = str(body.get('action') or '')
     now = time.time()
 
     async def confirm(password: str) -> Response | None:

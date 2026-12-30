@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import json
 import logging
 import time
 from typing import Any
@@ -12,7 +11,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .. import geo, mailer
-from . import members
+from . import guard, members
 from .site import Site, site_of
 
 log = logging.getLogger('rnd-chat')
@@ -33,11 +32,12 @@ async def accounts_api(request: Request) -> Response:
         return JSONResponse({'name': name, 'visits': site.database.visits(name, 100), 'usage': site.database.usage(since, name)})
     told = None
     if request.method == 'POST':
-        try:
-            body = json.loads(await request.body())
-            name, action = str(body.get('name') or ''), str(body.get('action') or '')
-        except (ValueError, AttributeError):
-            name = action = ''
+        body, refused = await guard.read_json(request)
+        if refused:
+            return refused
+        if not isinstance(body, dict):
+            body = {}
+        name, action = str(body.get('name') or ''), str(body.get('action') or '')
         if action == 'reset':
             if not site.users.known(name) or not members.resettable(site, name):
                 return JSONResponse({'error': '메일 주소가 없거나 패스키로만 들어오는 계정이라 보낼 수 없습니다.'}, status_code=400)

@@ -219,6 +219,19 @@ class HwpEditingTests(unittest.TestCase):
             editing.outline(self.form, 'hwpx')
         self.assertIn('rhwp', str(caught.exception))
 
+    def test_hwpx_xml_parser_disables_entities_and_safe_clone_lookup(self):
+        import io as _io
+        import zipfile
+        buf = _io.BytesIO()
+        bomb = b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "EXPANDED">]><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"><hs:t>&x;</hs:t></hs:sec>'
+        header = b'<?xml version="1.0"?><hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head"><hh:refList><hh:charProperties itemCnt="0"/></hh:refList></hh:head>'
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr('Contents/section0.xml', bomb)
+            z.writestr('Contents/header.xml', header)
+        package = hwpx.Package(buf.getvalue())
+        self.assertNotIn('EXPANDED', ''.join(el.text or '' for el in package.sections[0][1].iter()))
+        self.assertEqual(package._clone('char', '0"][@id="1', lambda _: True), '0"][@id="1')
+
 
 class SourceTests(unittest.TestCase):
     def test_card_summary_drops_table_marks_and_tags(self):

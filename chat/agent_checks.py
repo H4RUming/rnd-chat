@@ -479,7 +479,7 @@ PLAIN_WORDS = ('다음 줄은 한국어 글인데 외국어 낱말 {words}이(�
 # 한국어 글에 섞인 영어: 한국어 끝말이 붙은 소문자 낱말(omit습니다, check해), 한국어 사이에 홀로 낀 소문자 낱말("마지막 ones 2025년",
 # "** periodically 챙겨 보기"), 그리고 한자·가나·키릴 문자. 대문자 약어(AI를, SW로), 영어 구절(공고 영문명), 주소·파일 이름은 뺀다.
 _LOWER = re.compile(r'^([a-z]{3,})([가-힣][가-힣]*)?$')
-_INSIDE = re.compile(r'[가-힣][a-z]{2,}')
+_INSIDE = re.compile(r'[가-힣][A-Za-z][a-z]{2,}')
 _CAPITAL = re.compile(r'^[A-Z][a-z]{3,}(?:[가-힣]+)?$')
 _EDGE = '*_()[]{}"\'.,:;!?·~「」『』<>'
 _COMMON_LOWER = {'pdf', 'hwp', 'hwpx', 'docx', 'xlsx', 'xls', 'csv', 'zip', 'jpg', 'png', 'url', 'www', 'http', 'https', 'com', 'api', 'app', 'web',

@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -12,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import chatrun
+from . import chatrun, guard
 from .answers import Answer, relay
 from .asking import Refused, read_question
 from .site import Site, site_of
@@ -51,10 +50,10 @@ async def conversation(request: Request) -> Response:
         await site.runs.stop(session.user, {conversation_id})      # 답하는 중이면 멈춘 뒤 지운다(다 만든 답이 지운 대화를 되살리지 않게. 새 대화의 자리는 멈출 때 거둔다)
         return JSONResponse({'deleted': site.conversations.delete(session.user, conversation_id) or found})
     if request.method == 'PATCH':
-        try:
-            title = ' '.join(str(json.loads(await request.body()).get('title') or '').split())[:80]
-        except (ValueError, AttributeError):
-            title = ''
+        body, refused = await guard.read_json(request)
+        if refused:
+            return refused
+        title = ' '.join(str((body.get('title') if isinstance(body, dict) else '') or '').split())[:80]
         if not title:
             return JSONResponse({'error': '제목은 1~80자여야 합니다.'}, status_code=400)
         if not site.conversations.rename(session.user, conversation_id, title):
@@ -72,11 +71,10 @@ async def chat(request: Request) -> Response:
     session = site.guard.api_guard(request, write=True)
     if isinstance(session, Response):
         return session
-    try:
-        body = json.loads(await request.body() or b'{}')
-        if not isinstance(body, dict):
-            raise ValueError
-    except ValueError:
+    body, refused = await guard.read_json(request, allow_empty=True)
+    if refused:
+        return refused
+    if not isinstance(body, dict):
         return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
     try:
         question = read_question(site, session.user, body)
@@ -107,10 +105,10 @@ async def chat_stop(request: Request) -> Response:
     session = site.guard.api_guard(request, write=True)
     if isinstance(session, Response):
         return session
-    try:
-        conversation_id = str(json.loads(await request.body() or b'{}').get('conversation_id') or '')
-    except (ValueError, AttributeError):
-        return JSONResponse({'error': '요청 형식이 잘못되었습니다.'}, status_code=400)
+    body, refused = await guard.read_json(request, allow_empty=True)
+    if refused:
+        return refused
+    conversation_id = str((body.get('conversation_id') if isinstance(body, dict) else '') or '')
     if not site.runs.busy(session.user, conversation_id):
         return JSONResponse({'error': '답하고 있는 질문이 없습니다.'}, status_code=404)
     await site.runs.stop(session.user, {conversation_id})

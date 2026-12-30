@@ -1458,7 +1458,8 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(agent_checks.foreign_words('설비 도입비를 Supporting 하는 공고'), ['Supporting'])               # 첫 글자만 큰 낱말
         self.assertEqual(agent_checks.foreign_words('Python 교육 지원', 'Python 개발자 양성'), [])                         # 자료에 있는 이름은 둔다
         self.assertEqual(agent_checks.foreign_words('새 공고를 찾아 정리해 알려adro입니다.'), ['알려adro입니다'])
-        for fine in ('AI를 쓰는 SW로 R&D를', 'report.xlsx로 저장', 'https://www.bizinfo.go.kr/abc에서', 'hwp 파일로', 'TIPS는 "Tech Incubator Program for Startup"으로'):
+        self.assertEqual(agent_checks.foreign_words('동일 내역 지원Received·예정인 경우'), ['지원Received·예정인'])
+        for fine in ('AI를 쓰는 SW로 R&D를', 'IT분야 지원', 'report.xlsx로 저장', 'https://www.bizinfo.go.kr/abc에서', 'hwp 파일로', 'TIPS는 "Tech Incubator Program for Startup"으로'):
             self.assertEqual(agent_checks.foreign_words(fine), [], fine)
         self.assertEqual(agent_checks.foreign_words('中企 지원(공고명)', known='中企 지원'), [])
         self.assertTrue(agent_checks.english_line("filling complete. Let me check what's still empty."))

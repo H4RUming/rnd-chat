@@ -52,7 +52,8 @@ async def daily_page(request: Request) -> Response:
     if answer is None:
         return Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                         '<title>데일리 보고</title><p style="font-family:sans-serif;padding:24px">그날의 데일리 보고가 남아 있지 않습니다.</p>',
-                        status_code=404, media_type='text/html; charset=utf-8')
+                        status_code=404, media_type='text/html; charset=utf-8',
+                        headers={'cache-control': 'no-store', 'content-security-policy': PAGE_CSP})
     user = session.user
     items = site.conversations.assistant(user).get('sources') or []
     page, data = full_list(site, answer, items, day, site.profiles.company_of(user), site.profiles.conditions_of(user), site.profiles.tags_of(user))

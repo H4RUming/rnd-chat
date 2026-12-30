@@ -71,6 +71,9 @@ def numbered_nested(tables_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return found
 
 
+_PARSER = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+
+
 class Package:
     """HWPX 묶음 하나. 고친 XML 만 다시 쓰고 나머지 항목은 바이트 그대로(순서·압축 방식까지) 둔다."""
 
@@ -79,8 +82,8 @@ class Package:
             self.zip = zipfile.ZipFile(io.BytesIO(data))
             self.infos = self.zip.infolist()
             names = sorted((int(m.group(1)), info.filename) for info in self.infos if (m := _SECTION.match(info.filename)))
-            self.sections = [(name, etree.fromstring(self.zip.read(name))) for _, name in names]
-            self.header = etree.fromstring(self.zip.read('Contents/header.xml'))
+            self.sections = [(name, etree.fromstring(self.zip.read(name), parser=_PARSER)) for _, name in names]
+            self.header = etree.fromstring(self.zip.read('Contents/header.xml'), parser=_PARSER)
         except (zipfile.BadZipFile, KeyError, etree.XMLSyntaxError) as exc:
             raise HwpxError('HWPX 문서의 XML 을 읽지 못했습니다') from exc
         self.changed: set[str] = set()
@@ -212,7 +215,7 @@ class Package:
     def _clone(self, kind: str, source: str, change) -> str:
         """header 의 charPr·paraPr 하나를 복제해 change 로 고치고 새 번호를 돌려준다. 고칠 것이 없으면 원래 번호."""
         group = self.header.find(f'.//hh:{kind}Properties', NS)
-        found = group.find(f'hh:{kind}Pr[@id="{source}"]', NS) if group is not None else None
+        found = next((item for item in group.iterfind(f'hh:{kind}Pr', NS) if item.get('id') == source), None) if group is not None else None
         if found is None:
             return source
         clone = copy.deepcopy(found)

@@ -333,8 +333,16 @@ class WebTests(unittest.TestCase):
                              ('nosniff', 'DENY', 'same-origin'), path)
             self.assertNotIn('strict-transport-security', headers)
         self.assertEqual(client.get('/login').headers['cache-control'], 'no-store, no-transform')
-        self.assertIn('max-age', client.get('/login', headers={'x-forwarded-proto': 'https'}).headers['strict-transport-security'])
+        # trust_forwarded 가 꺼져 있으면 x-forwarded-proto 를 믿지 않는다(HSTS·Secure 쿠키 미부여)
+        self.assertNotIn('strict-transport-security', client.get('/login', headers={'x-forwarded-proto': 'https'}).headers)
         self.assertEqual(client.get('/login', headers={'host': 'evil.example'}).status_code, 400)
+        import dataclasses
+        trusted_settings = dataclasses.replace(self.settings, web=dataclasses.replace(self.settings.web, trust_forwarded=True))
+        trusted_app = web.create_app(trusted_settings, self.users, runner=self.runner, throttle=self.throttle)
+        tunnel = TestClient(trusted_app, base_url='http://localhost', follow_redirects=False, client=('127.0.0.1', 50000))
+        self.assertIn('max-age', tunnel.get('/login', headers={'x-forwarded-proto': 'https'}).headers['strict-transport-security'])
+        remote = TestClient(trusted_app, base_url='http://localhost', follow_redirects=False, client=('192.168.0.5', 50000))
+        self.assertNotIn('strict-transport-security', remote.get('/login', headers={'x-forwarded-proto': 'https'}).headers)
 
     def test_direct_https_sets_secure_cookie_but_no_hsts(self):
         client = TestClient(self.app, base_url='https://localhost', follow_redirects=False)
@@ -345,8 +353,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.headers['location'], '/')
         self.assertIn('secure', response.headers['set-cookie'].lower())
         self.assertEqual(client.get('/api/me').json()['name'], 'kim')
-        mixed = client.post('/logout', headers={'origin': 'http://localhost'})  # 스킴이 달라도 호스트가 같으면 같은 출처로 본다
-        self.assertEqual(mixed.headers['location'], '/login')
+        # 스킴이 다르면(http vs https) 같은 출처로 보지 않는다
+        mixed = client.post('/logout', headers={'origin': 'http://localhost'})
+        self.assertEqual(mixed.headers['location'], '/')
+        self.assertEqual(client.get('/api/me').status_code, 200)
+        self.assertEqual(client.post('/api/conditions', json={}, headers={'origin': 'http://localhost', 'x-requested-with': 'rnd-chat'}).status_code, 403)
 
     def test_tls_settings_and_certificate_names(self):
         base = '[llm]\nbase_url = "http://x/v1"\nmodel = "m"\n[web]\n'
@@ -398,7 +409,14 @@ class WebTests(unittest.TestCase):
         self.assertTrue(all(flag in cookie for flag in ('httponly', 'samesite=strict', 'path=/')), cookie)
         self.assertNotIn('secure', cookie)                                    # http 로 온 요청
         self.assertNotIn('lee', cookie)                                       # 쿠키에는 무작위 토큰만
-        secure = self.client().post('/login', data={'username': 'kim', 'password': PASSWORD}, headers={**ORIGIN, 'x-forwarded-proto': 'https'})
+        # trust_forwarded 가 꺼져 있으면 x-forwarded-proto 로 Secure 쿠키가 켜지지 않는다
+        untrusted = self.client().post('/login', data={'username': 'kim', 'password': PASSWORD}, headers={**ORIGIN, 'x-forwarded-proto': 'https'})
+        self.assertNotIn('secure', untrusted.headers['set-cookie'].lower())
+        import dataclasses
+        trusted_settings = dataclasses.replace(self.settings, web=dataclasses.replace(self.settings.web, trust_forwarded=True))
+        trusted_app = web.create_app(trusted_settings, self.users, runner=self.runner, throttle=self.throttle)
+        tunnel = TestClient(trusted_app, base_url='http://localhost', follow_redirects=False, client=('127.0.0.1', 50000))
+        secure = tunnel.post('/login', data={'username': 'kim', 'password': PASSWORD}, headers={'origin': 'https://localhost', 'x-forwarded-proto': 'https'})
         self.assertIn('secure', secure.headers['set-cookie'].lower())
         self.assertEqual((client.get('/api/me').json()['name'], client.get('/api/me').json()['model']), ('lee', 'hai'))
         self.assertEqual(client.get('/').status_code, 200)
@@ -413,6 +431,11 @@ class WebTests(unittest.TestCase):
         for headers in ({}, ORIGIN, {'x-requested-with': 'rnd-chat'}, {'origin': 'http://evil.example', 'x-requested-with': 'rnd-chat'}):
             self.assertEqual(self.ask(client, '질문', headers=headers)[0].status_code, 403, headers)
             self.assertEqual(client.delete('/api/conversations/x', headers=headers).status_code, 403, headers)
+        huge = client.post('/api/conditions', content=b'{"region": "' + b'a' * 300000 + b'"}', headers={**API, 'content-type': 'application/json'})
+        self.assertEqual(huge.status_code, 413)
+        missing = client.get('/daily/2020-01-01')
+        self.assertEqual(missing.status_code, 404)
+        self.assertIn("style-src 'unsafe-inline'", missing.headers['content-security-policy'])
         self.assertEqual(self.calls, [])
 
     def test_chat_streams_progress_and_keeps_conversations_per_user(self):

@@ -213,7 +213,7 @@ async def rfp_file(request: Request) -> Response:
     if upstream.status_code != 200:
         await close()
         return Response('not found', status_code=404)
-    name = unquote(upstream.headers.get('x-file-name') or f'{document}.bin')
+    name = re.sub(r'[\x00-\x1f\x7f]', '', unquote(upstream.headers.get('x-file-name') or '')).strip() or f'{document}.bin'
     headers = {'content-disposition': f"attachment; filename*=UTF-8''{quote(name)}"}      # 항상 내려받기로만(브라우저가 열어서 실행하지 않게)
     if upstream.headers.get('content-length'):
         headers['content-length'] = upstream.headers['content-length']
