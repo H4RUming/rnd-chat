@@ -250,6 +250,16 @@ def _resection(sections: list[dict[str, Any]], items: dict[int, dict[str, Any]],
         if moved:
             week['picks'] = kept
             _section(sections, '접수 중')['picks'] += moved
+    talk = next((section for section in sections if section['key'] == '대화'), None)
+    if talk and soon:                                    # 곧 마감(오늘~6일 뒤)되는 공고는 대화에서 찾던 공고에 묻히지 않게 이번 주 마감으로
+        today = day[:10]
+        kept, urgent = [], []
+        for number, reason in talk['picks']:
+            end = _end_of(items[number], excerpts.get(_notice_key(items[number]) or ''))
+            (urgent if end and today <= end <= soon else kept).append((number, reason))
+        if urgent:
+            talk['picks'] = kept
+            _section(sections, '마감')['picks'] += urgent
     for source, target, wrong in (('예정', '접수 중', lambda start: start <= day), ('접수 중', '예정', lambda start: start > day)):
         here = next((section for section in sections if section['key'] == source), None)
         if here is None:
@@ -298,24 +308,32 @@ async def build(answer: str, sources: list[dict[str, Any]], local: Any, day: str
     sections = parse(answer)
     order = [key for key, _ in tasks.SECTIONS]       # 모델이 옛 차례로 써도 정한 차례(새 공고가 맨 위)로, 챙길 일 등은 뒤에
     sections.sort(key=lambda section: order.index(section['key']) if section['key'] in order else len(order))
-    used: set[str] = set()
-    for section in sections:                             # 한 공고는 한 부분에만(먼저 나온 곳), 없는 번호는 버린다
-        kept = []
-        for number, reason in section['picks']:
-            item = items.get(number)
-            name = _notice_key(item) or f'n{number}'
-            if item is None or name in used:
-                continue
-            used.add(name)
-            kept.append((number, reason))
-        section['picks'] = kept
+    for section in sections:                             # 먼저 출처에 없는 번호만 버린다(중복 제거는 날짜 재배치 뒤)
+        section['picks'] = [(number, reason) for number, reason in section['picks'] if items.get(number) is not None]
     if prefetch.fetching:                                # 에이전트가 읽은 공고의 발췌(신청 시작일이 든다)를 먼저 받아 둔다
         await asyncio.gather(*prefetch.fetching, return_exceptions=True)
-    unread = [key for section in sections if section['key'] in ('마감', '접수 중', '예정') for number, _ in section['picks']
+    unread = [key for section in sections if section['key'] in ('마감', '대화', '접수 중', '예정') for number, _ in section['picks']
               if (key := _notice_key(items[number])) and key not in prefetch.excerpts]
     if unread:                                           # 읽지 않고 고른 공고도 발췌만 받는다(칸 쓰기는 need 가 보이는 공고만)
         prefetch.excerpts.update(await daily_money.notice_excerpts(prefetch.hub, unread))
     _resection(sections, items, prefetch.excerpts, day)
+    used: set[str] = set()
+    for section in sections:                             # 한 공고는 한 부분에만(먼저 나온 곳)
+        kept = []
+        for number, reason in section['picks']:
+            name = _notice_key(items[number]) or f'n{number}'
+            if name in used:
+                continue
+            used.add(name)
+            kept.append((number, reason))
+        section['picks'] = kept
+    company = prefetch.company() if callable(prefetch.company) else None
+    if company and any(company.get(key) not in ('', None, []) for key in interests.FACTS):
+        rest_unread = list(dict.fromkeys(
+            key for section in sections for number, _ in section['picks'][ROWS_PER_SECTION:]
+            if (key := _notice_key(items[number])) and key not in prefetch.excerpts))
+        if rest_unread:
+            prefetch.excerpts.update(await daily_money.notice_excerpts(prefetch.hub, rest_unread))
     shown = [number for section in sections for number, _ in section['picks'][:ROWS_PER_SECTION]]
     keys = [key for key in (_notice_key(items[number]) for number in shown) if key]
     extra = {f'n{number}': _from_source(items[number]) for number in shown if not _notice_key(items[number])}

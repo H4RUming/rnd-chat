@@ -685,6 +685,20 @@ class RestAndFullListTests(unittest.TestCase):
         self.assertEqual(rows[1][-1], url_of(5))
         self.assertEqual(len(rows[0]), len(daily_report.REST_COLUMNS))
 
+    def test_rest_line_drops_ineligible_notices_against_company_profile(self):
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업',
+                                           'leader': ['해당 없음']}, strict=False)
+        excerpts = {
+            f'PBLN_{2:015d}': {'region': '강원', 'eligibility': ['강원 소재 중소기업']},
+            f'PBLN_{4:015d}': {'region': '전국', 'eligibility': ['예비창업자 전용']},
+            f'PBLN_{5:015d}': {'region': '전국', 'eligibility': ['청년 AI인재 채용 희망 중소기업']},
+        }
+        fixed = daily_report.fix_rest(self.report('그 밖에 3건: [2] [4] [5]'), self.sources(), DAY, company=company, excerpts=excerpts)
+        self.assertIn('그 밖에 1건: [5]', fixed)
+        self.assertNotIn('[2]', fixed)
+        self.assertNotIn('[4]', fixed)
+        self.assertTrue(fixed.startswith('지금 신청 가능 2건'))
+
     def test_notices_not_open_yet_move_from_open_now_to_upcoming(self):
         answer = '\n'.join(['지금 신청 가능 2건', '', '**지금 신청할 수 있는 공고**', self.TABLE, self.ROW.format(title='공고1', n=1),
                             self.ROW.format(title='공고4', n=4), '', '**챙길 일**', '없음'])

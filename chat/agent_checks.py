@@ -470,6 +470,7 @@ def stated_counts(sentence: str) -> set[int]:
 
 
 _EMPTY_CELL = re.compile(r'^[\s—–\-·.]*$')
+_NOTE_CELL = re.compile(r'^(?:(?:표\s*)?(?:아래|하단)|본문|비고)\s*[^|\[\]]{0,20}참고\s*$|^(?:생략|이하\s*생략|위와\s*동일|상동)\s*$')
 _ROW_NOTE = re.compile(r'^[^|\n]*(?:표의?\s*)?\d+\s*번째\s*(?:행|줄)[^|\n]*(?:빈\s*(?:행|줄)|지울|지워|무시|중복\s*표기)[^|\n]*$', re.M)
 
 
@@ -545,14 +546,15 @@ def english_lines(text: str, known: str = '') -> list[str]:
 
 
 def placeholder_row(line: str) -> bool:
-    """첫 칸 말고는 모두 빈 표 줄 가운데 출처 번호가 없거나 자리만 남긴 줄("… (중복 행 아님)"). 출처가 있는 줄은 날짜를 몰라도 실제 공고다
-    (코드 검토 12-09: 웹에서 찾아 날짜를 모르는 공고 줄까지 지웠다)."""
+    """첫 칸 말고는 모두 빈 칸(또는 '표 아래 참고' 같은 메모 칸)인 표 줄 가운데 출처 번호가 없거나 자리만 남긴 줄("… (중복 행 아님)").
+    출처가 있는 줄은 날짜를 몰라도 실제 공고다(코드 검토 12-09: 웹에서 찾아 날짜를 모르는 공고 줄까지 지웠다)."""
     if not (tables.ROW.match(line) and not _RULE.match(line)):
         return False
     cells = tables.cells(line)
-    if len(cells) <= 2 or not all(_EMPTY_CELL.match(cell) for cell in cells[1:]):
+    rest = cells[1:]
+    if len(cells) <= 2 or not any(_EMPTY_CELL.match(cell) for cell in rest) or not all(_EMPTY_CELL.match(cell) or _NOTE_CELL.match(cell) for cell in rest):
         return False
-    return not re.search(r'\[\d{1,3}\]', cells[0]) or bool(re.search(r'중복|빈\s*(?:행|줄)|(?:행|줄)\s*아님|삭제|지울', cells[0]))
+    return not re.search(r'\[\d{1,3}\]', cells[0]) or bool(re.search(r'중복|빈\s*(?:행|줄)|(?:행|줄)\s*아님|삭제|지울|\(?\s*생략\s*\)?', cells[0]))
 
 
 def drop_placeholders(text: str) -> str:

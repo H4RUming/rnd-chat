@@ -8,7 +8,7 @@ from datetime import date
 import re
 from typing import Any, Callable
 
-from . import conditions, daily_money, interests, judgements, rows, tables, tasks
+from . import conditions, daily_money, interests, judgements, matching, rows, tables, tasks
 
 def prepare_at(columns: dict[str, Any], header: list[str]) -> int | None:
     """준비할 것 칸의 자리. tables.notice_columns 의 prepare 를 먼저 보고, 없으면 머리글에서 찾는다(옛 보고는 None)."""
@@ -409,13 +409,39 @@ def _layout(lines: list[str]) -> list[dict[str, Any]]:
     return found
 
 
-def fix_rest(answer: str, sources: list[dict[str, Any]], day: str) -> str:
+_HARD_MISMATCH = frozenset({'region', 'applicant', 'founded', 'employees', 'revenue'})
+_OPEN_PLACE = re.compile(r'전국|지역\s*(?:제한\s*)?없음|국내\s*(?:기업|중소)')
+
+
+def _rest_impossible(item: dict[str, Any], excerpt: dict[str, Any] | None, company: dict[str, Any] | None, today: date) -> bool:
+    """그 밖에 N건의 공고가 내 정보와 확실히 어긋나는지(LLM 없이 글자 대조만)."""
+    if not company or not any(company.get(key) not in ('', None, []) for key in interests.FACTS):
+        return False
+    valid = excerpt if isinstance(excerpt, dict) and not excerpt.get('error') else None
+    eligibility = ' '.join(str(part) for part in (valid or {}).get('eligibility') or [] if isinstance(part, str)) if valid else ''
+    checks = matching.check(eligibility, company, today) if eligibility else []
+    if any(key in _HARD_MISMATCH and status == 'no' for key, status, _ in checks):
+        return True
+    if any(key == 'region' for key, _, _ in checks) or _OPEN_PLACE.search(eligibility):
+        return False
+    place = str((valid or {}).get('region') or tables.source_fact(item, '지역') or '').strip()
+    if not place or any(word in place for word in ('전국', '지정 없음', '기타')):
+        return False
+    return any(key == 'region' and status == 'no' for key, status, _ in matching.check(f'{place} 소재', company, today))
+
+
+def fix_rest(answer: str, sources: list[dict[str, Any]], day: str,
+             company: dict[str, Any] | None = None, excerpts: dict[str, dict[str, Any]] | None = None) -> str:
     """"그 밖에 N건" 줄을 그 줄에 적힌 출처 번호로 맞춘다: 표에 이미 실은 공고, 앞의 "그 밖에"에 있던 공고, 출처가 아닌 번호,
-    마감이 지난 공고는 빼고 N 을 남은 번호 수로 고친다. 남은 번호가 없으면 줄을 지운다(근거 없는 건수를 메일에 싣지 않는다)."""
+    마감이 지난 공고, 내 정보와 확실히 어긋나는(불가) 공고는 빼고 N 을 남은 번호 수로 고친다. 남은 번호가 없으면 줄을 지운다(근거 없는 건수를 메일에 싣지 않는다)."""
     items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
     lines = (answer or '').split('\n')
     if not any(tables.REST_LINE.match(line) for line in lines):
         return answer
+    try:
+        today = date.fromisoformat(tables.day_of(day))
+    except ValueError:
+        today = date.today()
     shown = {_key_of(_row_source(tables.cells(row), items), tables.cells(row)) for table in _layout(lines) for row in lines[table['start']:table['end']]}
     used: set[str] = set()
     out = []
@@ -430,7 +456,7 @@ def fix_rest(answer: str, sources: list[dict[str, Any]], day: str) -> str:
                 continue
             key = _key_of(item)
             end = tables.source_window(item)[1]
-            if key in shown or key in used or (end and end < day):
+            if key in shown or key in used or (end and end < day) or _rest_impossible(item, (excerpts or {}).get(key), company, today):
                 continue
             used.add(key)
             keep.append(number)
@@ -627,8 +653,17 @@ async def settle_report(answer: str, sources: list[dict[str, Any]], local: Any, 
         hub = getattr(local, 'hub', None)
         excerpts = await daily_money.notice_excerpts(hub, report_notices(answer, sources))
         money = await daily_money.notice_money(llm, hub, excerpts, (company or {}).get('applicant') or '')
+        if company and any(company.get(key) not in ('', None, []) for key in interests.FACTS) and has_rest(answer):
+            items = {item['n']: item for item in sources if isinstance(item, dict) and 'n' in item}
+            rest_ids = list(dict.fromkeys(
+                key for line in answer.split('\n') if tables.REST_LINE.match(line)
+                for number in tables.cited_in_order(line)
+                if (item := items.get(number)) and (found := daily_money.NOTICE_IDS.search(str(item.get('url') or '')))
+                and (key := found[0]) not in excerpts))
+            if rest_ids:
+                excerpts = {**excerpts, **await daily_money.notice_excerpts(hub, rest_ids)}
     settled = one_section_each(drop_impossible(fix_report(answer, sources, day, missing, company, excerpts, money)[0]), sources)
-    report = refresh_summary(newest_first(fix_rest(move_upcoming(settled, sources, day), sources, day), sources, excerpts))
+    report = refresh_summary(newest_first(fix_rest(move_upcoming(settled, sources, day), sources, day, company=company, excerpts=excerpts), sources, excerpts))
     try:
         today = date.fromisoformat(tables.day_of(day))
     except ValueError:

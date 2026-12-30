@@ -1524,3 +1524,7 @@ class ReviewStatusTests(unittest.TestCase):
     def test_cited_row_with_unknown_cells_is_kept(self):
         self.assertFalse(agent_checks.placeholder_row('| 웹에서 찾은 가 사업 [14] | — | — |'))
         self.assertTrue(agent_checks.placeholder_row('| 가 … 수정 공고 — (중복 행 아님) | — | — |'))
+        truncated = '| 2027년도 제1차 식품의약품안전처 … (생략) | — | — | — | — | 표 아래 한계 참고 | — | — |'
+        self.assertTrue(agent_checks.placeholder_row(truncated))
+        self.assertNotIn('생략', agent_checks.drop_placeholders('| 공고 | a | b |\n|---|---|---|\n' + truncated))
+        self.assertFalse(agent_checks.placeholder_row('| 일반 공고 [12] | 전국 | — | — | — | 표 아래 한계 참고 | — | — |'))

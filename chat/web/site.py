@@ -11,6 +11,7 @@ import tempfile
 import time
 from typing import Any, Awaitable, Callable
 
+import httpx
 from starlette.requests import Request
 
 from .. import agent, cards, files as filestore, geo, hwp, storage
@@ -64,6 +65,7 @@ class Site:
         self.runner, self.hub = runner, hub or Hub(settings.servers)
         self.run: Runner = runner or self._run_agent                  # 질문 하나를 끝까지 돌리는 함수(시험은 가짜 runner 를 준다)
         self.llm: Client | None = None                                # model() 이 처음 부를 때 만든다
+        self.rfp_client: httpx.AsyncClient | None = None              # rfp_http() 가 처음 부를 때 만든다
         self.model_ok: bool | None = None                             # 마지막 모델 호출이 됐는가(도구 상태 화면). 아직 부르지 않았으면 None
         self.refreshed = 0.0                                          # 자료 서버의 도구 목록을 마지막으로 받은 때
         self.checking = asyncio.Lock()                                # 도구 상태 화면이 자료 서버에 다시 붙어 보는 중
@@ -97,6 +99,12 @@ class Site:
         if self.llm is None:
             self.llm = Client(self.settings.llm)
         return self.llm
+
+    def rfp_http(self) -> httpx.AsyncClient:
+        """공시 첨부 내려받기용 공유 HTTP 클라이언트(처음 부를 때 만든다)."""
+        if self.rfp_client is None or self.rfp_client.is_closed:
+            self.rfp_client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+        return self.rfp_client
 
     async def refresh_tools(self) -> None:
         """자료 서버들의 도구 목록을 다시 받는다. 받지 못해도 서버는 그대로 돈다."""

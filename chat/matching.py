@@ -265,7 +265,8 @@ def _cert_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str
 def _leader_checks(text: str, company: dict[str, Any]) -> list[tuple[str, str, str]]:
     held = company.get('leader') or []
     found = []
-    for item, pattern in (('청년', r'청년|만\s*39\s*세'), ('여성', r'여성\s*(?:대표|기업인|창업)|대표자?\s*(?:가|의|는)?\s*여성')):
+    for item, pattern in (('청년', r'청년\s*(?:창업|대표|기업|ceo|CEO|사업자)|만\s*39\s*세\s*이하\s*(?:대표|창업)|대표자?\s*(?:가|의|는)?\s*청년'),
+                          ('여성', r'여성\s*(?:대표|기업인|창업)|대표자?\s*(?:가|의|는)?\s*여성')):
         if not re.search(pattern, text):
             continue
         name = interests.LEADER_NAMES[item]

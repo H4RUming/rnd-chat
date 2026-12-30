@@ -78,7 +78,7 @@ class BuildTests(unittest.TestCase):
         llm = CellLlm()
         report, excerpts, money = self.build(llm)
         lines = report.split('\n')
-        self.assertEqual(lines[0], '새 공고 10건 · 대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 접수 예정 1건')
+        self.assertEqual(lines[0], '새 공고 10건 · 이번 주 마감 1건 · 대화에서 찾던 공고 1건 · 접수 예정 1건')
         self.assertIn("| 공고 3 [3] | 전국 | 2026-12-31 | 공고 3 내용. 컨설팅을 받는다. | 공고문 확인 | 사업계획서 | 가능 — 중소기업 대상, 법인 중소기업으로 충족 | 12-05 '의료 AI' 질문 |", lines)
         self.assertIn(tasks.NOTICE_HEADER + ' 찾던 이유 |', lines)
         self.assertEqual(sum(line.startswith('| 공고 3 [3]') for line in lines), 1)           # 한 공고는 한 부분에만
@@ -88,7 +88,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn('**챙길 일**\n\n- 체크리스트 2건 남음', report)
         self.assertNotIn('고른 메모', report)
         heads = [line for line in lines if line.startswith('**')]                     # 모델이 옛 차례로 골라도 새 공고가 맨 위
-        self.assertEqual(heads[:3], ['**새 공고**', '**대화에서 찾던 공고**', '**이번 주 마감**'])
+        self.assertEqual(heads[:3], ['**새 공고**', '**이번 주 마감**', '**대화에서 찾던 공고**'])
         self.assertEqual(len(llm.prompts), 10)                                            # 표에 싣는 10건만 쓴다(그 밖에 3건은 쓰지 않는다)
         self.assertLessEqual(llm.peak, 3)                                                 # 설정한 수만큼만 동시에
         self.assertGreater(llm.peak, 1)
@@ -141,7 +141,33 @@ class BuildTests(unittest.TestCase):
         local = SimpleNamespace(hub=Hub(), profile=lambda: interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업'}, strict=False))
         report = asyncio.run(daily_report.settle_report(SELECTION, SOURCES, local, DAY, llm, ['인공지능']))
         self.assertNotIn('공고 11 [11]', report)                                           # 불가는 뺀다
-        self.assertTrue(report.startswith('새 공고 9건 · 대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 접수 예정 1건'))
+        self.assertTrue(report.startswith('새 공고 9건 · 이번 주 마감 1건 · 대화에서 찾던 공고 1건 · 접수 예정 1건'))
+
+    def test_rest_drops_ineligible_notices_when_profile_is_set(self):
+        class RegionHub(Hub):
+            async def call(self, name, arguments):
+                self.calls.append(arguments['notice_ids'])
+                rows_out = []
+                for key in arguments['notice_ids']:
+                    num = int(key[5:])
+                    if num == 18:
+                        rows_out.append({'notice_id': key, 'title': f'공고 {num}', 'region': '부산', 'application_end': '2026-12-31',
+                                         'overview': '부산 전용', 'eligibility': ['부산 소재 중소기업'], 'support': ['컨설팅']})
+                    elif num == 19:
+                        rows_out.append({'notice_id': key, 'title': f'공고 {num}', 'region': '전국', 'application_end': '2026-12-31',
+                                         'overview': '예비창업자 전용', 'eligibility': ['예비창업자 전용'], 'support': ['컨설팅']})
+                    else:
+                        rows_out.append({'notice_id': key, 'title': f'공고 {num}', 'region': '전국', 'application_end': self.END.get(key, '2026-12-31'),
+                                         'overview': f'공고 {num} 개요', 'eligibility': ['중소기업'], 'support': ['컨설팅']})
+                return ToolResult(json.dumps({'results': rows_out}, ensure_ascii=False))
+
+        company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업'}, strict=False)
+        local = SimpleNamespace(hub=RegionHub(), profile=lambda: company)
+        report = asyncio.run(daily_report.settle_report(SELECTION, SOURCES, local, DAY, CellLlm(), ['인공지능']))
+        self.assertIn('그 밖에 1건: [17]', report)
+        self.assertNotIn('[18]', report)
+        self.assertNotIn('[19]', report)
+        self.assertTrue(report.startswith('새 공고 8건 · 이번 주 마감 1건 · 대화에서 찾던 공고 1건 · 접수 예정 1건'))
 
 
 if __name__ == '__main__':
@@ -230,3 +256,23 @@ class ResectionTests(unittest.TestCase):
         self.assertEqual([section['key'] for section in sections], ['마감', '새 공고', '접수 중', '예정', ''])
         self.assertEqual(sections[0]['picks'], [(1, ''), (4, '')])
         self.assertEqual([sections[2]['picks'], sections[3]['picks']], [[(3, '')], [(2, '')]])
+
+    def test_urgent_chat_pick_is_promoted_to_this_week(self):
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000'
+        sections = [{'key': '대화', 'title': '대화에서 찾던 공고', 'picks': [(1, "12-20 'AI' 질문"), (2, "12-20 '의료' 질문")], 'text': []}]
+        items = {1: {'n': 1, 'url': url + '1', 'facts': [['접수', '2026-12-01 ~ 2026-12-31']]},
+                 2: {'n': 2, 'url': url + '2', 'facts': [['접수', '2026-12-01 ~ 2027-01-20']]}}
+        rows._resection(sections, items, {}, '2026-12-30')
+        self.assertEqual([(section['key'], section['picks']) for section in sections],
+                         [('마감', [(1, "12-20 'AI' 질문")]), ('대화', [(2, "12-20 '의료' 질문")])])
+
+    def test_far_deadline_in_both_closing_and_chat_stays_in_chat_with_reason(self):
+        url = 'https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_00000000000000'
+        selection = '\n'.join(['**이번 주 마감**', '- [3]', '', '**대화에서 찾던 공고**', "- [3] 12-05 '의료 AI' 질문", '',
+                               '**새 공고**', '없음', '', '**지금 신청할 수 있는 공고**', '없음', '', '**접수 예정**', '없음'])
+        items = [source(3, '공고 3', '2026-12-01', '2026-12-31')]
+        local = SimpleNamespace(hub=Hub(), profile=lambda: None)
+        report, _, _ = asyncio.run(rows.build(selection, items, local, DAY, CellLlm(), []))
+        self.assertIn("**대화에서 찾던 공고**\n\n| 공고명 |", report)
+        self.assertIn("12-05 '의료 AI' 질문", report)
+        self.assertIn('**이번 주 마감**\n\n없음', report)

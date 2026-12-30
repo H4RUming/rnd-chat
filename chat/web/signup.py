@@ -76,6 +76,9 @@ async def signup_api(request: Request) -> Response:
     known = site.database.accounts()
     if site.users.taken(name) or name.casefold() in {account['name'].casefold() for account in known}:
         return JSONResponse({'error': '이미 쓰이고 있는 아이디입니다.', 'field': 'username'}, status_code=409)
+    pending = site.signup_waiting.get(name.casefold())
+    if pending is not None and pending['until'] > now and pending.get('ip') != origin_key and pending.get('email', '').casefold() != email.casefold():
+        return JSONResponse({'error': '이미 확인을 기다리는 아이디입니다. 잠시 뒤 다시 시도해 주세요.', 'field': 'username'}, status_code=409)
     # 여기부터는 비밀번호 해시 계산(무겁다)과 메일이 따르므로 받는 수를 묶는다
     site.signup_times[:] = [moment for moment in site.signup_times if now - moment < 3600]
     mine = [moment for moment in site.signup_times_by.get(origin_key, []) if now - moment < 3600]
@@ -90,7 +93,7 @@ async def signup_api(request: Request) -> Response:
     hashed = await site.guard.hashed_check(lambda: hash_password(password))
     if hashed is None:
         return JSONResponse({'error': '지금은 신청을 받을 수 없습니다. 잠시 뒤 다시 해 보세요.'}, status_code=429)
-    entry = {'name': name, 'email': email, 'hash': hashed, 'tries': 0, 'until': now + CODE_SECONDS}
+    entry = {'name': name, 'email': email, 'hash': hashed, 'tries': 0, 'until': now + CODE_SECONDS, 'ip': origin_key}
     if not site.settings.mail.username:                  # 메일을 보낼 수 없는 서버: 주소를 확인하지 못한 채 신청을 받는다
         return members.register(site, entry, now, ip, verified=False)
     # 메일 주소가 신청한 사람의 것인지 먼저 확인한다. 확인되기 전에는 저장소에도 남기지 않고 관리자에게도 알리지 않는다.

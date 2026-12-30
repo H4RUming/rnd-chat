@@ -435,6 +435,33 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(guest.post('/api/reset', json={'token': token, 'password': 'taken over'}, headers=API).status_code, 400)
         self.assertEqual(self.login('park', PASSWORDS['park']), '/')
 
+    def test_signup_waiting_cannot_be_overwritten_by_another_ip_and_email(self):
+        self.start(web=dataclasses.replace(self.settings.web, trust_forwarded=True))
+        tunnel = TestClient(self.app, base_url='http://localhost', follow_redirects=False, client=('127.0.0.1', 50000))
+        first = tunnel.post('/api/signup', json={'username': 'newbie', 'email': 'first@example.org', 'password': 'first password'},
+                            headers={**API, 'cf-connecting-ip': '2001:db8:1::1'})
+        self.assertEqual(first.status_code, 200)
+        other = tunnel.post('/api/signup', json={'username': 'newbie', 'email': 'other@example.org', 'password': 'other password'},
+                            headers={**API, 'cf-connecting-ip': '2001:db8:2::1'})
+        self.assertEqual((other.status_code, other.json()['field']), (409, 'username'))
+        same_ip = tunnel.post('/api/signup', json={'username': 'newbie', 'email': 'typo@example.org', 'password': 'first password'},
+                              headers={**API, 'cf-connecting-ip': '2001:db8:1::1'})
+        self.assertEqual(same_ip.status_code, 200)
+        same_email = tunnel.post('/api/signup', json={'username': 'newbie', 'email': 'typo@example.org', 'password': 'first password'},
+                                 headers={**API, 'cf-connecting-ip': '2001:db8:3::1'})
+        self.assertEqual(same_email.status_code, 200)
+
+    def test_reset_link_refuses_wildcard_allowed_hosts_without_app_url(self):
+        from starlette.requests import Request
+        from chat.web import members
+        self.start(briefing=Briefing(enabled=True, app_url=''),
+                   web=dataclasses.replace(self.settings.web, allowed_hosts=('*',)))
+        site = self.app.state.site
+        request = Request({'type': 'http', 'method': 'POST', 'scheme': 'https', 'path': '/api/reset',
+                           'headers': [(b'host', b'evil.example')], 'client': ('127.0.0.1', 50000), 'app': self.app})
+        self.assertIsNone(members.reset_link(site, 'kim', request))
+        self.assertEqual(site.reset_tokens, {})
+
     # ── 패스키로만 로그인 ──
     def test_passkey_only_refuses_passwords_until_the_last_passkey_is_removed(self):
         park, lee = self.member(), self.client('lee')

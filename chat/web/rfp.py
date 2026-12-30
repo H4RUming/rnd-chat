@@ -200,24 +200,20 @@ async def rfp_file(request: Request) -> Response:
     if tool is None or not re.fullmatch(r'[0-9]{1,9}', document):
         return Response('not found', status_code=404)
     base = urlsplit(tool.server.url)
-    client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+    client = site.rfp_http()
     try:
         upstream = await client.send(client.build_request('GET', f'{base.scheme}://{base.netloc}/rfp-file/{document}'), stream=True)
     except httpx.HTTPError:
-        await client.aclose()
         return Response('not found', status_code=404)
 
-    async def close() -> None:
-        await upstream.aclose()
-        await client.aclose()
     if upstream.status_code != 200:
-        await close()
+        await upstream.aclose()
         return Response('not found', status_code=404)
     name = re.sub(r'[\x00-\x1f\x7f]', '', unquote(upstream.headers.get('x-file-name') or '')).strip() or f'{document}.bin'
     headers = {'content-disposition': f"attachment; filename*=UTF-8''{quote(name)}"}      # 항상 내려받기로만(브라우저가 열어서 실행하지 않게)
     if upstream.headers.get('content-length'):
         headers['content-length'] = upstream.headers['content-length']
-    return StreamingResponse(upstream.aiter_bytes(), media_type='application/octet-stream', headers=headers, background=BackgroundTask(close))
+    return StreamingResponse(upstream.aiter_bytes(), media_type='application/octet-stream', headers=headers, background=BackgroundTask(upstream.aclose))
 
 
 ROUTES = [Route('/rfp', rfp_list),

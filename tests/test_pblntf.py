@@ -180,6 +180,22 @@ class RfpAddressTests(unittest.TestCase):
             page = self.kim.get(path)
             self.assertEqual((page.status_code, '불러오지 못했습니다' in page.text, '없습니다' in page.text, '0건' in page.text), (503, True, False, False), path)
 
+    def test_rfp_http_client_is_reused_and_closed_on_lifespan_exit(self):
+        import asyncio
+        app = web.create_app(Settings(llm=Llm('http://llm.test/v1', 'hai'), agent=Agent(), servers=()),
+                             auth.Users([{'name': 'kim', 'password': 'plain-password'}]), runner=object(), hub=self.hub)
+        site = app.state.site
+
+        async def check():
+            async with app.router.lifespan_context(app):
+                first = site.rfp_http()
+                second = site.rfp_http()
+                self.assertIs(first, second)
+                self.assertFalse(first.is_closed)
+            self.assertTrue(first.is_closed)
+
+        asyncio.run(check())
+
 
 if __name__ == '__main__':
     unittest.main()

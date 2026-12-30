@@ -161,10 +161,13 @@ def remove_account(site: Site, name: str) -> None:
 
 
 def reset_link(site: Site, user: str, request: Request) -> BackgroundTask | None:
+    base = site.briefing.app_url or ('' if any('*' in host for host in site.settings.web.allowed_hosts) else guard.relying_party(request)[1])
+    if not base:
+        log.warning('password reset link skipped: app_url empty and allowed_hosts contains wildcard')
+        return None
     token = secrets.token_urlsafe(32)
     for key in [key for key, entry in site.reset_tokens.items() if entry['until'] < time.time()]:
         site.reset_tokens.pop(key, None)
     site.reset_tokens[hashlib.sha256(token.encode()).hexdigest()] = {'user': user, 'until': time.time() + RESET_SECONDS}
-    base = site.briefing.app_url or guard.relying_party(request)[1]
     page, plain = mailer.notice('비밀번호 재설정', [('아이디', user), ('유효 시간', f'{RESET_SECONDS // 60}분')], f'{base}/reset?token={token}', '새 비밀번호 정하기')
     return notice_task(site, site.emails[user], '비밀번호 재설정', page, plain)

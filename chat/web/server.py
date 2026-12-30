@@ -48,6 +48,8 @@ async def _lifespan(app: Starlette):
             pending.cancel()
     if site.llm is not None:
         await site.llm.close()
+    if site.rfp_client is not None and not site.rfp_client.is_closed:
+        await site.rfp_client.aclose()
 
 
 async def _clockwork(site: Site) -> None:
