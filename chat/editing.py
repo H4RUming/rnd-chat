@@ -22,7 +22,6 @@ from typing import Any
 
 from docx import Document
 from docx.oxml.ns import qn
-from docx.table import _Cell
 from docx.text.paragraph import Paragraph
 
 EDITABLE = ('hwp', 'hwpx', 'docx')

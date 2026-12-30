@@ -1,17 +1,29 @@
-"""IRIS 인터넷 공시(RFP 사전 공개)를 보여 주는 화면: 목록(/rfp)과 공시 하나(/rfp/{id}). 로그인한 사용자만 본다.
+"""인터넷 공시 화면: 목록(/rfp), 공시 하나(/rfp/번호), 첨부 내려받기(/rfp/file/번호). 로그인한 사용자만 본다.
 
 IRIS 원문은 IRIS 계정으로 로그인해야 하고 공시로 바로 가는 주소가 없어(실측 12-16), 수집해 둔 자료를 우리 화면으로 보인다.
 자료는 이력 서버의 iris_rfp_notices 가 준 것 그대로 쓴다(여기서 지어내는 값은 없다). 꾸밈은 static/rfp.css(인라인 스타일은 CSP 가 막는다).
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 import html
+import json
+import re
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
+import httpx
+from starlette.background import BackgroundTask
+from starlette.requests import Request
+from starlette.responses import RedirectResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from .site import Site, site_of
+
+RFP_TOOL = 'iris_rfp_notices'      # 이력 서버의 도구(rnd-finder-mcp)
 PAGE_SIZE = 30
 STATES = (('all', '전체'), ('open', '의견 접수 중'), ('closed', '마감'))
+MISSING, UNREACHABLE = '그런 공시가 없습니다.', '공시 자료를 불러오지 못했습니다. 잠시 뒤 다시 열어 보세요.'
 
 _HEAD = ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
          '<title>{title}</title><script src="/static/theme.js"></script><link rel="stylesheet" href="/static/base.css">'
@@ -19,6 +31,7 @@ _HEAD = ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name=
 _TAIL = '</main></body></html>'
 
 
+# ── 화면 그리기 ──
 def _e(value: Any) -> str:
     return html.escape(str(value if value is not None else ''))
 
@@ -120,5 +133,93 @@ def detail_page(item: dict[str, Any], today: date) -> str:
     return ''.join(out) + _TAIL
 
 
-def missing_page() -> str:
-    return _HEAD.format(title='IRIS 인터넷 공시') + '<header><a class="home" href="/rfp">IRIS 인터넷 공시</a></header><p class="empty">그런 공시가 없습니다.</p>' + _TAIL
+def message_page(text: str) -> str:
+    """알리는 말 한 줄만 있는 화면(없는 공시, 불러오지 못함)."""
+    return _HEAD.format(title='IRIS 인터넷 공시') + f'<header><a class="home" href="/rfp">IRIS 인터넷 공시</a></header><p class="empty">{_e(text)}</p>' + _TAIL
+
+
+# ── 요청 받기 ──
+async def fetch(site: Site, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """이력 서버에 묻는다. 서버가 죽어 있거나 답이 이상하면 None."""
+    if RFP_TOOL not in getattr(site.hub, 'tools', {}):
+        await site.hub.refresh()
+    if RFP_TOOL not in site.hub.tools:
+        return None
+    result = await site.hub.call(RFP_TOOL, arguments)
+    try:
+        found = json.loads(result.text) if not result.is_error else None
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def respond(body: str, status: int = 200) -> Response:
+    return Response(body, status_code=status, media_type='text/html; charset=utf-8', headers={'cache-control': 'no-store'})
+
+
+async def rfp_list(request: Request) -> Response:
+    site = site_of(request)
+    if site.guard.current(request) is None:
+        return RedirectResponse('/login?next=rfp', status_code=303)
+    query = ' '.join(str(request.query_params.get('q') or '').split())[:100]
+    state = request.query_params.get('state') or 'all'
+    state = state if state in dict(STATES) else 'all'
+    try:
+        offset = max(int(request.query_params.get('offset') or 0), 0)
+    except ValueError:
+        offset = 0
+    found = await fetch(site, {'query_text': query, 'state': state, 'limit': PAGE_SIZE, 'offset': offset, 'tasks': bool(query)})
+    if found is None:                                # 못 불러온 것을 "0건"이라고 하지 않는다
+        return respond(message_page(UNREACHABLE), 503)
+    return respond(list_page(found, query, state, offset, datetime.now().date()))
+
+
+async def rfp_detail(request: Request) -> Response:
+    site = site_of(request)
+    pid = request.path_params['pblntf_id']
+    if not re.fullmatch(r'[0-9]{1,12}', pid):
+        return respond(message_page(MISSING), 404)
+    if site.guard.current(request) is None:
+        return RedirectResponse(f'/login?next=rfp-{pid}', status_code=303)
+    found = await fetch(site, {'pblntf_id': pid, 'limit': 1})
+    if found is None:
+        return respond(message_page(UNREACHABLE), 503)
+    items = found.get('results') or []
+    if not items:
+        return respond(message_page(MISSING), 404)
+    return respond(detail_page(items[0], datetime.now().date()))
+
+
+async def rfp_file(request: Request) -> Response:
+    """공시 첨부 원본을 내려 준다. 파일은 이력 서버(같은 장비, 127.0.0.1)가 갖고 있어 거기서 받아 넘긴다."""
+    site = site_of(request)
+    if site.guard.current(request) is None:
+        return Response('not found', status_code=404)
+    tool = getattr(site.hub, 'tools', {}).get(RFP_TOOL)
+    document = request.path_params['document_id']
+    if tool is None or not re.fullmatch(r'[0-9]{1,9}', document):
+        return Response('not found', status_code=404)
+    base = urlsplit(tool.server.url)
+    client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0))
+    try:
+        upstream = await client.send(client.build_request('GET', f'{base.scheme}://{base.netloc}/rfp-file/{document}'), stream=True)
+    except httpx.HTTPError:
+        await client.aclose()
+        return Response('not found', status_code=404)
+
+    async def close() -> None:
+        await upstream.aclose()
+        await client.aclose()
+    if upstream.status_code != 200:
+        await close()
+        return Response('not found', status_code=404)
+    name = unquote(upstream.headers.get('x-file-name') or f'{document}.bin')
+    headers = {'content-disposition': f"attachment; filename*=UTF-8''{quote(name)}"}      # 항상 내려받기로만(브라우저가 열어서 실행하지 않게)
+    if upstream.headers.get('content-length'):
+        headers['content-length'] = upstream.headers['content-length']
+    return StreamingResponse(upstream.aiter_bytes(), media_type='application/octet-stream', headers=headers, background=BackgroundTask(close))
+
+
+ROUTES = [Route('/rfp', rfp_list),
+          Route('/rfp/file/{document_id}', rfp_file),
+          Route('/rfp/{pblntf_id}', rfp_detail)]

@@ -13,7 +13,7 @@ from pathlib import Path
 import openpyxl
 from starlette.testclient import TestClient
 
-from chat import agent, auth, cards, conditions, interests, mailer, storage, tasks, web
+from chat import agent, auth, brief, cards, interests, mailer, storage, tasks, web
 from chat.settings import Agent, Briefing, Llm, Mail, Settings, Web
 
 ORIGIN = {'origin': 'http://localhost'}
@@ -45,8 +45,8 @@ class AgentMainTests(unittest.TestCase):
         async def interests(llm, questions, previous, limit, muted=()):
             self.asked.append((questions, list(muted)))
             return self.topics
-        for module, name, fake in ((web.brief, 'interests', interests),
-                                   (web.mailer, "send", lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or [])))):
+        for module, name, fake in ((brief, 'interests', interests),
+                                   (mailer, "send", lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or [])))):
             self.addCleanup(setattr, module, name, getattr(module, name))
             setattr(module, name, fake)
         self.users = auth.Users([{'name': 'kim', 'password_hash': HASH}, {'name': 'lee', 'password': 'plain-password'}])
@@ -91,7 +91,7 @@ class AgentMainTests(unittest.TestCase):
         return client.get('/api/conversations/' + (conversation_id or self.state(client)['conversation_id'])).json()['messages']
 
     def tick(self, moment):
-        return asyncio.run(self.app.state.task_tick(datetime.fromisoformat(moment)))
+        return asyncio.run(web.jobs.task_tick(self.app.state.site, datetime.fromisoformat(moment)))
 
     def database(self):
         database = storage.Database(Path(self.data) / 'chat.sqlite3')
@@ -186,6 +186,9 @@ class AgentMainTests(unittest.TestCase):
         rows = list(openpyxl.load_workbook(io.BytesIO(data)).active.iter_rows(values_only=True))
         self.assertEqual([row[1] for row in rows[1:]], ['공고1', '공고2', '공고3'])
         full = kim.get(f'/daily/{day}')
+        policy = full.headers['content-security-policy']                     # 메일과 같은 HTML(꾸밈이 style= 로 들어 있다): 이 화면만 꾸밈을 받고 스크립트는 막는다
+        self.assertEqual(("style-src 'unsafe-inline'" in policy, 'script-src' in policy, "default-src 'none'" in policy), (True, False, True))
+        self.assertIn("style-src 'self'", kim.get('/').headers['content-security-policy'])
         self.assertEqual(full.status_code, 200)
         self.assertTrue(all(f'공고{n}' in full.text for n in (1, 2, 3)) and '엑셀로 받기' in full.text)
         self.assertEqual(kim.get(f'/daily/{day}?format=xlsx').content[:2], b'PK')
@@ -276,7 +279,7 @@ class AgentMainTests(unittest.TestCase):
         self.assertTrue(steps[-1]['seconds'] >= 0.04 and all(isinstance(step['seconds'], float) for step in steps), steps)
 
     def test_a_result_without_its_call_does_not_overwrite_the_previous_step(self):
-        log = web.StepLog()
+        log = web.answers.StepLog()
         log.on({'type': 'tool_call', 'name': 'a', 'arguments': {}})
         log.on({'type': 'tool_result', 'name': 'a', 'is_error': False, 'summary': {'n': 1}})
         log.on({'type': 'tool_result', 'name': 'b', 'is_error': True, 'summary': {'error': '인자'}})       # 인자를 읽지 못한 호출
@@ -376,7 +379,7 @@ class AgentMainTests(unittest.TestCase):
     # ── 스스로 더하는 주제 ──
     def test_topics_asked_often_are_added_to_the_daily_report_and_can_be_removed(self):
         kim = self.client()
-        self.assertEqual(asyncio.run(self.app.state.pick_topics('kim', '2026-12-01')), [])        # 데일리 보고가 없으면 하지 않는다
+        self.assertEqual(asyncio.run(web.jobs.pick_topics(self.app.state.site, 'kim', '2026-12-01')), [])        # 데일리 보고가 없으면 하지 않는다
         self.post(kim, action='start', fields=['AI·SW'])
         self.settle(kim)
         self.ask(kim, '드론 실증 사업 알려줘')
@@ -471,7 +474,7 @@ class AgentMainTests(unittest.TestCase):
         self.runner = slow
         self.make_app()
         kim = self.client()
-        asyncio.run(self.app.state.run_task('kim', task_id, '2026-12-01', force=True))
+        asyncio.run(web.taskrun.run_task(self.app.state.site, 'kim', task_id, '2026-12-01', force=True))
         self.assertEqual((self.state(kim)['tasks'], self.thread(kim), self.sent), ([], [], []))
 
 
@@ -524,7 +527,7 @@ class HelperTests(unittest.TestCase):
     def test_for_model_keeps_turns_alternating(self):
         messages = [{'role': 'user', 'content': 'q1'}, {'role': 'assistant', 'content': 'a1'}, {'role': 'assistant', 'content': 'n', 'added_topic': 't'},
                     {'role': 'assistant', 'content': 'a2'}, {'role': 'user', 'content': 'q3'}, {'role': 'user', 'content': 'q4'}]
-        self.assertEqual([message['content'] for message in web._for_model(messages)], ['q1', 'a2'])
+        self.assertEqual([message['content'] for message in web.conversations.for_model(messages)], ['q1', 'a2'])
 
 
 def _tiny_pdf():

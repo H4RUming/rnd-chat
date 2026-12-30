@@ -10,7 +10,7 @@ from datetime import datetime
 
 from starlette.testclient import TestClient
 
-from chat import agent, auth, web
+from chat import agent, auth, mailer, web
 from chat.settings import Agent, Briefing, Llm, Mail, Settings, Web
 
 ORIGIN = {'origin': 'http://localhost'}
@@ -30,7 +30,7 @@ class Wire:
     async def open(self):
         payload = json.dumps(self.body).encode() if self.body is not None else b''
         path, _, query = self.path.partition('?')
-        headers = [(b'host', b'localhost'), (b'cookie', f'{web.COOKIE}={self.cookie}'.encode()), (b'origin', b'http://localhost'),
+        headers = [(b'host', b'localhost'), (b'cookie', f'{web.guard.COOKIE}={self.cookie}'.encode()), (b'origin', b'http://localhost'),
                    (b'x-requested-with', b'rnd-chat'), (b'content-type', b'application/json'), (b'content-length', str(len(payload)).encode())]
         scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.4'}, 'http_version': '1.1', 'method': self.method, 'scheme': 'http',
                  'path': path, 'raw_path': path.encode(), 'query_string': query.encode(), 'root_path': '', 'headers': headers,
@@ -120,15 +120,15 @@ class MultiChatTests(unittest.TestCase):
                             **({'briefing': Briefing(enabled=True, app_url='https://rnd.test'), 'mail': Mail(username='bot@gmail.com', password='x'),
                                 'users': ({'name': 'kim', 'email': 'kim@example.org'}, {'name': 'lee'})} if desk else {}))
         if desk:
-            self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-            web.mailer.send = lambda *args: None
+            self.addCleanup(setattr, mailer, 'send', mailer.send)
+            mailer.send = lambda *args: None
         self.app = web.create_app(settings, self.users, runner=self.runner)
         return self.app
 
     def login(self, user='kim', password=PASSWORD):
         client = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
         self.assertEqual(client.post('/login', data={'username': user, 'password': password}, headers=ORIGIN).status_code, 303)
-        return client.cookies.get(web.COOKIE)
+        return client.cookies.get(web.guard.COOKIE)
 
     def ask(self, cookie, message, conversation_id=None, **extra):
         return Wire(self.app, cookie, 'POST', '/api/chat', {'message': message, 'conversation_id': conversation_id, **extra}).open()
@@ -287,7 +287,7 @@ class MultiChatTests(unittest.TestCase):
     def test_desk_tools_in_every_conversation_results_go_home_and_reset_waits(self):
         app = self.make_app(desk=True)
         kim = self.login()
-        client = TestClient(app, base_url='http://localhost', follow_redirects=False, cookies={web.COOKIE: kim})
+        client = TestClient(app, base_url='http://localhost', follow_redirects=False, cookies={web.guard.COOKIE: kim})
         home = client.get('/api/assistant').json()['conversation_id']
 
         async def scenario():
@@ -301,7 +301,7 @@ class MultiChatTests(unittest.TestCase):
             self.assertFalse([name for name, text in specs.items() if '이 대화' in text])        # 결과가 올라오는 곳을 "이 대화"라고 하지 않는다
             self.assertNotIn('이 대화', self.result.text)
             self.assertIn('에이전트 대화', specs['save_task'])
-            self.assertIn(web.AWAY_HEAD, local.system_note)
+            self.assertIn(web.desk.AWAY_HEAD, local.system_note)
             self.assertNotIn('여기는 사용자의 에이전트 대화', local.system_note)
             self.make = ('save_note', {'text': '강원 춘천의 제조 중소기업'})
             self.release['우리 회사는 춘천의 제조 중소기업이야'].set()
@@ -310,14 +310,14 @@ class MultiChatTests(unittest.TestCase):
             self.release['홈에서'].set()
             await (await self.ask(kim, '홈에서', home)).rest()
             self.assertIn('여기는 사용자의 에이전트 대화', self.locals[-1].system_note)        # 홈은 그대로
-            self.assertNotIn(web.AWAY_HEAD, self.locals[-1].system_note)
+            self.assertNotIn(web.desk.AWAY_HEAD, self.locals[-1].system_note)
             return fresh
         fresh = asyncio.run(scenario())
         state = client.get('/api/assistant').json()
         self.assertEqual(([task['title'] for task in state['tasks']], [note['text'] for note in state['notes']]), (['수소 공고'], ['강원 춘천의 제조 중소기업']))
         task_id = state['tasks'][0]['id']
         before = len(client.get('/api/conversations/' + fresh).json()['messages'])
-        asyncio.run(app.state.run_task('kim', task_id, datetime.now().strftime('%Y-%m-%d'), force=True))
+        asyncio.run(web.taskrun.run_task(app.state.site, 'kim', task_id, datetime.now().strftime('%Y-%m-%d'), force=True))
         thread = client.get('/api/conversations/' + home).json()
         self.assertEqual((thread['messages'][-2]['auto']['task'], thread['messages'][-1]['content']), (task_id, '맡긴 일의 결과입니다.'))      # 결과는 홈에
         self.assertEqual(len(client.get('/api/conversations/' + fresh).json()['messages']), before)               # 맡긴 대화에는 올리지 않는다
@@ -335,20 +335,20 @@ class MultiChatTests(unittest.TestCase):
         asyncio.run(reset())
 
     def test_runs_registry_merges_events_and_keeps_finished_answers_briefly(self):
-        answer = web.Answer('kim', 'c1', {'type': 'conversation', 'id': 'c1'})
+        answer = web.answers.Answer('kim', 'c1', {'type': 'conversation', 'id': 'c1'})
         for event in ({'type': 'delta', 'text': '가'}, {'type': 'delta', 'text': '나'}, {'type': 'context', 'tokens': 1}, {'type': 'context', 'tokens': 2},
                       {'type': 'tool_progress', 'checked': 1, 'total': 9}, {'type': 'tool_progress', 'checked': 5, 'total': 9}):
             answer.publish(event)
         self.assertEqual(answer.events[1:], [{'type': 'delta', 'text': '가나'}, {'type': 'context', 'tokens': 2}, {'type': 'tool_progress', 'checked': 5, 'total': 9}])
-        for number in range(web.Answer.LIMIT + 10):
+        for number in range(web.answers.Answer.LIMIT + 10):
             answer.publish({'type': 'tool_call', 'name': str(number)})
-        self.assertEqual((len(answer.events), answer.events[0]['type']), (web.Answer.LIMIT, 'conversation'))      # 첫 이벤트는 늘 남는다
-        runs = web.Runs()
+        self.assertEqual((len(answer.events), answer.events[0]['type']), (web.answers.Answer.LIMIT, 'conversation'))      # 첫 이벤트는 늘 남는다
+        runs = web.answers.Runs()
         runs.add(answer)
         self.assertEqual((runs.busy('kim', 'c1'), len(runs.running('kim')), runs.running('lee')), (True, 1, []))
         answer.close()
         self.assertEqual((runs.busy('kim', 'c1'), runs.get('kim', 'c1') is answer), (False, True))
-        answer.finished -= web.Runs.KEEP + 1
+        answer.finished -= web.answers.Runs.KEEP + 1
         self.assertIsNone(runs.get('kim', 'c1'))
 
 

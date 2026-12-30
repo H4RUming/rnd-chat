@@ -7,7 +7,7 @@ import unittest
 from datetime import date
 from types import SimpleNamespace
 
-from chat import conditions, matching, interests, mailer, tasks
+from chat import conditions, daily_money, daily_report, interests, judgements, mailer, matching, tables, tasks
 from chat.tools import ToolResult
 
 DAY = '2026-12-01'
@@ -34,23 +34,23 @@ class DeadlineTests(unittest.TestCase):
                  '2026-12-05': ('D-4', mailer._LATER), '2026-12-31': ('D-30', mailer._LATER), '2026-11-30': ('마감', mailer._PAST)}
         for written, expected in cases.items():
             with self.subTest(written=written):
-                self.assertEqual(mailer.dday(mailer.due_date(written, TODAY), TODAY), expected)
+                self.assertEqual(mailer.dday(tables.due_date(written, TODAY), TODAY), expected)
 
     def test_dates_are_read_in_common_shapes_and_unreadable_ones_give_none(self):
-        self.assertEqual(mailer.due_date('2026.12.05', TODAY), date(2026, 12, 5))
-        self.assertEqual(mailer.due_date('2026-11-20 ~ 2026-12-05', TODAY), date(2026, 12, 5))      # 접수 기간이면 끝 날
-        self.assertEqual(mailer.due_date('**2026년 12월 9일**', TODAY), date(2026, 12, 9))
-        self.assertEqual(mailer.due_date('1월 5일', TODAY), date(2027, 1, 5))                       # 연도가 없으면 가까운 쪽 해
-        self.assertEqual(mailer.due_date('12-03', TODAY), date(2026, 12, 3))
+        self.assertEqual(tables.due_date('2026.12.05', TODAY), date(2026, 12, 5))
+        self.assertEqual(tables.due_date('2026-11-20 ~ 2026-12-05', TODAY), date(2026, 12, 5))      # 접수 기간이면 끝 날
+        self.assertEqual(tables.due_date('**2026년 12월 9일**', TODAY), date(2026, 12, 9))
+        self.assertEqual(tables.due_date('1월 5일', TODAY), date(2027, 1, 5))                       # 연도가 없으면 가까운 쪽 해
+        self.assertEqual(tables.due_date('12-03', TODAY), date(2026, 12, 3))
         for written in ('상시', '예산 소진 시', '', '공고문 확인 필요', '2026-13-40'):
-            self.assertIsNone(mailer.due_date(written, TODAY), written)
+            self.assertIsNone(tables.due_date(written, TODAY), written)
 
     def test_verdict_cell_is_split_into_label_and_reason(self):
-        self.assertEqual(mailer.verdict('가능 — 강원 소재·중소기업'), ('가능', '강원 소재·중소기업'))
-        self.assertEqual(mailer.verdict('**확인  필요** - 업종 미입력'), ('확인 필요', '업종 미입력'))
-        self.assertEqual(mailer.verdict('불가: 예비창업자 전용'), ('불가', '예비창업자 전용'))
-        self.assertEqual(mailer.verdict('불가능하지 않음'), ('', '불가능하지 않음'))
-        self.assertEqual(mailer.verdict('중소벤처기업부'), ('', '중소벤처기업부'))
+        self.assertEqual(tables.verdict('가능 — 강원 소재·중소기업'), ('가능', '강원 소재·중소기업'))
+        self.assertEqual(tables.verdict('**확인  필요** - 업종 미입력'), ('확인 필요', '업종 미입력'))
+        self.assertEqual(tables.verdict('불가: 예비창업자 전용'), ('불가', '예비창업자 전용'))
+        self.assertEqual(tables.verdict('불가능하지 않음'), ('', '불가능하지 않음'))
+        self.assertEqual(tables.verdict('중소벤처기업부'), ('', '중소벤처기업부'))
 
 
 class CardTests(unittest.TestCase):
@@ -116,17 +116,17 @@ class CardTests(unittest.TestCase):
         self.assertNotIn('지원 금액', second)                                                   # "공고문 확인"은 싣지 않는다
         self.assertNotIn('지원 금액 · ', page)                                                  # 회색 덧붙임 줄(extra)이 아니다
         self.assertIn('공정에 AI를 붙이는 사업.\n지원 금액: 1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원\n', plain)
-        columns = mailer.notice_columns(['공고명', '신청 마감', '사업 내용', '지원 금액', '내 조건'])
+        columns = tables.notice_columns(['공고명', '신청 마감', '사업 내용', '지원 금액', '내 조건'])
         self.assertEqual((columns['summary'], columns['money'], columns['extra']), (2, 3, []))
-        old = mailer.notice_columns(['공고명', '신청 마감', '지원 내용', '내 조건'])               # 옛 보고의 "지원 내용"은 사업 내용으로 읽는다
+        old = tables.notice_columns(['공고명', '신청 마감', '지원 내용', '내 조건'])               # 옛 보고의 "지원 내용"은 사업 내용으로 읽는다
         self.assertEqual((old['summary'], old['money']), (2, None))
 
     def test_prepare_column_is_found_and_unknown_items_are_dropped(self):
-        columns = mailer.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건'])
+        columns = tables.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '준비할 것', '내 조건'])
         self.assertEqual({key: columns[key] for key in ('summary', 'prepare', 'verdict')}, {'summary': 3, 'prepare': 4, 'verdict': 5})
         self.assertEqual(columns['extra'], [])
-        self.assertEqual(mailer.notice_columns(['공고명', '마감', '제출 서류'])['prepare'], 2)
-        self.assertIsNone(mailer.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '내 조건'])['prepare'])
+        self.assertEqual(tables.notice_columns(['공고명', '마감', '제출 서류'])['prepare'], 2)
+        self.assertIsNone(tables.notice_columns(['공고명', '지역', '신청 마감', '내용 요약', '내 조건'])['prepare'])
         for unknown in ('공고문 확인', '**공고문 확인**', '공고문 확인 필요', '', ' · '):
             self.assertEqual(mailer.prepare_items(unknown), [], unknown)
         self.assertEqual(mailer.prepare_items('사업계획서<br>사전 진단 완료 · 사업자등록증[3]'), ['사업계획서', '사전 진단 완료', '사업자등록증'])
@@ -227,9 +227,9 @@ class ReportPromptTests(unittest.TestCase):
         self.assertNotIn(tasks.NOTICE_HEADER, order)
         for expected in ('발췌에 없는 목적·대상·조건은 쓰지 않습니다', '가능 / 확인 필요 / 불가', '"가능"이라 쓰지 않고'):
             self.assertIn(expected, tasks.CELL_RULES)
-        self.assertIn('더하거나 월 금액에', tasks.MONEY_PROMPT)
+        self.assertIn('더하거나 월 금액에', daily_money.MONEY_PROMPT)
         self.assertNotIn('소관', order)
-        self.assertEqual(mailer.notice_columns(tasks.NOTICE_HEADER.strip('|').split('|'))['extra'], [])      # 메일이 칸마다 자리를 안다
+        self.assertEqual(tables.notice_columns(tasks.NOTICE_HEADER.strip('|').split('|'))['extra'], [])      # 메일이 칸마다 자리를 안다
 
     def test_tally_counts_only_notice_tables(self):
         answer = ('요점\n\n**이번 주 마감**\n\n' + HEADER + '| a | 전국 | 2026-12-02 | s | 가능 — x |\n\n| 참고 | 값 |\n|---|---|\n| x | y |\n| z | w |\n\n'
@@ -242,52 +242,52 @@ class PreambleTests(unittest.TestCase):
         # 실측: 모델이 고르던 메모(공고 번호 목록, "분류:")를 요점 줄 앞에 그대로 적었다
         notes = '**분야·주제 직접 맞는 공고:**\n\n- PBLN_000000000128022: AI데이터센터 — AI\n\n**분류:**\n\n- 이번 주 마감: 128022\n\n'
         report = '**이번 주 마감 1건 · 새 공고 0건**\n\n**이번 주 마감**\n\n' + HEADER + '| 가[1] | 전국 | 2026-12-03 | 요약 | 가능 — x |\n'
-        self.assertEqual(tasks.trim_preamble(notes + report), report.strip())
-        self.assertEqual(tasks.trim_preamble('메모\n\n**이번 주 마감**\n\n없음'), '**이번 주 마감**\n\n없음')      # 요점 줄이 없으면 첫 부분 앞에서
-        self.assertEqual(tasks.trim_preamble(report), report)
-        self.assertEqual(tasks.trim_preamble('새 소식 없음'), '새 소식 없음')
+        self.assertEqual(daily_report.trim_preamble(notes + report), report.strip())
+        self.assertEqual(daily_report.trim_preamble('메모\n\n**이번 주 마감**\n\n없음'), '**이번 주 마감**\n\n없음')      # 요점 줄이 없으면 첫 부분 앞에서
+        self.assertEqual(daily_report.trim_preamble(report), report)
+        self.assertEqual(daily_report.trim_preamble('새 소식 없음'), '새 소식 없음')
         page, _ = mailer.render(report, [source(1, URL, '가')], 't', day=DAY, kind=mailer.DAILY)
         self.assertNotIn('1건 · 새 공고 0건', page)                                                  # 굵게 쓴 요점 줄도 머리로 옮긴다
         self.assertIn('>이번 주 마감</h2>', page)
 
     def test_unbacked_amounts_inside_brackets_go_with_their_bracket(self):
-        self.assertEqual(tasks._unbacked('인허가 컨설팅 지원(1개사 최대 2억 원)', '지원금액 10,000천원 이내'), '인허가 컨설팅 지원')
-        self.assertEqual(tasks._unbacked('컨설팅 지원(1개사 최대 1천만 원)', '지원금액 10,000천원 이내'), '컨설팅 지원(1개사 최대 1천만 원)')
-        self.assertEqual(tasks._unbacked('설비비 최대 15억 원(국비 70%) 지원', '국비 70%'), '설비비 (국비 70%) 지원')      # 근거 있는 비율은 남는다
-        self.assertEqual(tasks._unbacked('최대 9억 원', ''), '지원 내용 공고문 확인 필요')
+        self.assertEqual(daily_money.unbacked('인허가 컨설팅 지원(1개사 최대 2억 원)', '지원금액 10,000천원 이내'), '인허가 컨설팅 지원')
+        self.assertEqual(daily_money.unbacked('컨설팅 지원(1개사 최대 1천만 원)', '지원금액 10,000천원 이내'), '컨설팅 지원(1개사 최대 1천만 원)')
+        self.assertEqual(daily_money.unbacked('설비비 최대 15억 원(국비 70%) 지원', '국비 70%'), '설비비 (국비 70%) 지원')      # 근거 있는 비율은 남는다
+        self.assertEqual(daily_money.unbacked('최대 9억 원', ''), '지원 내용 공고문 확인 필요')
         # 실측: 공고문의 천원 단위를 만 원으로 바꾸며 10배 틀렸다("10,000천원" → "1억 원", "19,200천원" → "19,200만 원", "400천 원" → "400만원")
         backing = '지원금액 : 10,000천원 이내 정부지원금 16,000천원 총사업비 19,200천원 기업부담 10% 민간부담 20% (기업당 400천 원 내외 지원)'
-        self.assertEqual(tasks._unbacked('인허가 컨설팅·임상시험지원, 1개 기업 1억 원 이내(기업부담 10% 이상)', backing),
+        self.assertEqual(daily_money.unbacked('인허가 컨설팅·임상시험지원, 1개 기업 1억 원 이내(기업부담 10% 이상)', backing),
                          '인허가 컨설팅·임상시험지원 (기업부담 10% 이상)')
-        self.assertEqual(tasks._unbacked('임상실증 지원, 정부지원금 최대 1,600만 원(총사업비 19,200만 원, 민간부담 20%)', backing),
+        self.assertEqual(daily_money.unbacked('임상실증 지원, 정부지원금 최대 1,600만 원(총사업비 19,200만 원, 민간부담 20%)', backing),
                          '임상실증 지원, 정부지원금 최대 1,600만 원(민간부담 20%)')
-        self.assertEqual(tasks._unbacked('샘플 구입·홍보 지원(기업당 400만원 내외)', backing), '샘플 구입·홍보 지원')
-        self.assertEqual(tasks._unbacked('샘플 구입·홍보 지원(기업당 40만 원 내외)', backing), '샘플 구입·홍보 지원(기업당 40만 원 내외)')
+        self.assertEqual(daily_money.unbacked('샘플 구입·홍보 지원(기업당 400만원 내외)', backing), '샘플 구입·홍보 지원')
+        self.assertEqual(daily_money.unbacked('샘플 구입·홍보 지원(기업당 40만 원 내외)', backing), '샘플 구입·홍보 지원(기업당 40만 원 내외)')
 
 
 class DescriptionTests(unittest.TestCase):
     """8라운드: "사업 내용"은 어떤 사업인지 + 받는 것, 두 문장. 코드는 문장마다 덜어 낼 뿐 지어 넣지 않는다."""
     def test_sentences_are_kept_whole(self):
         two = '제조 중소기업이 공장 설비에 AI를 붙이도록 전문기관이 진단부터 실증까지 함께하는 사업. 기업당 최대 5천만 원, 사업비의 70% 지원.'
-        self.assertEqual(tasks.short_description(two), two)
+        self.assertEqual(daily_money.short_description(two), two)
         three = '클라우드 보안 서비스를 써 보게 돕는 사업입니다.서비스 이용료의 90%, 기업당 최대 405만원 지원. 셋째 문장.'
-        self.assertEqual(tasks.short_description(three), '클라우드 보안 서비스를 써 보게 돕는 사업입니다. 서비스 이용료의 90%, 기업당 최대 405만원 지원.')
+        self.assertEqual(daily_money.short_description(three), '클라우드 보안 서비스를 써 보게 돕는 사업입니다. 서비스 이용료의 90%, 기업당 최대 405만원 지원.')
         # 문장 안에서는 자르지 않는다(실측: 쉼표 대목으로 덜어 내니 목록 가운데서 끊겼다). 너무 길면 둘째 문장을 통째로 뺀다
         listed = 'AI 데이터센터의 컴퓨팅자원을 쓸 이용자를 뽑는 사업. 선정 기업은 가속기·스토리지(기본 50TB), AI 개발도구, 보안서비스를 1년간 이용한다.'
-        self.assertEqual(tasks.short_description(listed), listed)
+        self.assertEqual(daily_money.short_description(listed), listed)
         first = '가' * 120 + ' 사업.'
-        self.assertEqual(tasks.short_description(first + ' ' + '나' * 90 + ', 다 지원.'), first)
-        self.assertEqual(tasks.short_description('스마트공장 구축 지원, 회당 최대 2억원(50~70%)'), '스마트공장 구축 지원, 회당 최대 2억원(50~70%)')
+        self.assertEqual(daily_money.short_description(first + ' ' + '나' * 90 + ', 다 지원.'), first)
+        self.assertEqual(daily_money.short_description('스마트공장 구축 지원, 회당 최대 2억원(50~70%)'), '스마트공장 구축 지원, 회당 최대 2억원(50~70%)')
 
     def test_fix_report_trims_the_description_and_drops_unbacked_money(self):
         header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
         answer = header + '| 공고[1] | 전국 | 2026-12-05 | 의료기기 기업의 해외 인허가를 돕는 사업. 기업당 최대 9억 원 지원. | 최대 9억 원 | 공고문 확인 | 확인 필요 — x |\n'
         excerpt = {'PBLN_000000000000001': {'support': ['해외 인허가 컨설팅 비용 지원'], 'eligibility': [], 'documents': [], 'overview': []}}
-        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
+        fixed, _ = daily_report.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
         row = next(line for line in fixed.split('\n') if line.startswith('| 공고[1]'))
         self.assertIn('의료기기 기업의 해외 인허가를 돕는 사업.', row)
         self.assertNotIn('9억', row)                                                   # 발췌에 없는 금액은 뺀다(사업 내용에서도, 지원 금액에서도)
-        self.assertEqual(tasks._cells(row)[4], '공고문 확인')
+        self.assertEqual(tables.cells(row)[4], '공고문 확인')
 
 
 class WholeDocumentMoneyTests(unittest.TestCase):
@@ -298,11 +298,11 @@ class WholeDocumentMoneyTests(unittest.TestCase):
     CELL = "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)"
 
     def test_shares_for_other_company_types_are_dropped(self):
-        self.assertEqual(tasks.mine_only(self.CELL, '법인 중소기업'), self.CELL)
-        self.assertEqual(tasks.mine_only(self.CELL, '예비창업자'), "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지)")
-        self.assertEqual(tasks.mine_only('중견기업은 30% 이상 기관부담', '법인 중소기업'), '공고문 확인')
-        self.assertEqual(tasks.mine_only('중견기업은 30% 이상 기관부담', '중견기업'), '중견기업은 30% 이상 기관부담')
-        self.assertEqual(tasks.mine_only('기업당 최대 2억 원(사업비의 70%)', ''), '기업당 최대 2억 원(사업비의 70%)')      # 기업 형태 이름이 없는 비율은 둔다
+        self.assertEqual(daily_money.mine_only(self.CELL, '법인 중소기업'), self.CELL)
+        self.assertEqual(daily_money.mine_only(self.CELL, '예비창업자'), "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지)")
+        self.assertEqual(daily_money.mine_only('중견기업은 30% 이상 기관부담', '법인 중소기업'), '공고문 확인')
+        self.assertEqual(daily_money.mine_only('중견기업은 30% 이상 기관부담', '중견기업'), '중견기업은 30% 이상 기관부담')
+        self.assertEqual(daily_money.mine_only('기업당 최대 2억 원(사업비의 70%)', ''), '기업당 최대 2억 원(사업비의 70%)')      # 기업 형태 이름이 없는 비율은 둔다
 
     def test_notice_money_reads_the_whole_document_and_asks_per_notice(self):
         asked, prompts = [], []
@@ -324,40 +324,40 @@ class WholeDocumentMoneyTests(unittest.TestCase):
                 return {'content': '"' + WholeDocumentMoneyTests.CELL + '"'}
         excerpts = {'PBLN_000000000000001': {'document_id': 'FILE_1', 'title': 'AX R&D'},
                     'PBLN_000000000000002': {'error': '이력에 없는 공고입니다.'}}
-        found = asyncio.run(tasks.notice_money(Llm(), Hub(), excerpts, '법인 중소기업'))
+        found = asyncio.run(daily_money.notice_money(Llm(), Hub(), excerpts, '법인 중소기업'))
         self.assertEqual(list(found), ['PBLN_000000000000001'])
         self.assertEqual(found['PBLN_000000000000001']['cell'], self.CELL)                      # 따옴표는 뗀다
         self.assertEqual(found['PBLN_000000000000001']['backing'], document)
         self.assertEqual([call['offset'] for call in asked], [0, 30000])                    # 자료 서버가 한 번에 주는 만큼씩 이어 읽는다
         self.assertIn('우리 기업 형태: 법인 중소기업', prompts[0])
         self.assertIn('12.9(11.02+1.88)', prompts[0])
-        self.assertEqual(asyncio.run(tasks.notice_money(None, Hub(), excerpts, '')), {})
+        self.assertEqual(asyncio.run(daily_money.notice_money(None, Hub(), excerpts, '')), {})
 
     def test_amounts_split_from_their_unit_in_pdf_tables_are_backed(self):
         # 실측 12-03: PDF 표에서 뽑은 글은 "최대 백만원 건50"처럼 섞이고, 단위는 머리에만 "지원금액(천원)"으로 적힌다
         layout = ('[표 2 시작]\n구분 프로그램명 지원내용 지원금액(천원) 지원건수\n' + '시험·평가 지원 문장. ' * 60
                   + '\n규제 맞춤형 적합성 평가 6,000 이내/건 (기업부담금 30%)\n[표 2 끝]\n- 최대 백만원 건50 /\n')
-        self.assertEqual(tasks.checked_money('규제 맞춤형 적합성 평가: 6,000천원 이내/건(기업부담금 30%)', layout),
+        self.assertEqual(daily_money.checked_money('규제 맞춤형 적합성 평가: 6,000천원 이내/건(기업부담금 30%)', layout),
                          '규제 맞춤형 적합성 평가: 6,000천원 이내/건(기업부담금 30%)')
-        self.assertEqual(tasks.checked_money('최대 5천만 원/건', layout), '최대 5천만 원/건')
-        self.assertEqual(tasks.checked_money('최대 7천만 원/건', layout), '공고문 확인')
+        self.assertEqual(daily_money.checked_money('최대 5천만 원/건', layout), '최대 5천만 원/건')
+        self.assertEqual(daily_money.checked_money('최대 7천만 원/건', layout), '공고문 확인')
 
     def test_notices_without_money_say_what_they_give_instead(self):
         # 사용자 의견 12-03: 금액이 없으면 "공고문 확인"이 아니라 금액 지원이 아닌 공고라고 알려야 한다
         service = '□ 지원내용 ○ 기술지도(1시간 수준) ○ 지원기간 : 협약체결일 ~ 2026. 11. 15. ○ 매출액 120억원 이하 기업'
         cell = '금액 지원 없음 — 기술지도(1시간 수준) · 협약체결일 ~ 2026. 11. 15'
-        self.assertEqual(tasks.checked_money(cell, service, whole=True), cell)
-        self.assertEqual(tasks.checked_money('금액지원 없음: 기술지도(1시간 수준)', service, whole=True), '금액 지원 없음 — 기술지도(1시간 수준)')
-        self.assertEqual(tasks.checked_money(cell, service), '공고문 확인')                   # 발췌만 보고는 없다고 하지 않는다
-        self.assertEqual(tasks.checked_money('금액 지원 없음 — 컨설팅', service, whole=True), '공고문 확인')      # 공고문에 없는 말
+        self.assertEqual(daily_money.checked_money(cell, service, whole=True), cell)
+        self.assertEqual(daily_money.checked_money('금액지원 없음: 기술지도(1시간 수준)', service, whole=True), '금액 지원 없음 — 기술지도(1시간 수준)')
+        self.assertEqual(daily_money.checked_money(cell, service), '공고문 확인')                   # 발췌만 보고는 없다고 하지 않는다
+        self.assertEqual(daily_money.checked_money('금액 지원 없음 — 컨설팅', service, whole=True), '공고문 확인')      # 공고문에 없는 말
         paid = service + '\n○ 지원규모 : 기업당 최대 2천만원'
-        self.assertEqual(tasks.checked_money(cell, paid, whole=True), '공고문 확인')           # 지원 금액이 적힌 공고
-        self.assertEqual(tasks.checked_money(cell, '[단위 : 억원] 바이오 12.9 ' + service, whole=True), '공고문 확인')
-        self.assertEqual(tasks.money_problems(cell, paid)[0][1], '공고문에 지원 금액이 적혀 있습니다')
-        self.assertEqual(tasks.mine_only(cell, '예비창업자'), cell)
+        self.assertEqual(daily_money.checked_money(cell, paid, whole=True), '공고문 확인')           # 지원 금액이 적힌 공고
+        self.assertEqual(daily_money.checked_money(cell, '[단위 : 억원] 바이오 12.9 ' + service, whole=True), '공고문 확인')
+        self.assertEqual(daily_money.money_problems(cell, paid)[0][1], '공고문에 지원 금액이 적혀 있습니다')
+        self.assertEqual(daily_money.mine_only(cell, '예비창업자'), cell)
 
     def test_problems_name_the_reason(self):
-        problems = dict(tasks.money_problems('연구개발비 최대 16,000천원 · 민간부담금 20% · 최대 9억 원', '정부지원금 최대 16,000천원 민간부담금 20%'))
+        problems = dict(daily_money.money_problems('연구개발비 최대 16,000천원 · 민간부담금 20% · 최대 9억 원', '정부지원금 최대 16,000천원 민간부담금 20%'))
         self.assertEqual(problems, {'연구개발비 최대 16,000천원': '공고문에 없는 말: "연구개발비"', '최대 9억 원': '공고문에서 찾지 못한 금액: 9억 원'})
 
     def test_money_parts_prefer_the_amount_table(self):
@@ -365,7 +365,7 @@ class WholeDocumentMoneyTests(unittest.TestCase):
                  {'n': 2, 'kind': 'table', 'text': "과제명 '26년연구비 (국비+지방비) 총연구비 12.9 132.75", 'before': '[단위 : 억원, 개]'},
                  {'n': 3, 'kind': 'table', 'text': '평가항목 배점 5 10', 'before': ''},
                  {'n': 4, 'kind': 'table', 'text': '중소기업 기관부담연구개발비의 10%이상 현금부담', 'before': '□ 기관부담연구개발비 현금부담 기준'}]
-        self.assertEqual(tasks.money_parts(parts), [2, 4])
+        self.assertEqual(daily_money.money_parts(parts), [2, 4])
 
     def test_pdf_notices_send_amount_tables_as_pictures_and_retry_unbacked_items(self):
         layout = "## 페이지 4\n[단위 : 억원]\n[표 2 시작]\n'26년연구비 (국비+지방비) 12.9 정부지원금\n[표 2 끝]\n중소기업은 25% 이상 기관부담"
@@ -392,7 +392,7 @@ class WholeDocumentMoneyTests(unittest.TestCase):
                 return {'content': next(replies)}
         hub = Hub()
         excerpts = {'PBLN_000000000000001': {'document_id': 'FILE_1', 'document': '공고문.pdf', 'title': 'AX R&D'}}
-        found = asyncio.run(tasks.notice_money(Llm(), hub, excerpts, '법인 중소기업'))
+        found = asyncio.run(daily_money.notice_money(Llm(), hub, excerpts, '법인 중소기업'))
         self.assertEqual(calls, ['read_history_layout', 'view_history_parts'])
         self.assertEqual(hub.parts, [2])
         first = seen[0][0]['content']
@@ -409,8 +409,8 @@ class WholeDocumentMoneyTests(unittest.TestCase):
         sources = [source(1, URL, '공고')]
 
         def money_cell(money, company):
-            fixed, _ = tasks.fix_report(answer, sources, DAY, [], company, excerpt, money)
-            return tasks._cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4]
+            fixed, _ = daily_report.fix_report(answer, sources, DAY, [], company, excerpt, money)
+            return tables.cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4]
         whole = {'PBLN_000000000000001': {'cell': self.CELL, 'backing': self.DOCUMENT}}
         self.assertEqual(money_cell(whole, {'applicant': '법인 중소기업'}), self.CELL)
         self.assertEqual(money_cell(whole, {'applicant': '예비창업자'}), "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지)")
@@ -430,7 +430,7 @@ class OrderTests(unittest.TestCase):
         sources = [source(n, url.format(n), str(n)) for n in range(1, 6)]
         posted = {1: '2026-11-20', 2: '2026-11-28', 3: '', 4: '2026-11-28'}
         excerpts = {f'PBLN_00000000000000{n}': {'posted_at': day} for n, day in posted.items() if day}
-        ordered = tasks.newest_first(answer, sources, excerpts)
+        ordered = daily_report.newest_first(answer, sources, excerpts)
         names = [line.split('|')[1].strip() for line in ordered.split('\n') if line.startswith('| ') and '[' in line]
         self.assertEqual(names, ['나[2]', '라[4]', '가[1]', '다[3]', '마[5]'])        # 같은 날은 쓴 차례, 모르는 줄은 뒤로, 표끼리 섞지 않는다
         self.assertIn('\n\n그 밖에 2건\n\n**새 공고**', ordered)
@@ -444,9 +444,9 @@ class MoneyTests(unittest.TestCase):
 
     def test_items_backed_by_the_notice_are_kept(self):
         cell = '1단계(6개월) 진단·설계: 최대 5천만 원 · 2단계(1년) 구축·실증: 최대 2억 원 · 정부지원 70%, 기업부담 30%'
-        self.assertEqual(tasks.checked_money(cell, self.BACKING), cell)            # 50,000천원 = 5천만 원
+        self.assertEqual(daily_money.checked_money(cell, self.BACKING), cell)            # 50,000천원 = 5천만 원
         yearly = '1년차 월 110만 원 · 2년차 월 100만 원 · 3년차 월 90만 원'
-        self.assertEqual(tasks.checked_money(yearly, '지원기준 및 한도 : 1년차 월 110만원, 2년차 월 100만원, 3년차 월 90만원'), yearly)
+        self.assertEqual(daily_money.checked_money(yearly, '지원기준 및 한도 : 1년차 월 110만원, 2년차 월 100만원, 3년차 월 90만원'), yearly)
 
     def test_made_up_totals_units_periods_and_words_are_dropped(self):
         cases = {
@@ -458,17 +458,17 @@ class MoneyTests(unittest.TestCase):
         }
         for cell, expected in cases.items():
             with self.subTest(cell=cell):
-                self.assertEqual(tasks.checked_money(cell, self.BACKING), expected)
+                self.assertEqual(daily_money.checked_money(cell, self.BACKING), expected)
 
     def test_unknown_when_nothing_priced_is_backed(self):
         for cell, backing in (('최대 9억 원', self.BACKING), ('최대 2억 원', ''), ('공고문 확인', self.BACKING), ('', self.BACKING),
                               ('2단계(1년) 구축·실증', self.BACKING),               # 금액·비율이 없는 항목만 남으면 금액 칸으로 쓸모가 없다
                               ('10개사(강원 소재 50%, 그 외 50%)', '모집 10개사(강원 소재 50%, 그 외 50%)')):      # 지원·부담의 비율이 아니다
             with self.subTest(cell=cell):
-                self.assertEqual(tasks.checked_money(cell, backing), '공고문 확인')
+                self.assertEqual(daily_money.checked_money(cell, backing), '공고문 확인')
         many = ' · '.join(f'{n}년차 월 {n}0만 원' for n in range(1, 7))
-        kept = tasks.checked_money(many, ' '.join(f'{n}년차 월 {n}0만원' for n in range(1, 7)))
-        self.assertEqual(kept.count(' · '), tasks.MONEY_ITEMS - 1)                  # 앞에서부터 MONEY_ITEMS 개까지
+        kept = daily_money.checked_money(many, ' '.join(f'{n}년차 월 {n}0만원' for n in range(1, 7)))
+        self.assertEqual(kept.count(' · '), daily_money.MONEY_ITEMS - 1)                  # 앞에서부터 MONEY_ITEMS 개까지
 
     def test_rnd_amounts_in_a_unit_table_and_our_share_are_kept(self):
         # 실측 12-03(대구 AX R&D): 금액은 "[단위 : 억원]" 표에 수만 있고, 우리가 낼 몫은 기업 형태별 비율로 적혀 있다
@@ -477,51 +477,51 @@ class MoneyTests(unittest.TestCase):
                    'ㅇ (지원조건) 지원금(국비+지방비) 대비 민간부담금 의무매칭 기관부담연구개발비(민간부담금 등) 매칭비율은 '
                    '중소기업·초기중견기업은 25% 이상, 중견기업은 30% 이상, 공기업·대기업은 50% 이상 매칭')
         cell = "연구개발비(국비+지방비) '26년 12.9억 원 · 총 132.75억 원(2030년까지) · 중소기업은 25% 이상 기관부담(민간부담금 매칭)"
-        self.assertEqual(tasks.checked_money(cell, backing), cell)
-        self.assertEqual(tasks.checked_money('총 150억 원 · 중소기업은 20% 이상 기관부담', backing), '공고문 확인')
+        self.assertEqual(daily_money.checked_money(cell, backing), cell)
+        self.assertEqual(daily_money.checked_money('총 150억 원 · 중소기업은 20% 이상 기관부담', backing), '공고문 확인')
 
     def test_free_services_keep_the_cell(self):
         backing = 'AI실증지원센터 고성능 컴퓨터(HPC) 무상 이용 지원 1회 최대 5일(연장 시 최대 20일)'
         cell = '고성능 컴퓨터(HPC) 무상 이용 지원 · 1회 최대 5일(연장 시 최대 20일)'
-        self.assertEqual(tasks.checked_money(cell, backing), cell)
-        self.assertEqual(tasks.checked_money('컨설팅 무료 · 1회 최대 5일', '컨설팅 1회 최대 5일'), '공고문 확인')      # 공고문에 없는 "무료"
+        self.assertEqual(daily_money.checked_money(cell, backing), cell)
+        self.assertEqual(daily_money.checked_money('컨설팅 무료 · 1회 최대 5일', '컨설팅 1회 최대 5일'), '공고문 확인')      # 공고문에 없는 "무료"
 
     def test_money_called_cash_needs_the_notice_to_say_cash(self):
         backing = '정부지원연구개발비 최대 2억원 · 기관부담연구개발비의 10% 이상 현금 부담'
-        self.assertEqual(tasks.checked_money('현금 지원 최대 2억 원 · 기관부담연구개발비의 10% 이상 현금 부담', backing),
+        self.assertEqual(daily_money.checked_money('현금 지원 최대 2억 원 · 기관부담연구개발비의 10% 이상 현금 부담', backing),
                          '기관부담연구개발비의 10% 이상 현금 부담')                        # 연구개발비를 현금으로 준다고 하지 않는다
-        self.assertEqual(tasks.checked_money('기업당 현금 2천만 원', '기업당 2천만원을 현금으로 지급'), '기업당 현금 2천만 원')
+        self.assertEqual(daily_money.checked_money('기업당 현금 2천만 원', '기업당 2천만원을 현금으로 지급'), '기업당 현금 2천만 원')
 
     def test_fix_report_checks_the_money_column_against_the_excerpt(self):
         header = tasks.NOTICE_HEADER + '\n|' + '---|' * len(tasks.NOTICE_COLUMNS) + '\n'
         answer = header + ('| 공고[1] | 전국 | 2026-12-05 | 공정에 AI를 붙이는 사업. 선정 기업은 진단과 구축을 지원받는다. | '
                            '1단계(6개월) 진단·설계: 최대 5천만 원 · 총 2억 5천만 원[1] | 공고문 확인 | 확인 필요 — x |\n')
         excerpt = {'PBLN_000000000000001': {'support': [self.BACKING], 'eligibility': [], 'documents': [], 'overview': ''}}
-        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
+        fixed, _ = daily_report.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, excerpt)
         row = next(line for line in fixed.split('\n') if line.startswith('| 공고[1]'))
-        self.assertEqual(tasks._cells(row)[4], '1단계(6개월) 진단·설계: 최대 5천만 원')
-        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})       # 발췌를 못 받으면 금액을 믿지 않는다
-        self.assertEqual(tasks._cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4], '공고문 확인')
+        self.assertEqual(tables.cells(row)[4], '1단계(6개월) 진단·설계: 최대 5천만 원')
+        fixed, _ = daily_report.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})       # 발췌를 못 받으면 금액을 믿지 않는다
+        self.assertEqual(tables.cells(next(line for line in fixed.split('\n') if line.startswith('| 공고[1]')))[4], '공고문 확인')
 
 
 class SummaryLengthTests(unittest.TestCase):
     def test_long_summaries_keep_only_leading_clauses(self):
         long = ('AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원, 펫 영양제·간식·사료(AI 기반 예측 돌봄, IoT 연동) 대상, '
                 '상호출자제한기업집단 제외')
-        self.assertEqual(tasks.short_summary(long), 'AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원')
-        self.assertEqual(tasks.short_summary('스마트공장 구축 지원, 회당 최대 2억원(50~70%)'), '스마트공장 구축 지원, 회당 최대 2억원(50~70%)')
+        self.assertEqual(daily_money.short_summary(long), 'AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원')
+        self.assertEqual(daily_money.short_summary('스마트공장 구축 지원, 회당 최대 2억원(50~70%)'), '스마트공장 구축 지원, 회당 최대 2억원(50~70%)')
         priced = '임상실증·성능평가·실증 통합지원 사업의 의료기기 제조 중소기업 지원, 정부지원금 최대 16,000천원(민간부담 20%), 대기업 제외'
-        self.assertEqual(tasks.short_summary(priced, 70, 110), '임상실증·성능평가·실증 통합지원 사업의 의료기기 제조 중소기업 지원, 정부지원금 최대 16,000천원(민간부담 20%)')
-        self.assertEqual(tasks.short_summary('가' * 90), '가' * 90)                                    # 쉼표가 없으면 그대로(자르지 않는다)
+        self.assertEqual(daily_money.short_summary(priced, 70, 110), '임상실증·성능평가·실증 통합지원 사업의 의료기기 제조 중소기업 지원, 정부지원금 최대 16,000천원(민간부담 20%)')
+        self.assertEqual(daily_money.short_summary('가' * 90), '가' * 90)                                    # 쉼표가 없으면 그대로(자르지 않는다)
         answer = HEADER + f'| 공고[1] | 전국 | 2026-12-05 | {long} | 확인 필요 — x |\n'
-        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})
+        fixed, _ = daily_report.fix_report(answer, [source(1, URL, '공고')], DAY, None, None, {})
         self.assertIn('| AI 기반 디지털헬스 제품 개발기업에 제품 고도화·인허가·실증·해외인증 지원, 펫 영양제·간식·사료(AI 기반 예측 돌봄, IoT 연동) 대상 |', fixed)   # 8라운드: 85자까지
         # 내 조건의 이유는 REASON_CHARS(110자)까지 그대로 두고(7라운드: 공고의 조건과 내 정보를 함께 적는다), 넘으면 앞 대목만
         reason = '확인 필요 — 강원 소재 중소기업, 제조업·정보통신업·침해사고 피해기업, 24~25년 선정기업 재신청 불가(피해기업 제외), 대표자 동일 다수 기업 1개만'
-        fixed, _ = tasks.fix_report(HERE_ROW.format(reason), [source(1, URL, '공고')], DAY, None, None, {})
+        fixed, _ = daily_report.fix_report(HERE_ROW.format(reason), [source(1, URL, '공고')], DAY, None, None, {})
         self.assertIn(f'| {reason} |', fixed)
         longer = reason + ', 휴·폐업 기업과 국세·지방세 체납 기업은 신청 제외, 최근 3년 내 부정수급 이력 기업 제외'
-        fixed, _ = tasks.fix_report(HERE_ROW.format(longer), [source(1, URL, '공고')], DAY, None, None, {})
+        fixed, _ = daily_report.fix_report(HERE_ROW.format(longer), [source(1, URL, '공고')], DAY, None, None, {})
         self.assertIn(f'| {reason}, 휴·폐업 기업과 국세·지방세 체납 기업은 신청 제외 |', fixed)
 
 
@@ -536,9 +536,9 @@ class SettleReportTests(unittest.TestCase):
         excerpts = {'PBLN_000000000000001': {'notice_id': 'PBLN_000000000000001', 'eligibility': ['강원 소재 제조업 영위 중소기업'],
                                              'support': ['시제품 제작비 지원(기업당 3천만원 한도)']},
                     'PBLN_000000000000002': {'notice_id': 'PBLN_000000000000002', 'eligibility': ['중소기업'], 'support': ['기업당 5천만원 이내']}}
-        fixed, count = tasks.fix_report(answer, sources, DAY, interests.gaps(self.COMPANY), self.COMPANY, excerpts)
+        fixed, count = daily_report.fix_report(answer, sources, DAY, interests.gaps(self.COMPANY), self.COMPANY, excerpts)
         rows = [line for line in fixed.split('\n') if line.startswith('| ') and '[' in line]
-        first, second = (tasks._cells(row) for row in rows)
+        first, second = (tables.cells(row) for row in rows)
         self.assertEqual(first[2], '2026-12-05')                         # 출처의 접수 마감일
         self.assertEqual(first[3], '제조기업에 시제품 제작비 지원')        # 발췌에 없는 금액(1억 원)은 뺀다
         self.assertEqual(first[4], '확인 필요 — 업종 미입력')             # 제조업만 받는데 업종을 모른다
@@ -549,9 +549,9 @@ class SettleReportTests(unittest.TestCase):
 
     def test_without_profile_or_excerpts_only_the_deadline_is_checked(self):
         answer = HEADER + '| 공고[1] | 강원 | 2026-12-09 | 최대 9억 원 지원 | 가능 — 강원 소재 |\n'
-        fixed, _ = tasks.fix_report(answer, [source(1, URL, '공고', '2026-11-01 ~ 2026-12-05')], DAY, None, None, {})
-        self.assertEqual(tasks._cells(fixed.split('\n')[2]), ['공고[1]', '강원', '2026-12-05', '최대 9억 원 지원', '가능 — 강원 소재'])
-        same, count = tasks.fix_report('표 없음', [], DAY, [], {}, {})
+        fixed, _ = daily_report.fix_report(answer, [source(1, URL, '공고', '2026-11-01 ~ 2026-12-05')], DAY, None, None, {})
+        self.assertEqual(tables.cells(fixed.split('\n')[2]), ['공고[1]', '강원', '2026-12-05', '최대 9억 원 지원', '가능 — 강원 소재'])
+        same, count = daily_report.fix_report('표 없음', [], DAY, [], {}, {})
         self.assertEqual((same, count), ('표 없음', 0))
 
     def test_settle_report_fetches_excerpts_for_the_cited_notices(self):
@@ -566,13 +566,13 @@ class SettleReportTests(unittest.TestCase):
                                                            'support': ['시제품 제작비 지원']}]}, ensure_ascii=False))
         local = SimpleNamespace(hub=Hub(), profile=lambda: self.COMPANY)
         answer = HEADER + '| 제조 공고[1] | 강원 | 2026-12-05 | 시제품 제작비 지원 | 가능 — 강원 소재 |\n'
-        settled = asyncio.run(tasks.settle_report(answer, [source(1, URL, '제조 공고')], local, DAY))
+        settled = asyncio.run(daily_report.settle_report(answer, [source(1, URL, '제조 공고')], local, DAY))
         self.assertEqual(asked, [('get_history_requirements', {'notice_ids': ['PBLN_000000000000001']})])
         self.assertIn('| 확인 필요 — 업종 미입력 |', settled)
         quiet = SimpleNamespace(hub=None, profile=lambda: self.COMPANY)                           # 자료 서버가 없어도 보고는 나간다(요약만 근거로)
-        self.assertEqual(asyncio.run(tasks.settle_report(answer, [source(1, URL, '제조 공고')], quiet, DAY)), answer)
+        self.assertEqual(asyncio.run(daily_report.settle_report(answer, [source(1, URL, '제조 공고')], quiet, DAY)), answer)
         told = answer + '\n**챙길 일**\n\n- 마감이 **12-13(토)**입니다.'                           # 요일은 달력대로(2026-12-13 은 일요일)
-        self.assertTrue(asyncio.run(tasks.settle_report(told, [source(1, URL, '제조 공고')], quiet, DAY)).endswith('- 마감이 **12-13(일)**입니다.'))
+        self.assertTrue(asyncio.run(daily_report.settle_report(told, [source(1, URL, '제조 공고')], quiet, DAY)).endswith('- 마감이 **12-13(일)**입니다.'))
 
 
 if __name__ == '__main__':
@@ -590,17 +590,17 @@ class OneSectionTests(unittest.TestCase):
         answer = ('**이번 주 마감 1건 · 새 공고 1건 · 지금 신청 가능 2건**\n\n**이번 주 마감**\n\n' + self.HEAD + '| 가[1] | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n\n'
                   '**새 공고**\n\n' + self.HEAD + '| 가[7] | 전국 | 2026-12-09 | (위와 동일) | (동일) | (동일) | (동일) |\n\n'
                   '**지금 신청할 수 있는 공고**\n\n' + self.HEAD + '| 나[2] | 대구 | 2026-12-31 | a | b | c | 가능 — y |\n| 가 | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n')
-        fixed = tasks.one_section_each(answer, sources)
+        fixed = daily_report.one_section_each(answer, sources)
         self.assertEqual(len([line for line in fixed.split('\n') if line.startswith('| 가')]), 1)                                       # 출처 번호가 달라도 같은 공고, 번호 없는 줄은 이름으로
         self.assertIn('**새 공고**\n\n없음\n', fixed)
         self.assertTrue(fixed.startswith('**이번 주 마감 1건 · 새 공고 0건 · 지금 신청 가능 1건**'))
         self.assertEqual(tasks.tally(fixed), {'마감': 1, '새 공고': 0, '접수 중': 1})
         other = answer.replace('| 가 | 전국', '| 가[2] | 전국').replace('| 나[2]', '| 나[9]')         # 이름이 같아도 번호가 다르면 남긴다
-        self.assertEqual(len([line for line in tasks.one_section_each(other, sources).split('\n') if line.startswith('| 가')]), 2)
+        self.assertEqual(len([line for line in daily_report.one_section_each(other, sources).split('\n') if line.startswith('| 가')]), 2)
 
     def test_nothing_changes_without_repeats(self):
         answer = '이번 주 마감 1건\n\n**이번 주 마감**\n\n' + self.HEAD + '| 가[1] | 전국 | 2026-12-09 | a | b | c | 가능 — x |\n'
-        self.assertEqual(tasks.one_section_each(answer, [{'n': 1, 'url': 'PBLN_000000000000001'}]), answer)
+        self.assertEqual(daily_report.one_section_each(answer, [{'n': 1, 'url': 'PBLN_000000000000001'}]), answer)
 
 
 def url_of(number):
@@ -627,7 +627,7 @@ class HonestDatesAndReasonsTests(unittest.TestCase):
                   '| B [40] | 전국 | 2026-12-31 | x | x | x | x | 12-05 대화 답에 실린 공고 |\n'
                   '| D [42] | 전국 | 2026-12-31 | x | x | x | x | 12-05 대화에서 안내한 공고 |\n'
                   '| C [41] | 대구 | 2026-12-31 | x | x | x | x | 12-05 질문과 관련 |')
-        rows = [line.split('|')[-2].strip() for line in tasks.check_reasons(answer, sources, recent).split('\n')[4:]]
+        rows = [line.split('|')[-2].strip() for line in daily_report.check_reasons(answer, sources, recent).split('\n')[4:]]
         self.assertEqual(rows, ['12-05 대화 답에 실린 공고',                            # 실제로 실렸다
                                 '12-05 "의료영상 AI 분석 SW로 받을 수 있는 실증 지원사업…" 질문',   # 실리지 않았다: 그날의 질문으로
                                 '12-05 "의료영상 AI 분석 SW로 받을 수 있는 실증 지원사업…" 질문',
@@ -636,11 +636,11 @@ class HonestDatesAndReasonsTests(unittest.TestCase):
 
 class SummaryLineTests(unittest.TestCase):
     def test_summary_line_with_another_opening_is_kept_and_its_label_dropped(self):
-        self.assertEqual(tasks.trim_preamble('메모\n오늘 보고 요점: 이번 주 마감 2건 · 새 공고 1건\n\n**이번 주 마감**\n\n없음'),
+        self.assertEqual(daily_report.trim_preamble('메모\n오늘 보고 요점: 이번 주 마감 2건 · 새 공고 1건\n\n**이번 주 마감**\n\n없음'),
                          '이번 주 마감 2건 · 새 공고 1건\n\n**이번 주 마감**\n\n없음')
-        self.assertEqual(tasks.trim_preamble('오늘 접수 시작 1건 · 이번 주 마감 1건\n\n**이번 주 마감**\n\n없음'),
+        self.assertEqual(daily_report.trim_preamble('오늘 접수 시작 1건 · 이번 주 마감 1건\n\n**이번 주 마감**\n\n없음'),
                          '오늘 접수 시작 1건 · 이번 주 마감 1건\n\n**이번 주 마감**\n\n없음')
-        self.assertEqual(tasks.trim_preamble('분류: [1] [2]\n**이번 주 마감**\n\n없음'), '**이번 주 마감**\n\n없음')     # 건수 없는 메모는 뗀다
+        self.assertEqual(daily_report.trim_preamble('분류: [1] [2]\n**이번 주 마감**\n\n없음'), '**이번 주 마감**\n\n없음')     # 건수 없는 메모는 뗀다
 
 
 class RestAndFullListTests(unittest.TestCase):
@@ -657,38 +657,38 @@ class RestAndFullListTests(unittest.TestCase):
         return '\n'.join(['지금 신청 가능 3건', '', '**지금 신청할 수 있는 공고**', self.TABLE, self.ROW.format(title='공고1', n=1), rest])
 
     def test_rest_line_keeps_only_cited_open_notices_not_already_shown_and_counts_them(self):
-        fixed = tasks.fix_rest(self.report('그 밖에 9건: [1] [2] [3] [5] [77] [2]'), self.sources(), DAY)
+        fixed = daily_report.fix_rest(self.report('그 밖에 9건: [1] [2] [3] [5] [77] [2]'), self.sources(), DAY)
         self.assertIn('그 밖에 2건: [2] [5]', fixed)                 # 1은 표에 있음, 3은 마감, 77은 출처 아님, 2는 거듭
         self.assertTrue(fixed.startswith('지금 신청 가능 3건'))          # 표 1 + 나머지 2
         self.assertEqual(tasks.tally(fixed)['접수 중'], 3)
 
     def test_a_rest_count_without_numbers_is_dropped(self):
-        fixed = tasks.fix_rest(self.report('그 밖에 12건'), self.sources(), DAY)
+        fixed = daily_report.fix_rest(self.report('그 밖에 12건'), self.sources(), DAY)
         self.assertNotIn('그 밖에', fixed)
         self.assertTrue(fixed.startswith('지금 신청 가능 1건'))
 
     def test_expand_turns_the_rest_into_rows_of_the_table_above_from_source_facts(self):
-        full = tasks.expand(self.report('그 밖에 2건: [2] [5]'), self.sources())
+        full = daily_report.expand(self.report('그 밖에 2건: [2] [5]'), self.sources())
         self.assertNotIn('그 밖에', full)
         rows = [line for line in full.split('\n') if line.startswith('| 공고')][1:]
         self.assertEqual(rows[1:], ['| 공고2 [2] | 강원 | 2026-12-24 |  |  |  |  |', '| 공고5 [5] | 강원 | 2026-12-28 |  |  |  |  |'])
         self.assertEqual(tasks.tally(full)['접수 중'], 3)
 
     def test_mail_text_shows_only_the_count(self):
-        self.assertIn('\n그 밖에 2건', tasks.mail_text(self.report('그 밖에 2건: [2] [5]')))
-        self.assertNotIn('[5]', tasks.mail_text(self.report('그 밖에 2건: [2] [5]')))
+        self.assertIn('\n그 밖에 2건', daily_report.mail_text(self.report('그 밖에 2건: [2] [5]')))
+        self.assertNotIn('[5]', daily_report.mail_text(self.report('그 밖에 2건: [2] [5]')))
 
     def test_full_rows_carry_section_dates_and_address(self):
-        rows = tasks.full_rows(self.report('그 밖에 1건: [5]'), self.sources())
+        rows = daily_report.full_rows(self.report('그 밖에 1건: [5]'), self.sources())
         self.assertEqual([row[:5] for row in rows], [['지금 신청할 수 있는 공고', '공고1', '전국', '2026-11-20', '2026-12-20'],
                                                      ['지금 신청할 수 있는 공고', '공고5', '강원', '2026-11-28', '2026-12-28']])
         self.assertEqual(rows[1][-1], url_of(5))
-        self.assertEqual(len(rows[0]), len(tasks.REST_COLUMNS))
+        self.assertEqual(len(rows[0]), len(daily_report.REST_COLUMNS))
 
     def test_notices_not_open_yet_move_from_open_now_to_upcoming(self):
         answer = '\n'.join(['지금 신청 가능 2건', '', '**지금 신청할 수 있는 공고**', self.TABLE, self.ROW.format(title='공고1', n=1),
                             self.ROW.format(title='공고4', n=4), '', '**챙길 일**', '없음'])
-        moved = tasks.move_upcoming(answer, self.sources(), DAY)
+        moved = daily_report.move_upcoming(answer, self.sources(), DAY)
         self.assertTrue(moved.startswith('지금 신청 가능 1건'))
         before, _, after = moved.partition('**접수 예정**')
         self.assertIn('공고1 [1]', before)
@@ -696,10 +696,10 @@ class RestAndFullListTests(unittest.TestCase):
         self.assertIn('공고4 [4]', after.partition('**챙길 일**')[0])
         self.assertEqual(tasks.tally(moved), {'접수 중': 1, '예정': 1})
         only = answer.replace(self.ROW.format(title='공고1', n=1) + '\n', '')
-        self.assertIn('**지금 신청할 수 있는 공고**\n없음', tasks.move_upcoming(only, self.sources(), DAY))
+        self.assertIn('**지금 신청할 수 있는 공고**\n없음', daily_report.move_upcoming(only, self.sources(), DAY))
 
     def test_sections_are_recognised(self):
-        self.assertEqual([tasks.section_key(title) for title, in [('대화에서 찾던 공고',), ('접수 예정',), ('이번 주 마감',), ('새 공고',),
+        self.assertEqual([tables.section_key(title) for title, in [('대화에서 찾던 공고',), ('접수 예정',), ('이번 주 마감',), ('새 공고',),
                                                                     ('지금 신청할 수 있는 공고',), ('챙길 일',)]],
                          ['대화', '예정', '마감', '새 공고', '접수 중', ''])
 
@@ -731,13 +731,13 @@ class RestAndFullListTests(unittest.TestCase):
                  '| 공고1 [1] | 전국 | 2026-12-20 | 가능 — 충족 | 11-20 \'드론\' 질문 |\n| 공고2 [2] | 전국 | 2026-12-24 | 가능 — 충족 | 11-28 \'의료 AI\' 질문 |\n'
                  '| 공고5 [5] | 전국 | 2026-12-28 | 가능 — 충족 |  |')
         recent = {'questions': [{'day': '11-28', 'question': '의료 AI?'}], 'notices': [{'n': 1, 'title': '공고1', 'day': '11-27'}]}
-        rows = [line for line in tasks.check_reasons(table, self.sources(), recent).split('\n') if line.startswith('| 공고')][1:]
-        self.assertEqual([tasks._cells(row)[-1] for row in rows], ['11-27 대화 답에 실린 공고', "11-28 '의료 AI' 질문", ''])
+        rows = [line for line in daily_report.check_reasons(table, self.sources(), recent).split('\n') if line.startswith('| 공고')][1:]
+        self.assertEqual([tables.cells(row)[-1] for row in rows], ['11-27 대화 답에 실린 공고', "11-28 '의료 AI' 질문", ''])
 
     def test_money_items_with_chinese_characters_not_in_the_notice_are_dropped(self):
         backing = '제품고도화 10,000천원 이내/건(기업부담금 10%) 사업화연계 직접지원/건(기업부담금 없음)'
         cell = '제품고도화 10,000천원 이내/건(기업부담금 10%) · 사업화연계是直接지원/건(기업부담금 없음)'
-        self.assertEqual(tasks.checked_money(cell, backing, whole=True), '제품고도화 10,000천원 이내/건(기업부담금 10%)')
+        self.assertEqual(daily_money.checked_money(cell, backing, whole=True), '제품고도화 10,000천원 이내/건(기업부담금 10%)')
 
 
 class RemainingErrorsTests(unittest.TestCase):
@@ -761,13 +761,13 @@ class RemainingErrorsTests(unittest.TestCase):
         report = '\n'.join(['새 공고 2건 · 접수 예정 1건', '', '**새 공고**', '', tasks.NOTICE_HEADER, self.RULE,
                             self.row('가[1]', '가능 — 전국'), self.row('나[2]', '**불가** — 창원 소재만'),
                             '', '**접수 예정**', '', tasks.NOTICE_HEADER, self.RULE, self.row('다[3]', '불가 — 로봇기업 대상')])
-        fixed = tasks.drop_impossible(report)
+        fixed = daily_report.drop_impossible(report)
         self.assertNotIn('나[2]', fixed)
         self.assertNotIn('다[3]', fixed)
         self.assertIn('가[1]', fixed)
         self.assertTrue(fixed.startswith('새 공고 1건 · 접수 예정 0건'))
         self.assertIn('**접수 예정**\n\n없음', fixed)
-        self.assertEqual(tasks.drop_impossible(report.replace('불가', '확인 필요')), report.replace('불가', '확인 필요'))
+        self.assertEqual(daily_report.drop_impossible(report.replace('불가', '확인 필요')), report.replace('불가', '확인 필요'))
 
     def test_impossible_on_facts_the_profile_cannot_hold_becomes_check_needed(self):
         company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05',
@@ -778,7 +778,7 @@ class RemainingErrorsTests(unittest.TestCase):
                            '| 창원 소재 기업 | 불가 — 창원 관내 본사 없음, 소재지 대구 |',
                            '| 로봇기업 | 불가 — 로봇기업 대상, 주력 제품이 로봇 분야가 아님 |',
                            '| 제조업 | 불가 — 상시근로자 미입력 |'])
-        fixed = interests.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')
+        fixed = judgements.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')
         self.assertTrue(fixed[2].endswith('| 확인 필요 — 의료기기 허가 보유 여부 |'))
         self.assertTrue(fixed[3].endswith('| 확인 필요 — 공공기관 납품 실적 보유 여부 |'))
         self.assertIn('| 불가 — 창원', fixed[4])
@@ -800,16 +800,16 @@ class StaleCertTests(unittest.TestCase):
                                            'industry': '정보통신업(SW)', 'product': 'AI 기반 의료영상 분석 SW', 'certs': ['벤처기업']}, strict=False)
         written = '확인 필요 — 주관기업은 기업부설연구소 보유 법인사업자, 보유 여부 미입력'
         table = f'| 신청 자격 | 내 조건 |\n|---|---|\n| 기업부설연구소 보유 법인 | {written} |'
-        coded = interests.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[-2].strip()
+        coded = judgements.fix_judgements(table, ['employees', 'revenue', 'leader'], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[-2].strip()
         self.assertEqual(coded, '확인 필요 — 인증·보유(벤처기업) 대조')
-        self.assertEqual(tasks.enrich_reason(written, coded), '확인 필요 — 주관기업은 기업부설연구소 보유 법인사업자, 인증·보유(벤처기업) 대조')
+        self.assertEqual(daily_report.enrich_reason(written, coded), '확인 필요 — 주관기업은 기업부설연구소 보유 법인사업자, 인증·보유(벤처기업) 대조')
 
 
 class AgeAndPlaceTests(unittest.TestCase):
     def test_impossible_for_region_is_kept_even_when_age_is_met(self):
         company = interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업', 'founded': '2021-05'}, strict=False)
         table = '| 공고명 | 내 조건 |\n|---|---|\n| 가 | 불가 — 창원 소재·창업 7년 이내 기업만, 대구 소재 |\n| 나 | 불가 — 창업 3년 이내 기업만 |'
-        fixed = interests.fix_judgements(table, ['leader'], company, date(2026, 12, 9))[0].split('\n')
+        fixed = judgements.fix_judgements(table, ['leader'], company, date(2026, 12, 9))[0].split('\n')
         self.assertIn('| 불가 — 창원 소재', fixed[2])
         self.assertTrue(fixed[3].endswith('| 불가 — 창업 3년 이내 기업만 |'))          # 업력 5년 7개월: 불가가 맞다
 
@@ -820,14 +820,14 @@ class RecountTotalTests(unittest.TestCase):
         row = lambda name, verdict: f'| {name} | 전국 | 2026-12-31 | 내용. | 공고문 확인 | 공고문 확인 | {verdict} |'
         report = '\n'.join(['새 공고 2건 · 접수 예정 1건, 표에 총 3건.', '', '**새 공고**', '', tasks.NOTICE_HEADER, rule, row('가[1]', '가능 — 전국'),
                             row('나[2]', '불가 — 창원 소재만'), '', '**접수 예정**', '', tasks.NOTICE_HEADER, rule, row('다[3]', '가능 — 전국')])
-        self.assertTrue(tasks.drop_impossible(report).startswith('새 공고 1건 · 접수 예정 1건, 표에 총 2건.'))
+        self.assertTrue(daily_report.drop_impossible(report).startswith('새 공고 1건 · 접수 예정 1건, 표에 총 2건.'))
 
 
 class UnfieldTests(unittest.TestCase):
     def test_missing_input_is_only_claimed_for_profile_fields(self):
         cell = '확인 필요 — 제조·연구개발 중소기업만 지원, 의료기기 품목허가 보유 여부 미입력'
         table = f'| 공고명 | 내 조건 |\n|---|---|\n| 가 | {cell} |\n| 나 | 확인 필요 — 제조업만, 업종 해당 여부 미입력 |'
-        fixed = interests.fix_judgements(table, ['industry'], {'applicant': '법인 중소기업'}, date(2026, 12, 9))[0].split('\n')
+        fixed = judgements.fix_judgements(table, ['industry'], {'applicant': '법인 중소기업'}, date(2026, 12, 9))[0].split('\n')
         self.assertTrue(fixed[2].endswith('의료기기 품목허가 보유 여부 미확인 |'))
         self.assertIn('업종', fixed[3])
         self.assertIn('미입력', fixed[3])
@@ -864,7 +864,7 @@ class ReviewVerdictTests(unittest.TestCase):
     def verdict(self, cell):
         company = interests.clean_company(self.COMPANY, strict=False)
         table = f'| 신청 자격 | 내 조건 |\n|---|---|\n| 임상시험 실시기관 | {cell} |'
-        return interests.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
+        return judgements.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
 
     def test_applicant_kind_mismatch_stays_impossible(self):
         self.assertEqual(self.verdict('불가 — 임상시험 실시기관(병원)만 신청 가능, 기업은 해당 없음'), '불가 — 임상시험 실시기관(병원)만 신청 가능, 기업은 해당 없음')
@@ -873,7 +873,7 @@ class ReviewVerdictTests(unittest.TestCase):
     def test_missing_input_stays_for_profile_fields(self):
         for cell in ('확인 필요 — 중소기업 여부 미입력', '확인 필요 — 창업 7년 이내 여부 미입력', '확인 필요 — 청년 대표 여부 미입력',
                      '확인 필요 — 제조업 해당 여부 미입력', '확인 필요 — 강원 소재 여부 미입력'):
-            self.assertEqual(interests._unfield(cell), cell)
+            self.assertEqual(judgements._unfield(cell), cell)
 
     def test_deadline_after_started_words_is_not_a_start_date(self):
         today = date(2026, 12, 9)
@@ -899,22 +899,22 @@ class ReviewReportTests(unittest.TestCase):
         text = '\n'.join(['새 공고 1건 · 지금 신청할 수 있는 공고 2건', '', '**새 공고**', '', '| 공고명 | 마감 |', '|---|---|', '| 가 [1] | 12-20 |', '',
                           '**지금 신청할 수 있는 공고**', '', '| 공고명 | 마감 |', '|---|---|', '| 나 [2] | 12-30 |', '',
                           '**접수 예정**', '', '| 공고명 | 마감 |', '|---|---|', '| 다 [3] | 1-30 |'])
-        self.assertEqual(tasks._refresh_summary(text).split('\n')[0], '새 공고 1건 · 지금 신청할 수 있는 공고 1건 · 접수 예정 1건')
+        self.assertEqual(daily_report.refresh_summary(text).split('\n')[0], '새 공고 1건 · 지금 신청할 수 있는 공고 1건 · 접수 예정 1건')
 
     def test_reason_dates_ignore_version_numbers_and_dash_is_empty(self):
-        self.assertEqual(tasks._MONTH_DAY.findall("12-03 'AI 바우처 3.0' 질문"), [('12', '03', '', '')])
+        self.assertEqual(daily_report._MONTH_DAY.findall("12-03 'AI 바우처 3.0' 질문"), [('12', '03', '', '')])
 
 
 class UnfieldClauseTests(unittest.TestCase):
     def test_earlier_clause_does_not_decide_the_field(self):
         cell = '확인 필요 — 제조·개발 중소기업만 대상, 국내 소재 법인은 충족하나 의료기기 품목허가 보유 여부 미입력'
-        self.assertEqual(interests._unfield(cell), cell[:-3] + '미확인')
+        self.assertEqual(judgements._unfield(cell), cell[:-3] + '미확인')
 
     def test_growth_rates_are_not_profile_fields(self):
-        self.assertEqual(interests._unfield('확인 필요 — 성장성(매출·고용 증가율) 미입력'), '확인 필요 — 성장성(매출·고용 증가율) 미확인')
+        self.assertEqual(judgements._unfield('확인 필요 — 성장성(매출·고용 증가율) 미입력'), '확인 필요 — 성장성(매출·고용 증가율) 미확인')
         company = interests.clean_company({'applicant': '법인 중소기업', 'revenue': 3.5}, strict=False)
         table = '| 신청 자격 | 내 조건 |\n|---|---|\n| 매출 연평균 증가율 5% 이상 | 확인 필요 — 최근 3년 매출 연평균 증가율 5% 이상 여부 미입력 |'
-        cell = interests.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
+        cell = judgements.fix_judgements(table, [], company, date(2026, 12, 9))[0].split('\n')[2].split('|')[2].strip()
         self.assertEqual(cell, '확인 필요 — 최근 3년 매출 연평균 증가율 5% 이상 여부 미확인')
 
 

@@ -2,6 +2,7 @@
 import asyncio
 import io
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ from openpyxl import load_workbook
 
 from starlette.testclient import TestClient
 
-from chat import agent, auth, docs, files, storage, tlscert, web
+from chat import agent, auth, brief, docs, files, mailer, storage, tlscert, web
 from chat.llm import LlmError
 from chat.settings import Agent, Llm, Settings, Web
 
@@ -271,6 +272,29 @@ class WebTests(unittest.TestCase):
         self.assertEqual(kim.post('/api/conditions', json={'region': 'x', 'nationwide': False, 'period': {'kind': '1m'}}, headers=API).json()['conditions']['region'], [])
         self.app = web.create_app(self.settings, self.users, runner=self.runner, throttle=self.throttle)      # 서버를 다시 띄워도 남아 있다
         self.assertEqual(self.client('kim').get('/api/me').json()['conditions']['period']['kind'], '1m')
+
+    # 로그인하지 않고도 열리는 주소. 여기에 없는 주소는 모두 로그인부터 확인해야 한다(새 주소를 더하면 아래 시험이 저절로 본다)
+    OPEN = {'/static/{name}', '/login', '/logout', '/signup', '/api/signup', '/reset', '/api/reset', '/api/passkey'}
+
+    def test_every_address_checks_the_login_and_every_write_checks_where_it_came_from(self):
+        guest, kim = self.client(), self.client('kim')
+        checked = 0
+        for route in self.app.routes:
+            if route.path in self.OPEN:
+                continue
+            path = re.sub(r'\{\w+\}', '1', route.path)
+            for method in sorted(route.methods - {'HEAD'}):
+                with self.subTest(f'{method} {route.path}'):
+                    refused = guest.request(method, path, headers=API)
+                    if route.path.startswith('/api/'):
+                        self.assertEqual(refused.status_code, 401)
+                    else:                                                     # 화면은 로그인으로 보낸다. 없는 주소라고 할 수는 있다(404)
+                        self.assertTrue(refused.status_code == 404 or refused.headers['location'].startswith('/login'), refused.status_code)
+                    if method != 'GET':                                       # 쓰는 요청: 다른 사이트에서 온 것과 전용 머리글이 없는 것은 받지 않는다
+                        for headers in ({**API, 'origin': 'http://evil.example'}, ORIGIN):
+                            self.assertEqual(kim.request(method, path, headers=headers).status_code, 403)
+                    checked += 1
+        self.assertGreater(checked, 25)
 
     def test_everything_but_login_needs_a_session(self):
         client = self.client()
@@ -635,10 +659,10 @@ class WebTests(unittest.TestCase):
         self.assertEqual(database.stat().st_mode & 0o777, 0o600)                     # 대화 파일은 서버 계정만 읽는다
 
         # 서버를 다시 띄운 것처럼 앱을 새로 만든다. 로그인해 둔 브라우저는 그대로 쓸 수 있다(세션도 파일에 남는다)
-        cookie = kim.cookies.get(web.COOKIE)
+        cookie = kim.cookies.get(web.guard.COOKIE)
         self.app = web.create_app(self.settings, self.users, runner=lambda *args: None, throttle=self.throttle)
         kim = self.client()
-        kim.cookies.set(web.COOKIE, cookie)
+        kim.cookies.set(web.guard.COOKIE, cookie)
         self.assertEqual(kim.get('/api/me').json()['name'], 'kim')
         self.assertEqual(self.client().get('/api/me').status_code, 401)
         self.assertEqual([(item['id'], item['title']) for item in kim.get('/api/conversations').json()['conversations']], [(first, '양자 과제 정리')])
@@ -664,8 +688,8 @@ class WebTests(unittest.TestCase):
             async def interests(llm, questions, previous, limit, muted=()):
                 self.asked.append((questions, list(muted)))
                 return self.topics
-            for module, name, fake in ((web.brief, 'interests', interests),
-                                       (web.mailer, 'send', lambda mail, to, subject, page, plain, **more: self.sent.append((to, subject, page, plain)))):
+            for module, name, fake in ((brief, 'interests', interests),
+                                       (mailer, 'send', lambda mail, to, subject, page, plain, **more: self.sent.append((to, subject, page, plain)))):
                 self.addCleanup(setattr, module, name, getattr(module, name))
                 setattr(module, name, fake)
         self.app = web.create_app(settings, self.users, runner=self.runner, throttle=self.throttle)
@@ -711,7 +735,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(lee.post('/api/assistant', json={'id': task['id'], 'action': 'delete'}, headers=API).status_code, 404)      # 남의 일
         self.assertEqual(lee.post('/api/assistant', json={'id': mine['tasks'][0]['id'], 'action': 'delete'}, headers=API).json()['tasks'], [])
         # 정해진 요일·시각에 해서 에이전트 대화에 올리고 메일로도 보낸다(2026-11-19 는 목요일)
-        tick = lambda moment: asyncio.run(app.state.task_tick(datetime.fromisoformat(moment)))
+        tick = lambda moment: asyncio.run(web.jobs.task_tick(app.state.site, datetime.fromisoformat(moment)))
         self.make, self.found, self.answer = None, {'total': 1, 'items': [{'title': '강원 드론 실증 지원', 'url': 'https://www.bizinfo.go.kr/a?id=1'}]}, '새 공고가 있습니다[1].'
         before = len(kim.get('/api/conversations/' + desk).json()['messages'])
         self.assertEqual((tick('2026-11-18T10:00'), tick('2026-11-19T09:29'), tick('2026-11-19T09:31')), ([], [], [('kim', '강원 드론')]))
@@ -740,7 +764,7 @@ class WebTests(unittest.TestCase):
         last = kim.get('/api/assistant').json()['tasks'][0]['last']
         self.assertEqual((last['status'], last['note'], len(kim.get('/api/conversations/' + desk).json()['messages'])), ('error', '모델 서버가 답하지 않았습니다', before + 4))
         self.error = None
-        asyncio.run(app.state.run_task('kim', task['id'], '2026-12-03', force=True))
+        asyncio.run(web.taskrun.run_task(app.state.site, 'kim', task['id'], '2026-12-03', force=True))
         self.assertEqual(len(kim.get('/api/conversations/' + desk).json()['messages']), before + 6)
         act = lambda action, headers=API: kim.post('/api/assistant', json={'id': task['id'], 'action': action}, headers=headers)
         self.assertEqual((act('pause', headers=ORIGIN).status_code, act('nonsense').status_code, act('pause').json()['tasks'][0]['paused'], tick('2026-12-07T09:31')), (403, 404, True, []))
@@ -782,11 +806,11 @@ class WebTests(unittest.TestCase):
         self.make = None
         first, second = kim.get('/api/assistant').json()['tasks']
         # 오늘: 아직 한 것이 없으면 예정만 보인다
-        seen = lambda moment: app.state.today_of('kim', datetime.fromisoformat(moment))
+        seen = lambda moment: web.jobs.today_of(app.state.site, 'kim', datetime.fromisoformat(moment))
         early = seen('2026-11-19T08:00')
         self.assertEqual((early['cards'], early['upcoming'], early['quiet'], early['errors']),
                          ([], [{'title': '스마트공장', 'time': '09:00'}, {'title': '양자 과제', 'time': '18:00'}], [], []))
-        tick = lambda moment: asyncio.run(app.state.task_tick(datetime.fromisoformat(moment)))
+        tick = lambda moment: asyncio.run(web.jobs.task_tick(app.state.site, datetime.fromisoformat(moment)))
         self.found = {'total': 1, 'items': [{'title': '화성 스마트공장 구축 지원', 'url': 'https://www.bizinfo.go.kr/a?id=7'}]}
         self.answer = '**스마트공장 — 새 공고 1건**\n\n- 화성 스마트공장 구축 지원이 11월 30일에 마감됩니다[1].\n\n| 공고 | 마감 |\n|---|---|\n| 화성 스마트공장 구축 지원 | 11-30 |'
         self.assertEqual(tick('2026-11-19T09:05'), [('kim', '스마트공장')])
@@ -825,7 +849,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual([(task['title'], task['when'], task['mail'], task['notify']) for task in moved], [('아침 브리핑', '매일 07:00', True, 'always')])     # 예전 브리핑의 주제가 일 하나로
         self.assertTrue('드론의 농업 활용' in moved[0]['what'] and '경기도' in moved[0]['what'])
         self.assertEqual(database.tasks('kim')[0]['last_ok'], '2026-11-18')
-        tick = lambda moment: asyncio.run(app.state.task_tick(datetime.fromisoformat(moment)))
+        tick = lambda moment: asyncio.run(web.jobs.task_tick(app.state.site, datetime.fromisoformat(moment)))
         self.answer = '새 소식 없음'
         self.assertEqual(tick('2026-11-19T08:00'), [])                                # 자료 갱신 시각보다 이르게 잡은 일은 그 시각에 맞춘다
         status.write_text(json.dumps({'started': '2026-11-19T09:00:01', 'finished': ''}))
@@ -894,8 +918,8 @@ class WebTests(unittest.TestCase):
             self.settings, signup=Signup(enabled=True, admin='kim', **options), briefing=Briefing(app_url='https://rnd.test'),
             mail=Mail(username='bot@gmail.com', password='app-password'), users=({'name': 'kim', 'email': 'kim@example.org'}, {'name': 'lee'}))
         self.sent, self.attached = [], []
-        self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
+        self.addCleanup(setattr, mailer, 'send', mailer.send)
+        mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.restart()
 
     def apply(self, client, name, email, password):
@@ -960,10 +984,10 @@ class WebTests(unittest.TestCase):
         self.assertEqual(park.get('/api/me').json()['name'], '박연구')
         self.assertEqual(self.client().post('/login', data={'username': '박연구', 'password': 'wrong'}, headers=ORIGIN).headers['location'], '/login?error=1')
         # 서버를 다시 띄워도 등록된 계정과 그 로그인은 그대로다
-        cookie = park.cookies.get(web.COOKIE)
+        cookie = park.cookies.get(web.guard.COOKIE)
         self.restart()
         park = self.client()
-        park.cookies.set(web.COOKIE, cookie)
+        park.cookies.set(web.guard.COOKIE, cookie)
         self.assertEqual(park.get('/api/me').json()['name'], '박연구')
         self.client('박연구', 'correct horse')
         # 거절하면 신청이 사라지고, 등록된 계정을 지우면 로그인과 남긴 것이 함께 사라진다
@@ -990,8 +1014,8 @@ class WebTests(unittest.TestCase):
         settings = Settings.load(config)
         self.assertEqual((settings.config, settings.signup.notify), (str(config), 'boss@example.org'))
         self.sent, self.attached = [], []
-        self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
+        self.addCleanup(setattr, mailer, 'send', mailer.send)
+        mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.app = web.create_app(settings, auth.Users(list(settings.users)), runner=lambda *args: None, throttle=self.throttle)
         guest = self.client()
         for name in ('박연구', 'choi'):
@@ -1052,7 +1076,7 @@ class WebTests(unittest.TestCase):
         late = ask({'username': 'choi', 'code': code})                                     # 다섯 번 틀리면 맞는 코드도 받지 않는다
         self.assertEqual((late.status_code, late.json().get('expired'), storage.Database(Path(self.data) / 'chat.sqlite3').accounts(), len(self.sent)), (400, True, [], 1))
         # 있는 아이디인지 거듭 물어보는 것도 접속 주소별로 묶는다
-        answers = [ask({'username': 'kim', 'email': 'x@example.org', 'password': 'long enough'}).status_code for _ in range(web.SIGNUP_TRIES)]
+        answers = [ask({'username': 'kim', 'email': 'x@example.org', 'password': 'long enough'}).status_code for _ in range(web.signup.SIGNUP_TRIES)]
         self.assertEqual((answers[0], answers[-1]), (409, 429))
 
     def test_forwarded_addresses_are_trusted_only_from_the_tunnel_and_ipv6_is_limited_by_network(self):
@@ -1076,13 +1100,13 @@ class WebTests(unittest.TestCase):
         files = client.post('/login', data={'username': 'kim', 'password': PASSWORD}, files={'upload': ('a.bin', b'0' * 100)}, headers=ORIGIN)
         self.assertEqual((big.status_code, files.status_code, 'set-cookie' in files.headers), (413, 413, False))
         calls = []
-        real = web.asyncio.to_thread
+        real = asyncio.to_thread
 
         async def traced(function, *args, **kwargs):
             calls.append(function)
             return await real(function, *args, **kwargs)
-        self.addCleanup(setattr, web.asyncio, 'to_thread', real)
-        web.asyncio.to_thread = traced
+        self.addCleanup(setattr, asyncio, 'to_thread', real)
+        asyncio.to_thread = traced
         self.assertEqual((client.post('/login', data={'username': 'kim', 'password': PASSWORD}, headers=ORIGIN).headers['location'], len(calls)), ('/', 1))
 
     def test_signup_requests_are_limited(self):
@@ -1127,7 +1151,6 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client().get('/api/status').status_code, 401)
 
     def test_brief_helpers_pick_recent_questions_and_survive_a_bad_model_reply(self):
-        from chat import brief, mailer
         from chat.settings import Mail
         now = 1_800_000_000.0
         items = [{'updated': now - 86400, 'messages': [{'role': 'user', 'content': ' 드론   공고 '}, {'role': 'assistant', 'content': '답'}]},

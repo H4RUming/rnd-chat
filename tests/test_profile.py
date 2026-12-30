@@ -5,7 +5,7 @@ import unittest
 from datetime import date
 from types import SimpleNamespace
 
-from chat import agent, cards, conditions, interests, matching, tasks, tools
+from chat import agent, cards, conditions, interests, judgements, matching, tasks, tools
 from test_agent import FakeHub, ScriptedLlm, call
 from test_agent_main import API, ORIGIN, PASSWORD, AgentMainTests
 
@@ -94,21 +94,21 @@ class JudgementTests(unittest.TestCase):
 
     def test_possible_is_not_kept_when_a_deciding_fact_is_missing(self):
         gaps = interests.gaps(interests.clean_company({'region': '강원', 'applicant': '법인 중소기업', 'founded': '2022-03'}, today=TODAY))
-        fixed, count = interests.fix_judgements(self.TABLE, gaps)
+        fixed, count = judgements.fix_judgements(self.TABLE, gaps)
         rows = [line for line in fixed.split('\n') if line.startswith('| ') and '사업' in line]
         self.assertEqual(count, 1)
         self.assertTrue(rows[0].endswith('| 확인 필요 — 최근 매출 미입력 |'), rows[0])     # 매출 조건인데 매출을 모른다
         self.assertIn('**가능** — 업력 4년', rows[1])                                      # 업력은 안다
         self.assertIn('불가 — 대기업 전용', rows[2])                                       # 불가·확인 필요는 건드리지 않는다
         self.assertIn('확인 필요 — 인증', rows[3])
-        self.assertEqual(interests.fix_judgements(self.TABLE, None), (self.TABLE, 0))     # 내 정보를 모르는 실행은 그대로
+        self.assertEqual(judgements.fix_judgements(self.TABLE, None), (self.TABLE, 0))     # 내 정보를 모르는 실행은 그대로
         unknown = interests.gaps(interests.EMPTY)
-        fixed, count = interests.fix_judgements(self.TABLE, unknown)
+        fixed, count = judgements.fix_judgements(self.TABLE, unknown)
         self.assertEqual(count, 2)
         self.assertIn('| 확인 필요 — 소재지·기업 형태·최근 매출 미입력 |', fixed)
         self.assertIn('| 확인 필요 — 설립일 미입력 |', fixed)
         plain = '| 공고명 | 마감 |\n|---|---|\n| 가능성 있는 사업 | 가능 |'                 # "내 정보" 칸이 없는 표는 건드리지 않는다
-        self.assertEqual(interests.fix_judgements(plain, unknown), (plain, 0))
+        self.assertEqual(judgements.fix_judgements(plain, unknown), (plain, 0))
 
     def test_age_conditions_are_checked_against_the_founding_date(self):
         self.assertTrue(interests.age_check('창업 7년 미만 기술창업기업', '2022-03', TODAY))
@@ -122,7 +122,7 @@ class JudgementTests(unittest.TestCase):
                  '| 세종 실증[21] | 창업 7년 미만 기술창업기업 | 불가 — 창업 7년 미만(업력 4년 9개월) |\n'
                  '| 초기 지원[22] | 창업 3년 이내 기업 | 가능 — 중소기업 |\n'
                  '| 대구 지원[23] | 대구 소재, 창업 7년 이내 | 불가 — 대구 소재 |')
-        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        fixed, count = judgements.fix_judgements(table, interests.gaps(company), company, TODAY)
         self.assertEqual(count, 2)
         self.assertIn('| 확인 필요 — 업력 조건은 충족(업력 4년 9개월), 다른 자격 확인 |', fixed)
         self.assertIn('| 확인 필요 — 업력 조건 확인(업력 4년 9개월) |', fixed)
@@ -154,9 +154,9 @@ class JudgementTests(unittest.TestCase):
         table = ('3건입니다.\n\n| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n'
                  '| A[1] | 제조업 | 확인 필요 — 업종 미입력 |\n| B[2] | 정보통신업 | 확인 필요 — 업종·최근 매출 미입력 |\n'
                  '| C[3] | 제조기업 | 확인 필요 — 업종 미입력 |\n| D[4] | 강원 | 가능 — 강원 소재 |')
-        self.assertEqual(interests.common_gap(table, ['industry', 'revenue']), ('업종', 3))
-        self.assertIsNone(interests.common_gap(table, ['revenue']))                       # 내 정보에 있는 항목이면 세지 않는다
-        self.assertIsNone(interests.common_gap(table, None))
+        self.assertEqual(judgements.common_gap(table, ['industry', 'revenue']), ('업종', 3))
+        self.assertIsNone(judgements.common_gap(table, ['revenue']))                       # 내 정보에 있는 항목이면 세지 않는다
+        self.assertIsNone(judgements.common_gap(table, None))
         hub = FakeHub({'ask_user': None})
 
         def ask(question):
@@ -269,7 +269,7 @@ class MatchingTests(unittest.TestCase):
 | G | 대구 소재 청년창업기업, 창업 7년 이내 | 불가 — 대구 소재(창업 7년 이내 충족) |
 | H | 제조 중소기업, 충청권 소재 가점 | 불가 — 충청권 소재 우대(강원 소재) |
 | I | 경북 소재 기업 | 불가 — 경북 소재 기업 대상 |"""
-        fixed, count = interests.fix_judgements(table, missing, self.COMPANY, TODAY)
+        fixed, count = judgements.fix_judgements(table, missing, self.COMPANY, TODAY)
         rows = [line for line in fixed.split('\n')[2:]]
         self.assertEqual(count, 5)
         self.assertTrue(rows[0].endswith('| 확인 필요 — 업종 확인 · 소재지 충족(춘천) |'), rows[0])      # 아는 소재지는 미루지 않는다
@@ -404,7 +404,7 @@ class ProfileWebTests(unittest.TestCase):
         company = interests.clean_company({'region': '강원', 'industry': '소프트웨어 개발', 'employees': 12}, today=TODAY)
         table = ('| 공고명 | 신청 자격 | 내 정보 기준 |\n|---|---|---|\n'
                  '| A[1] | 제조업·정보통신업 | 확인 필요 — 업종 미입력 |\n| B[2] | 20인 이상, 매출 | 확인 필요 — 상시근로자·매출 미입력 |')
-        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        fixed, count = judgements.fix_judgements(table, interests.gaps(company), company, TODAY)
         self.assertEqual(count, 2)
         self.assertIn('| 확인 필요 — 업종(소프트웨어 개발) 대조 |', fixed)
         self.assertIn('| 확인 필요 — 상시근로자 수(12명) 대조, 최근 매출 미입력 |', fixed)
@@ -536,7 +536,7 @@ class SizeTests(unittest.TestCase):
                  '| B[2] | 상시근로자 5인 이상 | 가능 — 중소기업 |\n'
                  '| C[3] | 매출액 3억 원 이상 | 가능 — 중소기업 |\n'
                  '| D[4] | 상시근로자 10인 미만 | 확인 필요 — 상시근로자 수 확인 |')
-        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        fixed, count = judgements.fix_judgements(table, interests.gaps(company), company, TODAY)
         rows = fixed.split('\n')[2:]
         self.assertTrue(rows[0].endswith('| 확인 필요 — 상시근로자 수(3명) 대조 |'), rows[0])
         self.assertTrue(rows[1].endswith('| 확인 필요 — 상시근로자 어긋남(3명, 5인 이상) |'), rows[1])        # 어긋나면 가능을 낮춘다
@@ -576,13 +576,13 @@ class SizeTests(unittest.TestCase):
                  '| B[2] | 슬립테크 기업 | 가능 — 중소기업 |\n'
                  '| C[3] | 강원 소재 중소기업, AI 도입 수요기업 | 가능 — 강원 소재 |\n'
                  '| D[4] | 창업 7년 이내 창업기업 | 가능 — 중소기업 |')
-        fixed, count = interests.fix_judgements(table, interests.gaps(company), company, TODAY)
+        fixed, count = judgements.fix_judgements(table, interests.gaps(company), company, TODAY)
         rows = fixed.split('\n')[2:]
         self.assertEqual(count, 2)
         self.assertTrue(rows[0].endswith('| 확인 필요 — 주력 제품·기술 미입력 |') and rows[1].endswith('| 확인 필요 — 주력 제품·기술 미입력 |'), fixed)
         self.assertTrue(rows[2].endswith('| 가능 — 강원 소재 |') and rows[3].endswith('| 가능 — 중소기업 |'))      # 도입 수요·창업 단계는 제품 조건이 아니다
         known = {**company, 'product': '수면무호흡 진단 의료기기'}
-        self.assertEqual(interests.fix_judgements(table, interests.gaps(known), known, TODAY)[1], 0)      # 주력 제품·기술을 알면 모델의 판정을 둔다
+        self.assertEqual(judgements.fix_judgements(table, interests.gaps(known), known, TODAY)[1], 0)      # 주력 제품·기술을 알면 모델의 판정을 둔다
 
     def test_questionnaire_shows_until_done_or_later_and_only_for_sparse_companies(self):
         self.assertTrue(interests.needs_questionnaire({}))                                # 새 계정
@@ -745,7 +745,7 @@ class RelaxKeepsSentenceTests(unittest.TestCase):
 
     def fixed(self, requirement, cell):
         table = f'| 공고명 | 신청 자격 | 내 조건 |\n|---|---|---|\n| A[1] | {requirement} | {cell} |'
-        return interests.fix_judgements(table, interests.gaps(self.COMPANY), self.COMPANY, TODAY)[0].split('\n')[2]
+        return judgements.fix_judgements(table, interests.gaps(self.COMPANY), self.COMPANY, TODAY)[0].split('\n')[2]
 
     def test_a_reason_about_other_conditions_is_kept_whole(self):
         for requirement, cell in (

@@ -3,7 +3,7 @@ import asyncio
 import json
 import unittest
 
-from chat import localtools, sources, tasks
+from chat import daily_iris, daily_money, localtools, sources, tables, tasks
 from chat.tools import Hub, ToolResult, iris_merge
 
 
@@ -67,9 +67,9 @@ class IrisTests(unittest.TestCase):
         self.assertEqual(hub.calls[-1], ('read_history_document', {'notice_id': 'IRIS_025137', 'document_id': 'F1'}))
 
     def test_notice_ids(self):
-        self.assertEqual(tasks._PBLN.search('https://www.iris.go.kr/contents/retrieveBsnsAncmView.do?ancmId=025137')[0], 'IRIS_025137')
-        self.assertEqual(tasks._PBLN.findall('IRIS_025137, PBLN_000000000128296'), ['IRIS_025137', 'PBLN_000000000128296'])
-        self.assertIsNone(tasks._PBLN.search('https://example.com/?ancmId=1234'))
+        self.assertEqual(daily_money.NOTICE_IDS.search('https://www.iris.go.kr/contents/retrieveBsnsAncmView.do?ancmId=025137')[0], 'IRIS_025137')
+        self.assertEqual(daily_money.NOTICE_IDS.findall('IRIS_025137, PBLN_000000000128296'), ['IRIS_025137', 'PBLN_000000000128296'])
+        self.assertIsNone(daily_money.NOTICE_IDS.search('https://example.com/?ancmId=1234'))
         self.assertEqual(localtools.notice_id('iris_025137'), 'IRIS_025137')
         self.assertEqual(localtools.notice_id('127876'), 'PBLN_000000000127876')
         self.assertEqual(sources._address({'notice_id': 'IRIS_025137'}), sources.IRIS_NOTICE.format('025137'))
@@ -78,19 +78,19 @@ class IrisTests(unittest.TestCase):
     def test_upcoming_section(self):
         previews = [{'title': 'AI 반도체 사업', 'ministry': '과학기술정보통신부', 'agency': '정보통신기획평가원', 'expected_call': '전년도 12월',
                      'budget_per_project_min_won': 900000000, 'budget_per_project_max_won': 1200000000, 'period': '중기 33~45개월'}]
-        self.assertEqual(tasks.upcoming_lines(previews), ['- AI 반도체 사업 · 과학기술정보통신부/정보통신기획평가원 · 공고 예정 전년도 12월 · '
+        self.assertEqual(daily_iris.upcoming_lines(previews), ['- AI 반도체 사업 · 과학기술정보통신부/정보통신기획평가원 · 공고 예정 전년도 12월 · '
                                                           '과제당 9억~12억 원 · 지원 기간 중기 33~45개월'])
         hub = FakeHub({'upcoming_rnd': {'previews': {'total': 1, 'results': previews}}})
-        section = asyncio.run(tasks.upcoming_section(hub, ['AI', '반도체'], '', '2026-12-11'))
+        section = asyncio.run(daily_iris.upcoming_section(hub, ['AI', '반도체'], '', '2026-12-11'))
         self.assertIn('**곧 공고될 사업**', section)
         self.assertEqual(hub.calls[0][1]['query_text'], 'AI|반도체')
         self.assertEqual(hub.calls[0][1]['posted_from'], '2026-11-27')
-        self.assertEqual(asyncio.run(tasks.upcoming_section(hub, [], '', '2026-12-11')), '')        # 관심 분야가 없으면 싣지 않는다
+        self.assertEqual(asyncio.run(daily_iris.upcoming_section(hub, [], '', '2026-12-11')), '')        # 관심 분야가 없으면 싣지 않는다
         report = '**새 공고**\n\n없음\n\n**챙길 일**\n\n- 서류'
-        placed = tasks.with_upcoming(report, section)
+        placed = daily_iris.with_upcoming(report, section)
         self.assertLess(placed.index('곧 공고될 사업'), placed.index('챙길 일'))
-        self.assertEqual(tasks.section_key('곧 공고될 사업'), '')            # 공고 표 부분으로 읽히지 않는다
-        self.assertTrue(tasks.with_upcoming('**새 공고**\n\n없음', section).endswith('원 · 지원 기간 중기 33~45개월'))
+        self.assertEqual(tables.section_key('곧 공고될 사업'), '')            # 공고 표 부분으로 읽히지 않는다
+        self.assertTrue(daily_iris.with_upcoming('**새 공고**\n\n없음', section).endswith('원 · 지원 기간 중기 33~45개월'))
 
 
     def test_daily_without_any_section_is_sent_back(self):

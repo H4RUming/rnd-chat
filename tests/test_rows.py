@@ -5,7 +5,7 @@ import re
 import unittest
 from types import SimpleNamespace
 
-from chat import interests, rows, tasks
+from chat import daily_report, interests, rows, tasks
 from chat.tools import ToolResult
 
 DAY = '2026-12-09'
@@ -139,7 +139,7 @@ class BuildTests(unittest.TestCase):
     def test_settle_report_assembles_and_then_checks_as_before(self):
         llm = CellLlm({'공고 11': '불가 — 창원 소재 기업만'})
         local = SimpleNamespace(hub=Hub(), profile=lambda: interests.clean_company({'places': [{'region': '대구', 'city': '북구'}], 'applicant': '법인 중소기업'}, strict=False))
-        report = asyncio.run(tasks.settle_report(SELECTION, SOURCES, local, DAY, llm, ['인공지능']))
+        report = asyncio.run(daily_report.settle_report(SELECTION, SOURCES, local, DAY, llm, ['인공지능']))
         self.assertNotIn('공고 11 [11]', report)                                           # 불가는 뺀다
         self.assertTrue(report.startswith('새 공고 9건 · 대화에서 찾던 공고 1건 · 이번 주 마감 1건 · 접수 예정 1건'))
 

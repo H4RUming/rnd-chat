@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import sys
 import tempfile
 import time
 import tomllib
@@ -22,7 +23,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.testclient import TestClient
 
-from chat import accounts, agent, auth, configfile, geo, storage, tasks, web
+from chat import accounts, agent, auth, configfile, geo, mailer, storage, tasks, web
 from chat.settings import Briefing, Mail, Settings
 
 ORIGIN = {'origin': 'http://localhost'}
@@ -65,12 +66,14 @@ def b64(data: bytes) -> str:
 
 
 class Later:
-    """web 모듈이 보는 시각(time.time)만 앞당긴다. 나머지는 진짜 time 모듈 그대로."""
+    """웹 서버의 모듈들(chat.web.*)이 보는 시각(time.time)만 앞당긴다. 나머지는 진짜 time 모듈 그대로."""
 
     def __init__(self, case: unittest.TestCase):
         self.offset = 0.0
-        case.addCleanup(setattr, web, 'time', web.time)
-        web.time = self
+        for name, module in list(sys.modules.items()):
+            if name.startswith('chat.web.') and getattr(module, 'time', None) is time:
+                case.addCleanup(setattr, module, 'time', time)
+                module.time = self
 
     def __getattr__(self, name):
         return getattr(time, name)
@@ -190,8 +193,8 @@ class AccountTests(unittest.TestCase):
         self.config.write_text(CONFIG.format(hash=HASH), encoding='utf-8')
         self.config.chmod(0o600)
         self.sent, self.attached = [], []
-        self.addCleanup(setattr, web.mailer, 'send', web.mailer.send)
-        web.mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
+        self.addCleanup(setattr, mailer, 'send', mailer.send)
+        mailer.send = lambda mail, to, subject, page, plain, **more: (self.sent.append((to, subject, page, plain)), self.attached.append(more.get("attachments") or []))
         self.usage = {}
 
         async def runner(messages, listener, local=None):
@@ -213,7 +216,7 @@ class AccountTests(unittest.TestCase):
     def client(self, user=None, password=None, cookie=None):
         client = TestClient(self.app, base_url='http://localhost', follow_redirects=False)
         if cookie:
-            client.cookies.set(web.COOKIE, cookie)
+            client.cookies.set(web.guard.COOKIE, cookie)
         if user:
             self.assertEqual(self.login(user, password, client), '/')
         return client
@@ -261,7 +264,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(encoding='utf-8'), before)
         self.assertEqual(here.post('/api/account', json={'action': 'password', 'current': PASSWORD, 'password': 'new password 1'}, headers=ORIGIN).status_code, 403)
         changed = self.act(here, action='password', current=PASSWORD, password='new password 1')
-        self.assertEqual((changed.status_code, changed.json()['name'], web.COOKIE in changed.headers.get('set-cookie', '')), (200, 'kim', True))
+        self.assertEqual((changed.status_code, changed.json()['name'], web.guard.COOKIE in changed.headers.get('set-cookie', '')), (200, 'kim', True))
         # 바꾼 사람은 새 로그인으로 그대로 남고, 다른 곳의 로그인은 끊긴다
         self.assertEqual((here.get('/api/me').status_code, there.get('/api/me').status_code), (200, 401))
         stored = self.entry('kim')['password_hash']
@@ -271,7 +274,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(((self.folder / 'config.toml.bak').read_text(encoding='utf-8'), self.config.stat().st_mode & 0o777), (before, 0o600))
         self.assertEqual((self.login('kim'), self.login('kim', 'new password 1')), ('/login?error=1', '/'))
         # 서버를 다시 띄우면 설정 파일의 새 해시를 읽고, 바꾼 사람의 로그인은 이어진다
-        cookie = here.cookies.get(web.COOKIE)
+        cookie = here.cookies.get(web.guard.COOKIE)
         self.start()
         self.assertEqual(self.client(cookie=cookie).get('/api/me').json()['name'], 'kim')
         self.assertEqual((self.login('kim'), self.login('kim', 'new password 1')), ('/login?error=1', '/'))
@@ -363,11 +366,11 @@ class AccountTests(unittest.TestCase):
         self.database().save_task('kim', task)
         off = self.act(kim, action='mail', on=False)
         self.assertEqual((off.json()['mail'], kim.get('/api/assistant').json()['mail']), (False, False))
-        asyncio.run(app.state.run_task('kim', task['id'], '2026-11-30', force=True))
+        asyncio.run(web.taskrun.run_task(app.state.site, 'kim', task['id'], '2026-11-30', force=True))
         self.assertEqual(self.sent, [])
         self.assertEqual(self.act(kim, action='mail', on=True).json()['mail'], True)
         self.usage = {'prompt_tokens': 70, 'completion_tokens': 7}
-        asyncio.run(app.state.run_task('kim', task['id'], '2026-12-01', force=True))
+        asyncio.run(web.taskrun.run_task(app.state.site, 'kim', task['id'], '2026-12-01', force=True))
         self.assertEqual([(to, subject) for to, subject, *_ in self.sent], [('kim@example.org', '양자 과제 공고 · 12월 1일')])
         today = self.database().usage('2000-01-01', 'kim')[0]
         self.assertEqual((today['runs'], today['mails'], today['prompt_tokens'], today['completion_tokens']), (2, 1, 70, 7))
@@ -452,7 +455,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.admin(kim, 'kim', 'reset').status_code, 400)
         self.assertEqual((self.act(lee, action='passkey_only', on=True).status_code, self.act(park, action='passkey_only', on=True).status_code), (400, 400))
         self.start()                                                                   # 다시 띄워도 설정 파일에서 읽는다
-        kim = self.client(cookie=kim.cookies.get(web.COOKIE))
+        kim = self.client(cookie=kim.cookies.get(web.guard.COOKIE))
         self.assertEqual((self.login('kim'), kim.get('/api/account').json()['passkey_only']), ('/login?error=1', True))
         self.assertEqual(self.act(kim, action='passkey_remove', id='nope').status_code, 404)
         removed = self.act(kim, action='passkey_remove', id='cred-1').json()
@@ -521,7 +524,7 @@ class AccountTests(unittest.TestCase):
             ask({'step': 'login_options'}, client=guest)
         assertion = device.sign(offered['options'], user_handle=options['user']['id'])
         signed = ask({'step': 'login', 'token': offered['token'], 'credential': assertion}, client=guest)
-        self.assertEqual((signed.status_code, web.COOKIE in signed.headers.get('set-cookie', '')), (200, True))
+        self.assertEqual((signed.status_code, web.guard.COOKIE in signed.headers.get('set-cookie', '')), (200, True))
         self.assertEqual(guest.get('/api/me').json()['name'], 'kim')
         self.assertEqual(ask({'step': 'login', 'token': offered['token'], 'credential': assertion}, client=self.client()).status_code, 400)      # 쓴 확인 값은 다시 못 쓴다
         self.assertEqual(ask({'step': 'login', 'token': offered['token'][:-2] + 'AA', 'credential': assertion}, client=self.client()).status_code, 400)
@@ -619,11 +622,11 @@ class AccountTests(unittest.TestCase):
         clock.offset += 601
         kim.get('/api/me')
         self.assertEqual(self.database().visits('kim')[0]['hits'], 2)
-        self.assertEqual(web._agent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'), 'Mac · Chrome')
-        self.assertEqual(web._agent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'), 'iPhone · Safari')
+        self.assertEqual(web.guard.browser_name('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'), 'Mac · Chrome')
+        self.assertEqual(web.guard.browser_name('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'), 'iPhone · Safari')
 
 
-CODE_EXPIRY = web.CODE_SECONDS
+CODE_EXPIRY = web.members.CODE_SECONDS
 
 
 class RecoveryCommandTests(unittest.TestCase):

@@ -27,9 +27,9 @@ MCP 서버들은 각자 다른 저장소에 있고 따로 띄웁니다. 이 저�
   - "엑셀로 정리해줘", "보고서로 만들어줘", "한글 파일로 줘"라고 하면 엑셀(XLSX)·워드(DOCX)·한글(HWPX) 파일을 새로 만들어 줍니다.
   - PDF 양식은 원본을 고칠 수 없으므로, 그 모양을 따라 새 문서를 만들어 채웁니다.
   - 이미 받은 답도 버튼 하나로 워드 문서나 엑셀(답 안의 표)로 저장할 수 있습니다.
+- IRIS 인터넷 공시(`/rfp`)와 데일리 보고 전체 목록(`/daily/날짜`) 화면, 데일리 보고·맡긴 일·메일 발송, 패스키·회원가입 신청·비밀번호 찾기·관리 화면을 지원합니다.
 - 터미널에서도 질문해 볼 수 있습니다.
-
-아직 없는 것: 외부 공개용 터널 설정, 대화 저장(서버를 다시 띄우면 대화가 사라집니다).
+- 대화·출처·체크리스트·맡긴 일·내 정보·세션 해시·가입 계정은 `data/chat.sqlite3` 에 남아 서버를 다시 띄워도 유지됩니다.
 
 ## 설치
 
@@ -155,7 +155,7 @@ cargo build --release --locked --bin rhwp -j 2 \
 - 문서를 다루는 프로그램(rhwp, LibreOffice, poppler)은 별도 프로세스로, 빈 환경과 임시 폴더에서, 제한 시간을 두고 돌립니다. LibreOffice 는 매크로와 바깥 자료 불러오기를 끈 임시 프로필로 돕니다. 쪽 그림과 워드·엑셀 미리보기에 `poppler-utils` 와 LibreOffice 가 필요합니다.
 - 파일은 `data/files/` 아래 계정별 폴더에 무작위 이름으로 둡니다. 사용자가 준 파일 이름은 표시에만 씁니다. 남의 파일은 id 를 알아도 받거나 볼 수 없고, 모든 파일은 내려받기로만 나갑니다(브라우저가 열어 실행하지 않게).
 - 엑셀에서 `=`로 시작하는 글은 수식으로 실행되지 않게 글로 넣습니다.
-- 대화가 메모리에만 있으므로 서버를 다시 띄우면 보관한 파일도 지웁니다. 계정당 200개·300MB 를 넘으면 오래된 것부터 지웁니다.
+- `data_dir` 이 있으면 올리거나 만든 파일(`data/files/`)도 대화와 함께 남아 서버를 다시 띄워도 유지됩니다(없으면 시험용으로 메모리와 임시 폴더만 씁니다). 계정당 200개·300MB 를 넘으면 오래된 것부터 지웁니다.
 
 ## 터미널에서 질문
 
@@ -195,28 +195,109 @@ cargo build --release --locked --bin rhwp -j 2 \
 - 도구가 돌려준 그림(스캔 PDF, 화면 사진)은 `max_images`장까지 모델에 보입니다.
 - 도구가 돌려준 내용은 자료로만 다룹니다. 그 안에 지시처럼 보이는 글이 있어도 따르지 않도록 안내문에 적어 둡니다.
 
+## 어디를 고치나
+
+| 바꿀 것 | 고칠 곳 | 시험 |
+|---|---|---|
+| 시스템 프롬프트, 에이전트 루프, 문맥 압축 | `chat/agent.py` | `test_agent` |
+| 도구 호출 다듬기·거르기(공고 번호, 접수 상태, 웹/반복/죽은 링크 제한) | `chat/agent_calls.py` | `test_agent` |
+| 답 검사·후처리(파일 주장, 내부 표기, HTML 줄바꿈, 상태·출처 표시, 영문 혼입, 건수) | `chat/agent_checks.py` | `test_agent` |
+| 모델 API 호출(thinking, effort, 동시 실행) / 설정 읽기 | `chat/llm.py`, `chat/settings.py` | `test_agent` |
+| MCP 서버 연결, 도구 모음, IRIS 결과 병합 | `chat/tools.py`, `chat/sources.py`, `chat/sweep.py` | `test_agent`, `test_iris` |
+| 내 정보·관심 분야 태그·`update_profile` | `chat/interests.py`, `chat/conditions.py` | `test_profile` |
+| 신청 자격 글 대조, 표의 "내 조건" 판정 보정 | `chat/matching.py`, `chat/judgements.py` | `test_profile`, `test_mail` |
+| 맡긴 일·메모·데일리 보고 지시문과 제목·부분 집계 | `chat/tasks.py`, `chat/tables.py`, `chat/brief.py` | `test_agent_main`, `test_tasks` |
+| 데일리 보고 표 조립(공고별 병렬 작성) | `chat/rows.py` | `test_rows` |
+| 데일리 보고 금액·사업 내용·준비할 것 검증 및 공고문 읽기 | `chat/daily_money.py` | `test_mail`, `test_tasks` |
+| 데일리 보고 IRIS 공모예고·인터넷 공시 부분 | `chat/daily_iris.py` | `test_iris`, `test_pblntf` |
+| 데일리 보고 후처리·전체 목록·"그 밖에 N건" 확장 | `chat/daily_report.py` | `test_mail`, `test_rows`, `test_tasks` |
+| 메일 카드 렌더링·SMTP 발송·`send_mail` | `chat/mailer.py` | `test_mail`, `test_pblntf` |
+| 질문 카드(`ask_user`)·준비할 것 체크리스트(`save_checklist`) | `chat/cards.py` | `test_cards` |
+| 문서 만들기·원본 고치기·한글 엔진·파일 보관 | `chat/docs.py`, `chat/editing.py`, `chat/hwp.py`, `chat/hwpx.py`, `chat/files.py`, `chat/localtools.py` | `test_editing`, `test_export` |
+| 웹 서버 조립·보안 헤더·접근 통제·대화/에이전트 실행 | `chat/web/server.py`, `chat/web/site.py`, `chat/web/guard.py`, `chat/web/chatrun.py`, `chat/web/taskrun.py`, `chat/web/jobs.py` | `test_web`, `test_multichat` |
+| 웹 화면·API(대화, 문서, 내 정보, 데일리 전체 목록, 인터넷 공시) | `chat/web/pages.py`, `chat/web/chatting.py`, `chat/web/assistant.py`, `chat/web/documents.py`, `chat/web/profile_api.py`, `chat/web/daily_page.py`, `chat/web/rfp.py` | `test_web`, `test_pblntf`, `test_profile` |
+| 로그인·가입·패스키·비밀번호 찾기·계정/관리 화면 | `chat/auth.py`, `chat/accounts.py`, `chat/configfile.py`, `chat/geo.py`, `chat/web/members.py`, `chat/web/account.py`, `chat/web/admin.py`, `chat/web/signup.py`, `chat/web/passkeys.py`, `chat/web/reset.py` | `test_account` |
+| 화면 HTML·CSS·JS·글꼴 | `chat/static/` (새 파일은 `chat/web/pages.py` 의 `STATIC_FILES` 에도 등록) | `test_code` |
+
 ## 구성
+
+### 핵심 모듈 (`chat/`)
 
 | 파일 | 내용 |
 |---|---|
-| `chat/settings.py` | 설정 읽기와 값 범위 확인 |
-| `chat/tools.py` | MCP 서버 연결, 도구 목록, 도구 실행 |
-| `chat/llm.py` | 모델 API 호출 |
-| `chat/agent.py` | 에이전트 루프와 안내문 |
-| `chat/cli.py` | 터미널 시험용 |
-| `chat/auth.py` | 계정, 비밀번호 대조, 로그인 시도 제한, 세션 |
-| `chat/web.py` | 웹 서버: 접근 통제, 보안 헤더, 채팅 API |
-| `chat/static/` | 화면(HTML·CSS·JS) |
-| `chat/passwd.py` | 비밀번호 해시 만들기 |
-| `chat/configfile.py` | 설정 파일의 계정 항목 고쳐 쓰기 |
-| `chat/geo.py` | 접속 IP 의 대략적 위치(오프라인 DB-IP Lite) |
-| `chat/tlscert.py` | 내부망용 자체 서명 인증서 만들기 |
-| `chat/docs.py` | 워드 문서·엑셀 만들기, 마크다운 답을 문서로 바꾸기 |
-| `chat/editing.py` | 첨부 문서 고치기의 공통 부분(개요, 고치기 목록)과 워드 문서 고치기 |
-| `chat/hwp.py` | 한글 문서 고치기·만들기·쪽 그리기(rhwp 엔진 호출) |
-| `chat/files.py` | 파일 보관, 미리보기용 PDF 와 쪽 그림 |
-| `chat/sources.py` | 도구 결과에서 출처를 모아 번호 매기기 |
-| `chat/localtools.py` | 모델이 쓰는 문서 도구 |
+| `agent.py` | 에이전트 루프, 시스템 프롬프트, 문맥 압축 |
+| `agent_calls.py` | 도구 호출 다듬기·거르기(공고 번호, 발췌 크기, 접수 상태, 웹·반복·죽은 링크 막기) |
+| `agent_checks.py` | 답 검사·바로잡기(파일 주장, 내부 표기, HTML 줄바꿈, 상태·출처 표시, 영문 혼입, 건수) |
+| `llm.py` | OpenAI 호환 모델 API 호출 |
+| `settings.py` | 설정 파일(`[llm]`, `[agent]`, `[web]`, `[documents]`, `[[mcp]]`, `[[users]]`, `[mail]`, `[briefing]`, `[signup]`) 읽기 |
+| `tools.py` | MCP 서버 연결, 도구 목록, 도구 실행 |
+| `sources.py` | 도구 결과에서 출처를 모아 번호 매기기 |
+| `sweep.py` | 전체 확인(`review_all`) |
+| `tables.py` | 마크다운 표와 보고 부분 읽기 공통 도구(표 줄, 칸 나누기, 마감일, 판정, 부분 이름, 접수 기간) |
+| `conditions.py` | 검색 조건(지역·분야·접수 상태·기간) |
+| `interests.py` | 내 정보(기업 정보·관심 분야 태그), `update_profile` 도구 |
+| `matching.py` | 공고문의 신청 자격 글을 내 정보와 글자로 대조 |
+| `judgements.py` | 표의 "내 조건" 판정 칸 보정(`fix_judgements`, `unfield`, `common_gap`, `ask_note`) |
+| `tasks.py` | 맡긴 일·메모·데일리 보고 지시문, 제목·부분 집계, `Desk` 도구 |
+| `rows.py` | 데일리 보고의 공고 표를 공고마다 병렬로 작성·조립 |
+| `daily_money.py` | 데일리 보고 금액·사업 내용·준비할 것 검증, 공고문 발췌·전체 읽기 |
+| `daily_iris.py` | 데일리 보고의 IRIS 공모예고·인터넷 공시 부분 |
+| `daily_report.py` | 데일리 보고 후처리, 작업 메모·주소 목록 정리, 중복·불가 줄 제거, "그 밖에 N건" 확장 |
+| `brief.py` | 최근 대화에서 자주 물은 관심사 주제 뽑기 |
+| `mailer.py` | 결과 마크다운을 HTML/글 메일 카드로 변환, SMTP 발송, `send_mail` 도구 |
+| `cards.py` | 질문 카드(`ask_user`)와 준비할 것 체크리스트(`save_checklist`) |
+| `docs.py` | 워드(DOCX)·엑셀(XLSX) 만들기, 마크다운 답을 문서로 바꾸기 |
+| `editing.py` | 첨부 문서 고치기 공통 부분(개요, 고치기 목록)과 워드 문서 고치기 |
+| `hwp.py` | 한글 문서(HWP·HWPX) 고치기·만들기·쪽 그리기(`rhwp` 엔진 호출) |
+| `hwpx.py` | `rhwp` 가 못 하는 HWPX XML 직접 수정(표 안의 표 등) |
+| `files.py` | 파일 보관, 미리보기용 PDF 와 쪽 그림 만들기 |
+| `localtools.py` | 모델이 쓰는 로컬 도구(문서 편집·조회·생성, 엑셀 내보내기) |
+| `storage.py` | SQLite 저장소(대화, 출처, 맡긴 일, 메모, 체크리스트, 가입 계정, 세션 해시, 접속·사용량 기록) |
+| `auth.py` | 계정, 비밀번호 대조(`scrypt`), 로그인 시도 제한, 세션 |
+| `accounts.py` | 가입 신청·계정·패스키를 터미널에서 다루는 명령 |
+| `configfile.py` | 설정 파일의 `[[users]]` 항목 안전하게 고쳐 쓰기 |
+| `geo.py` | 접속 IP 의 대략적 위치(오프라인 DB-IP Lite) |
+| `passwd.py` | 비밀번호 해시 만들기(`python -m chat.passwd`) |
+| `tlscert.py` | 내부망용 자체 서명 인증서 만들기(`python -m chat.tlscert`) |
+| `cli.py` | 터미널 시험용(`python -m chat.cli`) |
+
+### 웹 서버 (`chat/web/`)
+
+| 파일 | 내용 |
+|---|---|
+| `server.py` | 화면별 `ROUTES` 를 모아 앱 조립(`create_app`), 타이머·수명 주기 관리 |
+| `site.py` | 웹 서버 하나가 함께 쓰는 상태(`Site`) |
+| `guard.py` | 접근 통제: 세션, 같은 출처 확인(CSRF), 로그인 한도, 보안 헤더, 접속 기록 |
+| `pages.py` | 첫 화면, 정적 파일 서빙(`STATIC_FILES`), 로그인·로그아웃, 도구 상태 |
+| `answers.py` | 진행 중인 답의 이벤트 모음(`Answer`), 스트림 재연결(`relay`), 단계 기록(`StepLog`) |
+| `asking.py` | 질문 요청 검사(`read_question`), 첨부 문서를 모델 입력 모양으로 변환 |
+| `chatrun.py` | 질문 하나에 답하는 실행 상태(`ChatRun`): 안내문·도구 조립, 실행, 저장 |
+| `chatting.py` | 대화 API(질문, 스트림 재연결, 멈추기, 목록·검색·제목 변경·삭제) |
+| `conversations.py` | 계정별 대화 저장·불러오기, 앞선 차례를 모델 입력 모양으로 변환 |
+| `documents.py` | 문서 API(올리기, 내려받기, 미리보기, 목록, 삭제, 답을 문서로 저장) |
+| `desk.py` | 대화에 맡긴 일·메모(`Desk`)와 메일(`Mailbox`) 도구를 계정에 연결 |
+| `assistant.py` | 에이전트 API(`/api/assistant`): 첫 만남, 맡긴 일·메모, 반응, 초기화, 체크리스트 |
+| `jobs.py` | 맡긴 일 스케줄 확인(`task_tick`), 지금 해 보기(`run_now`), 관심사 주제 자동 추가 |
+| `taskrun.py` | 맡긴 일·데일리 보고 한 번 실행(`TaskRun`, `DailyRun`) |
+| `profiles.py` | 계정별 내 정보·관심 분야 태그·검색 조건·메모·데일리 보고 설정 읽고 쓰기 |
+| `profile_api.py` | 내 정보·검색 조건 API(`/api/profile`, `/api/conditions`) |
+| `daily_page.py` | 데일리 보고 전체 목록 화면(`/daily/날짜`)과 엑셀 |
+| `rfp.py` | IRIS 인터넷 공시 화면(`/rfp`, `/rfp/번호`, `/rfp/file/번호`) |
+| `members.py` | 계정 생성·수정·삭제 공통 로직 |
+| `account.py` | 계정 설정 API(`/api/account`) |
+| `admin.py` | 관리자 계정·가입 승인·사용량 화면 API(`/api/accounts`) |
+| `signup.py` | 회원가입 신청(`/signup`) |
+| `passkeys.py` | 패스키 등록·로그인(`/api/passkey`, WebAuthn) |
+| `reset.py` | 비밀번호 찾기·재설정(`/reset`) |
+
+### 정적 파일 (`chat/static/`)
+
+| 묶음 | 파일 |
+|---|---|
+| 화면 HTML | `index.html`, `login.html`, `signup.html`, `reset.html` |
+| 화면 JS | `app.js`, `conditions.js`, `profile.js`, `theme.js`, `login.js`, `signup.js`, `reset.js`, `backdrop.js` |
+| 스타일 CSS | `base.css`, `app.css`, `login.css`, `profile.css`, `rfp.css` |
+| 글꼴과 라이선스 | `d2coding-400.woff2`, `d2coding-700.woff2`, `d2coding-400-all.woff2`, `d2coding-700-all.woff2`, `FONTS-LICENSE.txt` |
 
 화면의 글꼴은 D2Coding 하나로 고정했고 `chat/static/` 에 함께 두었습니다(SIL Open Font License, `FONTS-LICENSE.txt`). 자주 쓰는 글자만 추린 파일을 먼저 받고, 드문 한글이나 한자가 나올 때만 전체 파일을 받습니다. 바깥 서버에서 불러오는 것은 없습니다.
 

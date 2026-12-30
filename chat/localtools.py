@@ -15,7 +15,7 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import docs, editing, hwp, interests, sweep
+from . import docs, editing, hwp, interests, judgements as verdicts, sweep
 from .files import FileError, FileStore, Previews, locate, pages_with, pdf_pages, render_page
 from .sources import Sources
 from .tools import ToolResult
@@ -584,7 +584,7 @@ class LocalTools:
                 judgement = judged.get(key, '')
                 if judgement and profile_missing is not None:     # 답의 표와 같은 장치: 모르는 사실로 "가능"이라 하지 않는다
                     mini = f'| 신청 자격 | 내 조건 |\n|---|---|\n| {eligibility.replace("|", "/")} | {judgement.replace("|", "/")} |'
-                    fixed, changed = interests.fix_judgements(mini, profile_missing, profile_company)
+                    fixed, changed = verdicts.fix_judgements(mini, profile_missing, profile_company)
                     if changed:
                         judgement = fixed.split('\n')[2].strip().strip('|').split('|')[-1].strip()
                         fixed_judgements += 1

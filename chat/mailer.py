@@ -6,7 +6,7 @@ http(s) 주소로만 만든다. 메일 프로그램은 스타일 시트를 잘 �
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 import html
@@ -17,14 +17,12 @@ import smtplib
 import ssl
 from typing import Any, Awaitable, Callable
 
-from . import docs
+from . import daily_iris, docs, tables, tasks
 from .settings import Mail
 from .sources import renumber
+from .tables import BOLD, BREAK, CITE
 from .tools import ToolResult
 
-_CITE = re.compile(r'\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]')
-_BOLD = re.compile(r'\*\*(.+?)\*\*')
-_BREAK = re.compile(r'<br\s*/?>', re.I)                  # 모델이 표 칸 안에서 줄을 바꾸려고 적는 태그(글자 그대로 두지 않고 줄바꿈으로)
 _INK, _SOFT, _MUTED, _LINE, _ACCENT = '#18181b', '#55555d', '#8e8e97', '#e9e9ec', '#5a3df0'
 _PAGE, _CARD_LINE, _CARD_RULE, _LINK = '#f4f4f6', '#e4e4e8', '#efeff2', '#4a33d4'
 _FONT = "font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',sans-serif"
@@ -33,31 +31,6 @@ _SOON, _LATER, _PAST = ('#fde8ea', '#c22a35'), ('#f1f1f4', '#55555d'), ('#efeff2
 VERDICTS = {'가능': ('#e3f3e9', '#2c7a4b'), '확인 필요': ('#fff3df', '#a86400'), '불가': ('#efeff2', '#55555d')}
 WEEKDAYS = '월화수목금토일'
 DAILY, TASK = 'daily', 'task'                            # render 의 kind: 데일리 보고, 그 밖에 맡긴 일(빈 글이면 대화에서 보낸 메일)
-SPARSE = 3                                               # 아는 회사 정보가 이보다 적으면 데일리 보고 메일 위에 "회사 정보 고르기"를 둔다
-_FULL_DATE = re.compile(r'(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})')
-_SHORT_DATE = re.compile(r'(?<![\d-])(\d{1,2})\s*(?:월\s*|[-./])\s*(\d{1,2})(?!\d)')
-_VERDICT = re.compile(r'^[\s*_]*(가능|확인\s*필요|불가)(?![가-힣])[\s*_]*(?:[—–:\-]+)?\s*(.*)$', re.S)
-
-
-def due_date(text: str, today: date) -> date | None:
-    """칸에 적힌 마감일. 날짜가 여럿이면(접수 기간) 가장 늦은 것. 연도가 없으면 오늘에 가까운 쪽 해로 본다. 못 읽으면 None."""
-    text = _CITE.sub(' ', _BOLD.sub(r'\1', str(text or '')))
-    days = []
-    for year, month, day in _FULL_DATE.findall(text):
-        try:
-            days.append(date(int(year), int(month), int(day)))
-        except ValueError:
-            pass
-    if not days and not re.search(r'20\d{2}', text):
-        for month, day in _SHORT_DATE.findall(text):
-            try:
-                found = date(today.year, int(month), int(day))
-            except ValueError:
-                continue
-            if found < today - timedelta(days=180):          # 12월에 적은 "1월 5일"은 다음 해
-                found = date(today.year + 1, found.month, found.day)
-            days.append(found)
-    return max(days) if days else None
 
 
 def dday(end: date, today: date) -> tuple[str, tuple[str, str]]:
@@ -70,53 +43,13 @@ def dday(end: date, today: date) -> tuple[str, tuple[str, str]]:
     return f'D-{left}', _SOON if left <= 3 else _LATER
 
 
-def verdict(text: str) -> tuple[str, str]:
-    """내 조건 칸을 (판정, 이유)로. 판정은 가능 · 확인 필요 · 불가 가운데 하나, 그 밖의 글이면 ('', 글)."""
-    found = _VERDICT.match(_BREAK.sub(' ', str(text or '')))
-    if not found:
-        return '', str(text or '').strip()
-    return re.sub(r'\s+', ' ', found[1]), found[2].strip().strip('*_').strip()
-
-
-def notice_columns(header: list[str]) -> dict[str, Any] | None:
-    """공고 표(머리글에 공고명과 마감이 있다)면 칸의 자리, 아니면 None. prepare: 준비할 것(제출 서류·사전 요건, 없던 옛 보고는 None).
-    money: 지원 금액(9라운드부터. "지원 내용"처럼 금액이라 하지 않은 옛 칸은 summary 로 읽는다).
-    extra: 어느 자리에도 들지 않은 칸들."""
-    names = [re.sub(r'[\s*_]', '', str(cell)) for cell in header]
-    title = next((at for at, name in enumerate(names) if '공고' in name or '사업명' in name), None)
-    due = next((at for at, name in enumerate(names) if '마감' in name and at != title), None)
-    if title is None or due is None:
-        return None
-    used = {title, due}
-
-    def find(pattern: str) -> int | None:
-        at = next((at for at, name in enumerate(names) if at not in used and re.search(pattern, name)), None)
-        if at is not None:
-            used.add(at)
-        return at
-    columns = {'title': title, 'due': due, 'verdict': find(r'내(?:조건|정보)'), 'region': find(r'지역'), 'money': find(r'금액|규모'),
-               'summary': find(r'요약|내용|지원'), 'prepare': find(r'준비|서류')}
-    return {**columns, 'extra': [at for at in range(len(names)) if at not in used]}
-
-
-def cited_numbers(text: str) -> list[int]:
-    return [int(part) for group in _CITE.findall(text or '') for part in group.split(',')]
-
-
-def sparse(company: dict[str, Any]) -> bool:
-    """아는 회사 정보가 SPARSE 개보다 적은가(interests.gaps 가 비어 있다고 하지 않는, 값이 있는 항목의 수로 센다)."""
-    from . import interests
-    empty = set(interests.gaps(company))
-    return sum(1 for key in interests.FACTS if key not in empty and company.get(key) not in ('', None, [])) < SPARSE
-
-
 def _inline(text: str, links: dict[int, str], cite: bool = True) -> str:
     """한 줄 안의 글: 이스케이프하고, 굵은 글과 출처 번호만 살린다. cite=False 면 출처 번호를 지운다(카드 전체가 그 공고로 가는 링크라
     안에 링크를 또 둘 수 없다)."""
-    text = _BREAK.sub('\n', str(text or ''))
+    text = BREAK.sub('\n', str(text or ''))
     if not cite:
-        text = re.sub(r'[ \t]{2,}', ' ', _CITE.sub('', text)).strip()
-    safe = _BOLD.sub(r'<strong>\1</strong>', html.escape(text, quote=False))
+        text = re.sub(r'[ \t]{2,}', ' ', CITE.sub('', text)).strip()
+    safe = BOLD.sub(r'<strong>\1</strong>', html.escape(text, quote=False))
 
     def mark(match: re.Match) -> str:
         marks = []
@@ -125,12 +58,12 @@ def _inline(text: str, links: dict[int, str], cite: bool = True) -> str:
             url = links.get(number)
             marks.append(f'<a href="{html.escape(url)}" style="color:{_ACCENT};text-decoration:none">{number}</a>' if url else str(number))
         return f'<sup style="color:{_SOFT};font-size:12px">[{", ".join(marks)}]</sup>'
-    return (_CITE.sub(mark, safe) if cite else safe).replace('\n', '<br>')
+    return (CITE.sub(mark, safe) if cite else safe).replace('\n', '<br>')
 
 
 def _plain(text: str, cite: bool = True) -> str:
-    text = _BOLD.sub(r'\1', _BREAK.sub('\n', str(text or '')))
-    return re.sub(r'[ \t]{2,}', ' ', text if cite else _CITE.sub('', text)).strip()
+    text = BOLD.sub(r'\1', BREAK.sub('\n', str(text or '')))
+    return re.sub(r'[ \t]{2,}', ' ', text if cite else CITE.sub('', text)).strip()
 
 
 def _badge(label: str, colors: tuple[str, str], size: str = '13.5px', pad: str = '1px 8px') -> str:
@@ -141,7 +74,7 @@ def _badge(label: str, colors: tuple[str, str], size: str = '13.5px', pad: str =
 def prepare_items(text: str) -> list[str]:
     """준비할 것 칸 → 낱낱의 목록(" · " 로 이어 쓴다. "국세·지방세" 처럼 빈칸 없는 가운뎃점은 한 낱말로 둔다).
     모르면 보고에 "공고문 확인"이라 적히는데, 카드 전체가 공고문 링크라 따로 싣지 않는다(빈 목록)."""
-    text = _CITE.sub(' ', _BREAK.sub('\n', str(text or '')))
+    text = CITE.sub(' ', BREAK.sub('\n', str(text or '')))
     items = [re.sub(r'\s+', ' ', part).strip(' ,') for part in re.split(r'\s+[·•ㆍ]\s+|\n|\s*;\s*', text)]
     items = [item for item in items if _plain(item) and _plain(item).strip('*_ ')]
     if not items or re.fullmatch(r'공고문\s*확인(?:\s*필요)?', _plain(' '.join(items)).strip('*_ .')):
@@ -171,10 +104,10 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     def cell(key: str) -> str:
         at = columns.get(key)
         return str(row[at]) if at is not None and at < len(row) else ''
-    order = [*cited_numbers(cell('title')), *(number for value in row for number in cited_numbers(str(value)))]
+    order = [*tables.cited_in_order(cell('title')), *(number for value in row for number in tables.cited_in_order(str(value)))]
     used = next((number for number in order if number in links), None)
     url = links.get(used, '') if used is not None else ''
-    end = due_date(cell('due'), today)
+    end = tables.due_date(cell('due'), today)
     if end:
         when = f'{end.month}월 {end.day}일 마감' if end.year == today.year else f'{end.year}년 {end.month}월 {end.day}일 마감'
     else:
@@ -184,7 +117,7 @@ def _card(row: list[str], header: list[str], columns: dict[str, Any], links: dic
     opens = (f'{begin.month}월 {begin.day}일 접수 시작' if begin.year == today.year else f'{begin.year}년 {begin.month}월 {begin.day}일 접수 시작') if begin and begin > today else ''
     meta = ' · '.join(part for part in (_plain(cell('region'), cite=False), opens, when) if part)
     badge = dday(end, today) if end else None
-    label, reason = verdict(cell('verdict'))
+    label, reason = tables.verdict(cell('verdict'))
     # 링크라는 표시: 메일 앱 대부분은 마우스를 올린 효과(hover)를 지원하지 않으므로 늘 보이게 한다 — 공고명은 링크 색, 카드 끝에 "공고문 보기 ›"
     blocks = [(_inline(cell('title'), links, cite=False), f'font-size:18px;font-weight:700;line-height:1.45;color:{_LINK if url else _INK}', 18)]
     if meta or badge:
@@ -267,12 +200,12 @@ def _legend() -> tuple[str, str]:
     return f'<div style="margin:0 0 12px">{page}</div>', '\n'.join(f'[{label}] {note}' for label, _, note in TONES.values())
 
 
-_PBLNTF_LINK = re.compile(r'^\s*\[(.+?)\]\((/rfp/[0-9]{1,12})\)')      # 공시명에 건 우리 화면 주소(tasks.pblntf_lines)
+_PBLNTF_LINK = re.compile(r'^\s*\[(.+?)\]\((/rfp/[0-9]{1,12})\)')      # 공시명에 건 우리 화면 주소(daily_iris.pblntf_lines)
 _SITE_LINK = re.compile(r'\[([^\]\n]+)\]\((/rfp(?:/[0-9]{1,12})?)\)')
 
 
 def _pblntf_card(item: str, today: date, site: str = '') -> tuple[str, str] | None:
-    """데일리 보고의 IRIS 인터넷 공시 한 줄(tasks.pblntf_lines 가 쓴 것) → (카드 HTML, 글). 그 모양이 아니면 None(글머리 줄로 둔다).
+    """데일리 보고의 IRIS 인터넷 공시 한 줄(daily_iris.pblntf_lines 가 쓴 것) → (카드 HTML, 글). 그 모양이 아니면 None(글머리 줄로 둔다).
     공시명 · 전문기관 · 과제 n개(정부지원금 합 …) · 의견 접수 … · 담당 … · 관심 분야 과제: …"""
     linked = _PBLNTF_LINK.match(item)
     url = site + linked[2] if linked and site else ''      # site: 앱 주소. 없으면 링크 없는 카드
@@ -292,7 +225,7 @@ def _pblntf_card(item: str, today: date, site: str = '') -> tuple[str, str] | No
     opens = re.search(r'의견 접수\s+(\d{1,2})-(\d{1,2})', period)
     when, badge = period, None
     if closes:
-        end = due_date(f'{int(closes[1])}월 {int(closes[2])}일', today)
+        end = tables.due_date(f'{int(closes[1])}월 {int(closes[2])}일', today)
         clock = f' {closes[3]}' if closes[3] else ''
         start = f'{int(opens[1])}월 {int(opens[2])}일 ~ ' if opens else '~ '
         when = f'의견 접수 {start}{int(closes[1])}월 {int(closes[2])}일{clock}'
@@ -346,8 +279,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         today = date.today()
     content, cited = renumber(markdown, sources)
     links = {number: source['url'] for number, source in cited if str(source.get('url', '')).startswith(('http://', 'https://'))}
-    from .tasks import source_window                     # tasks 가 이 모듈을 읽으므로 여기서 읽는다
-    starts = {number: date.fromisoformat(begin) for number, source in cited if (begin := source_window(source)[0])}
+    starts = {number: date.fromisoformat(begin) for number, source in cited if (begin := tables.source_window(source)[0])}
     blocks = docs.markdown_blocks(content)
     lead = ''
     first = _heading(blocks[0]['text']) if blocks and blocks[0]['type'] == 'paragraph' else None
@@ -359,7 +291,6 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             blocks.pop(0)
     parts, plain, carded = [], [], set()
     section = ''
-    from .tasks import PBLNTF_OPEN_TITLE, section_key
     shared = False                 # 관심 분야 칸에 공시를 실었는가(그러면 공고 쪽의 "없음" 한 줄은 뺀다)
     grouped, tone = False, ''      # 관심 분야 칸(공시 + 지금 신청할 수 있는 공고)을 이미 열었는가, 지금 부분의 카드 색
     origin = urlsplit(link) if link else None
@@ -369,7 +300,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
         heading = block['text'] if kind_of == 'heading' else _heading(block['text']) if kind_of == 'paragraph' else None
         if heading is not None:
             section = _plain(heading)
-            waiting, applying = PBLNTF_OPEN_TITLE in section, kind == DAILY and section_key(section) == '접수 중'
+            waiting, applying = daily_iris.PBLNTF_OPEN_TITLE in section, kind == DAILY and tables.section_key(section) == '접수 중'
             tone = 'open' if applying else ''
             if waiting or applying:      # 둘을 "관심 분야" 한 칸으로: 제목은 한 번, 그 아래 색 설명
                 if not grouped:
@@ -382,7 +313,7 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
             plain.append(f'■ {_plain(heading)}')
         elif kind_of == 'table':
             header, body = block['rows'][0], block['rows'][block.get('header_rows', 1):]
-            columns = notice_columns(header)
+            columns = tables.notice_columns(header)
             if columns is not None and body:
                 for row in body:
                     page, text, used = _card(row, header, columns, links, today, starts)
@@ -425,15 +356,12 @@ def render(markdown: str, sources: list[dict[str, Any]], title: str, link: str =
     # 머리
     if kind == DAILY:
         kicker, heading = 'R&D 검색 · 데일리 보고', f'{today.month}월 {today.day}일 ({WEEKDAYS[today.weekday()]})'
-        from .tasks import tally                            # tasks 가 이 모듈을 읽으므로 여기서 읽는다
-        counts = tally(markdown)
+        counts = tasks.tally(markdown)
         named = [(name, counts[key]) for key, name in (('새 공고', '새 공고'), ('대화', '대화 관련'), ('마감', '이번 주 마감'), ('접수 중', '지금 신청 가능'),
                                                        ('예정', '접수 예정')) if key in counts]
-        from .tasks import pblntf_count
-        if notices := pblntf_count(markdown):
+        if notices := daily_iris.pblntf_count(markdown):
             named.insert(0, ('새 인터넷 공시', notices))
-        from .tasks import PBLNTF_OPEN_TITLE
-        if waiting := pblntf_count(markdown, PBLNTF_OPEN_TITLE):
+        if waiting := daily_iris.pblntf_count(markdown, daily_iris.PBLNTF_OPEN_TITLE):
             named.insert(1 if notices else 0, ('관심 공시 접수 중', waiting))
         point_page = ' · '.join(f'{name} <b style="color:{_INK}">{count}</b>' for name, count in named) if named else _inline(lead, links, cite=False)
         point_plain = ' · '.join(f'{name} {count}' for name, count in named) if named else _plain(lead, cite=False)
